@@ -27,6 +27,9 @@ pub enum Pending {
     Quit,
 }
 
+/// 静止画の保存スレッド(結果は画像の大きさ)
+type StillJob = std::thread::JoinHandle<Result<(u32, u32), String>>;
+
 /// 音声クリップを保持するサンプルレート(出力時はデバイスのレートへ補間する)
 const AUDIO_CLIP_RATE: u32 = 48000;
 
@@ -72,6 +75,8 @@ pub struct UtlApp {
     pub export: export_ui::ExportState,
     /// プロキシの作成と適用
     pub proxies: proxy_ui::ProxyManager,
+    /// 静止画の保存(バックグラウンド)
+    still_job: Option<(StillJob, PathBuf)>,
     pub status: String,
     allow_close: bool,
     title: String,
@@ -113,6 +118,7 @@ impl UtlApp {
             dialogs: dialogs::DialogState::default(),
             export: export_ui::ExportState::default(),
             proxies: proxy_ui::ProxyManager::default(),
+            still_job: None,
             status,
             allow_close: false,
             title: String::new(),
@@ -877,6 +883,10 @@ impl UtlApp {
                     self.export.open = true;
                     ui.close();
                 }
+                if ui.add_enabled(self.still_job.is_none(), egui::Button::new("現在のフレームを画像で保存…")).clicked() {
+                    self.save_still();
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button("終了").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -963,6 +973,43 @@ impl UtlApp {
                     .on_hover_text(format!("状態: {}\n切り替えは、これから開く動画に効きます", utl_media::hw_decode_status()));
             });
         });
+    }
+
+    /// 現在のフレームを PNG で保存する(プレビューと同じ、編集中のシーンを原寸で)
+    pub fn save_still(&mut self) {
+        let Some((device, queue)) = self.gpu.as_ref().map(|g| g.device_queue()) else {
+            self.status = "GPU を初期化できていないため保存できません".into();
+            return;
+        };
+        let stem = self.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| "untitled".into(), |s| s.to_string_lossy().into_owned());
+        let Some(mut path) = rfd::FileDialog::new()
+            .add_filter("PNG 画像", &["png"])
+            .set_file_name(format!("{stem}_{:05}.png", self.frame + 1))
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("png");
+        }
+        let (project, frame, out) = (self.project.clone(), self.frame, path.clone());
+        let handle = std::thread::spawn(move || utl_export::export_still(device, queue, &project, frame, &out));
+        self.still_job = Some((handle, path));
+        self.status = "画像を保存しています…".into();
+    }
+
+    fn poll_still(&mut self, ctx: &egui::Context) {
+        let Some((handle, _)) = &self.still_job else { return };
+        if !handle.is_finished() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        let (handle, path) = self.still_job.take().unwrap();
+        self.status = match handle.join() {
+            Ok(Ok((w, h))) => format!("画像を保存しました({w}x{h}): {}", path.display()),
+            Ok(Err(e)) => format!("画像を保存できませんでした: {e}"),
+            Err(_) => "画像の保存中にエラーが発生しました".into(),
+        };
     }
 
     /// 選択中の動画オブジェクトのファイル
@@ -1135,6 +1182,7 @@ impl eframe::App for UtlApp {
         self.handle_shortcuts(ctx);
         self.warm_audio_clips();
         self.tick_playback(ctx);
+        self.poll_still(ctx);
         if let Some(m) = self.proxies.tick(ctx, &self.project, &self.media, self.settings.use_proxy, self.settings.proxy_height) {
             self.status = m;
         }

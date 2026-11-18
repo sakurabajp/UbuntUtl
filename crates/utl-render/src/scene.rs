@@ -150,6 +150,71 @@ fn effects_of(v: &VisibleObject) -> Vec<Effect> {
                     out.push(e);
                 }
             }
+            "クリッピング" => {
+                let (top, bottom, left, right) = (n("上", 0.0).max(0.0), n("下", 0.0).max(0.0), n("左", 0.0).max(0.0), n("右", 0.0).max(0.0));
+                if top + bottom + left + right > 0.0 {
+                    out.push(Effect::Clip { top, bottom, left, right, recenter: flag("中心の位置を変更") });
+                }
+            }
+            "グラデーション" => {
+                let strength = n("強さ", 100.0).clamp(0.0, 100.0) / 100.0;
+                let col = |key: &str, d: Color| {
+                    let c = match f.get(key) {
+                        Some(Value::Color(c)) => *c,
+                        _ => d,
+                    };
+                    [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0]
+                };
+                if strength > 0.0 {
+                    out.push(Effect::Gradient {
+                        strength,
+                        center: [n("中心X", 0.0), n("中心Y", 0.0)],
+                        angle: n("角度", 0.0),
+                        width: n("幅", 100.0).max(1.0),
+                        shape: n("type", 0.0) as i32,
+                        color1: col("color", Color::WHITE),
+                        alpha1: if flag("no_color") { 0.0 } else { 1.0 },
+                        color2: col("color2", Color::default()),
+                        alpha2: if flag("no_color2") { 0.0 } else { 1.0 },
+                    });
+                }
+            }
+            "方向ブラー" => {
+                let range = n("範囲", 20.0).max(0.0);
+                if range >= 1.0 {
+                    out.push(Effect::DirBlur { range, angle: n("角度", 50.0), fixed_size: flag("サイズ固定") });
+                }
+            }
+            "放射ブラー" => {
+                let amount = n("範囲", 20.0).clamp(0.0, 100.0) / 100.0;
+                if amount > 0.0 {
+                    out.push(Effect::RadialBlur { amount, center: [n("X", 0.0), n("Y", 0.0)], fixed_size: flag("サイズ固定") });
+                }
+            }
+            "色ずれ" => {
+                let (width, strength) = (n("ずれ幅", 5.0).max(0.0), n("強さ", 100.0).clamp(0.0, 100.0) / 100.0);
+                if width > 0.0 && strength > 0.0 {
+                    out.push(Effect::ChromaShift { width, angle: n("角度", 0.0), strength });
+                }
+            }
+            "クロマキー" => {
+                let c = match f.get("color") {
+                    Some(Value::Color(c)) => *c,
+                    _ => Color { r: 0, g: 255, b: 0 },
+                };
+                out.push(Effect::ChromaKey {
+                    hue_range: n("色相範囲", 24.0).clamp(0.0, 256.0) / 256.0,
+                    sat_range: n("彩度範囲", 96.0).clamp(0.0, 256.0) / 256.0,
+                    edge: n("境界補正", 1.0).clamp(0.0, 5.0) * 0.02,
+                    key: [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
+                    despill: flag("色彩補正"),
+                });
+            }
+            "ルミナンスキー" => out.push(Effect::LumaKey {
+                level: n("基準輝度", 2048.0).clamp(0.0, 4096.0) / 4096.0,
+                soft: n("ぼかし", 512.0).clamp(0.0, 4096.0) / 4096.0,
+                kind: n("type", 0.0) as i32,
+            }),
             _ => {}
         }
     }
@@ -210,6 +275,25 @@ fn video_secs(v: &VisibleObject, local_frame: Frame, project: &Project, fps: f64
         secs = secs.rem_euclid(d);
     }
     secs.max(0.0)
+}
+
+/// 「フェード」フィルタによる不透明度の倍率(先頭・末尾の指定秒数で 0 ↔ 1)
+fn fade_factor(v: &VisibleObject, fps: f64) -> f64 {
+    let mut k = 1.0;
+    for f in v.object.filters.iter().filter(|f| f.name == "フェード") {
+        let n = |key: &str| v.object.number(f, key, v.frame as f64).unwrap_or(0.5).max(0.0);
+        // 先頭からの経過時間と、最終フレームまでの残り時間(先頭・最終フレームで 0)
+        let elapsed = v.local_frame as f64 / fps;
+        let remaining = (v.object.end - v.frame) as f64 / fps;
+        let (fin, fout) = (n("イン"), n("アウト"));
+        if fin > 0.0 {
+            k *= (elapsed / fin).min(1.0);
+        }
+        if fout > 0.0 {
+            k *= (remaining / fout).min(1.0);
+        }
+    }
+    k
 }
 
 /// シーンの入れ子の状態
@@ -356,8 +440,8 @@ pub(crate) fn build(
             let key = hash_of((tex.content, format!("{effects:?}")));
             let pivot = tex.pivot;
             match comp.ensure_fx(slot, key, &effects) {
-                Some((w, h, (px, py))) => {
-                    (w as f32 * k, h as f32 * k, [(pivot[0] + px as f32) * k, (pivot[1] + py as f32) * k], true)
+                Some((w, h, (px, py), (sx, sy))) => {
+                    (w as f32 * k, h as f32 * k, [(pivot[0] + px as f32 + sx) * k, (pivot[1] + py as f32 + sy) * k], true)
                 }
                 None => continue,
             }
@@ -398,7 +482,8 @@ pub(crate) fn build(
             let p = |i: usize| [c[i][0] as f32, c[i][1] as f32];
             report.bounds.push((v.object.id, [p(0), p(1), p(2), p(3)]));
         }
-        let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: t.opacity as f32, clip, mode, _pad: 0.0 };
+        let opacity = t.opacity * fade_factor(&v, project.settings.rate.fps());
+        let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: opacity as f32, clip, mode, _pad: 0.0 };
         items.push(DrawItem { slot, blend, mask, premul, uniform });
         layers.push(v.object.layer);
     }

@@ -234,3 +234,36 @@ fn run(
     writer.finish().map_err(|e| e.to_string())?;
     Ok((total, encoder_name, warnings))
 }
+
+/// 編集中のシーンの `frame` を合成して PNG(RGBA・sRGB)で保存する(プレビューと同じ絵)。
+/// 動画素材は正確なフレームを待ってから合成する
+pub fn export_still(device: wgpu::Device, queue: wgpu::Queue, project: &Project, frame: Frame, path: &Path) -> Result<(u32, u32), String> {
+    let root = project;
+    let media = FrameServer::new(utl_media::default_backend());
+    let mut comp = Compositor::new(device, queue);
+    let started = Instant::now();
+    loop {
+        let report = comp.render(root, frame, &media);
+        if !report.waiting && media.is_idle() {
+            if let Some(e) = report.errors.first() {
+                return Err(e.clone());
+            }
+            break;
+        }
+        if started.elapsed() > FRAME_WAIT_LIMIT {
+            return Err("素材のデコードが間に合いませんでした".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (w, h) = comp.size();
+    let rgba = comp.read_output();
+    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok((w, h))
+}

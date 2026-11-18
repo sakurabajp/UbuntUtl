@@ -23,6 +23,19 @@ pub enum Effect {
     /// `color` はガンマ空間の RGB、`strength` は 0〜1
     Mono { strength: f32, color: [f32; 3], keep_luma: bool },
     Invert { vertical: bool, horizontal: bool, luma: bool, hue: bool, alpha: bool },
+    /// 上下左右を切り取る(px)。`recenter` なら残った部分の中心を基準点にする
+    Clip { top: f32, bottom: f32, left: f32, right: f32, recenter: bool },
+    /// `shape`: 0 = 線、1 = 円、2 = 四角。色はガンマ空間、`alpha1/2` はその端の不透明度(色なし = 0)
+    Gradient { strength: f32, center: [f32; 2], angle: f32, width: f32, shape: i32, color1: [f32; 3], alpha1: f32, color2: [f32; 3], alpha2: f32 },
+    DirBlur { range: f32, angle: f32, fixed_size: bool },
+    /// `amount` は 0〜1、`center` は画像中心からのずれ(px)
+    RadialBlur { amount: f32, center: [f32; 2], fixed_size: bool },
+    /// 赤と青を逆向きにずらす
+    ChromaShift { width: f32, angle: f32, strength: f32 },
+    /// `key` はガンマ空間の色。範囲はいずれも 0〜1
+    ChromaKey { hue_range: f32, sat_range: f32, edge: f32, key: [f32; 3], despill: bool },
+    /// `level`・`soft` は 0〜1。`kind`: 0 = 暗い部分を透過、1 = 明るい部分を透過
+    LumaKey { level: f32, soft: f32, kind: i32 },
 }
 
 impl Effect {
@@ -39,7 +52,26 @@ impl Effect {
             }
             Effect::Glow { strength, spread, threshold } => Effect::Glow { strength, spread: spread * k, threshold },
             Effect::Mosaic { size } => Effect::Mosaic { size: (size * k).max(1.0) },
-            e @ (Effect::Color { .. } | Effect::Mono { .. } | Effect::Invert { .. }) => e,
+            Effect::Clip { top, bottom, left, right, recenter } => {
+                Effect::Clip { top: top * k, bottom: bottom * k, left: left * k, right: right * k, recenter }
+            }
+            Effect::Gradient { strength, center, angle, width, shape, color1, alpha1, color2, alpha2 } => Effect::Gradient {
+                strength,
+                center: [center[0] * k, center[1] * k],
+                angle,
+                width: width * k,
+                shape,
+                color1,
+                alpha1,
+                color2,
+                alpha2,
+            },
+            Effect::DirBlur { range, angle, fixed_size } => Effect::DirBlur { range: range * k, angle, fixed_size },
+            Effect::RadialBlur { amount, center, fixed_size } => {
+                Effect::RadialBlur { amount, center: [center[0] * k, center[1] * k], fixed_size }
+            }
+            Effect::ChromaShift { width, angle, strength } => Effect::ChromaShift { width: width * k, angle, strength },
+            e @ (Effect::Color { .. } | Effect::Mono { .. } | Effect::Invert { .. } | Effect::ChromaKey { .. } | Effect::LumaKey { .. }) => e,
         }
     }
 
@@ -47,6 +79,20 @@ impl Effect {
     fn blur_radii(radius: f32, aspect: f32) -> (f32, f32) {
         let a = (aspect / 100.0).clamp(-1.0, 1.0);
         (radius * (1.0 - a.max(0.0)), radius * (1.0 + a.min(0.0)))
+    }
+
+    /// `w`x`h` の画像の周囲に必要な余白(px)。画像の大きさで決まるもの(放射ブラー)を含む
+    fn pad_for(&self, w: u32, h: u32) -> (u32, u32) {
+        match *self {
+            Effect::RadialBlur { amount, center, fixed_size: false } => {
+                // 中心から距離 D の点は D × (1 - 範囲) までを集めるので、半径 R の画像は R / (1 - 範囲) まで広がる
+                let k = (amount / (1.0 - amount).max(0.25)).min(3.0);
+                let rx = (w as f32 / 2.0 + center[0].abs()) * k;
+                let ry = (h as f32 / 2.0 + center[1].abs()) * k;
+                (rx.ceil() as u32, ry.ceil() as u32)
+            }
+            _ => self.pad(),
+        }
     }
 
     /// 画像の周囲に必要な余白(px)
@@ -73,7 +119,23 @@ impl Effect {
                 let s = spread.max(0.0).ceil() as u32;
                 (s, s)
             }
-            Effect::Mosaic { .. } | Effect::Mono { .. } | Effect::Invert { .. } => (0, 0),
+            Effect::DirBlur { range, angle, fixed_size: false } => {
+                let (s, c) = angle.to_radians().sin_cos();
+                ((range * s.abs() / 2.0).ceil() as u32, (range * c.abs() / 2.0).ceil() as u32)
+            }
+            Effect::ChromaShift { width, .. } => {
+                let w = width.max(0.0).ceil() as u32;
+                (w, w)
+            }
+            Effect::Mosaic { .. }
+            | Effect::Mono { .. }
+            | Effect::Invert { .. }
+            | Effect::Clip { .. }
+            | Effect::Gradient { .. }
+            | Effect::DirBlur { .. }
+            | Effect::RadialBlur { .. }
+            | Effect::ChromaKey { .. }
+            | Effect::LumaKey { .. } => (0, 0),
         }
     }
 }
@@ -96,6 +158,13 @@ pub(crate) enum FxKind {
     Mosaic,
     Mono,
     Invert,
+    Clip,
+    Gradient,
+    DirBlur,
+    RadialBlur,
+    ChromaShift,
+    ChromaKey,
+    LumaKey,
 }
 
 pub(crate) struct FxPass {
@@ -130,6 +199,8 @@ pub(crate) struct FxOutput {
     pub width: u32,
     pub height: u32,
     pub pad: (u32, u32),
+    /// 基準点のずれ(px。クリッピングで中心の位置を変更したとき)
+    pub shift: (f32, f32),
 }
 
 pub(crate) struct FxPipelines {
@@ -144,9 +215,15 @@ pub(crate) struct FxPipelines {
 }
 
 fn vec16(a: [f32; 4], b: [f32; 4]) -> [f32; 16] {
+    vec16x4(a, b, [0.0; 4], [0.0; 4])
+}
+
+fn vec16x4(a: [f32; 4], b: [f32; 4], c: [f32; 4], d: [f32; 4]) -> [f32; 16] {
     let mut v = [0.0; 16];
     v[..4].copy_from_slice(&a);
     v[4..8].copy_from_slice(&b);
+    v[8..12].copy_from_slice(&c);
+    v[12..].copy_from_slice(&d);
     v
 }
 
@@ -229,6 +306,13 @@ impl FxPipelines {
             (FxKind::Mosaic, make("fs_mosaic", WORK_FORMAT)),
             (FxKind::Mono, make("fs_mono", WORK_FORMAT)),
             (FxKind::Invert, make("fs_invert", WORK_FORMAT)),
+            (FxKind::Clip, make("fs_clip", WORK_FORMAT)),
+            (FxKind::Gradient, make("fs_gradient", WORK_FORMAT)),
+            (FxKind::DirBlur, make("fs_dirblur", WORK_FORMAT)),
+            (FxKind::RadialBlur, make("fs_radblur", WORK_FORMAT)),
+            (FxKind::ChromaShift, make("fs_chroma_shift", WORK_FORMAT)),
+            (FxKind::ChromaKey, make("fs_chromakey", WORK_FORMAT)),
+            (FxKind::LumaKey, make("fs_lumakey", WORK_FORMAT)),
         ];
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("utl-fx"),
@@ -281,7 +365,7 @@ impl FxPipelines {
     pub fn plan(&self, device: &wgpu::Device, plan: &mut FxPlan, source: &wgpu::Texture, effects: &[Effect]) -> FxOutput {
         let max = device.limits().max_texture_dimension_2d;
         let (sw, sh) = (source.width(), source.height());
-        let (mut px, mut py) = effects.iter().map(Effect::pad).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let (mut px, mut py) = effects.iter().map(|e| e.pad_for(sw, sh)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         px = px.min(max.saturating_sub(sw) / 2);
         py = py.min(max.saturating_sub(sh) / 2);
         let (w, h) = (sw + px * 2, sh + py * 2);
@@ -292,9 +376,57 @@ impl FxPipelines {
         let src_view = view(source);
         let u = plan.uniform(vec16([px as f32, py as f32, 0.0, 0.0], [0.0; 4]));
         plan.passes.push(FxPass { kind: FxKind::Import, t0: src_view.clone(), t1: src_view, target: view(&cur), uniform: u });
+        let mut shift = (0.0f32, 0.0f32);
+        // 1 パスで済む効果
+        let simple = |plan: &mut FxPlan, cur: &mut wgpu::Texture, next: &mut wgpu::Texture, kind: FxKind, u: [f32; 16]| {
+            let u = plan.uniform(u);
+            plan.passes.push(FxPass { kind, t0: view(cur), t1: view(cur), target: view(next), uniform: u });
+            std::mem::swap(cur, next);
+        };
 
         for e in effects {
             match *e {
+                Effect::Clip { top, bottom, left, right, recenter } => {
+                    simple(plan, &mut cur, &mut next, FxKind::Clip, vec16([top, bottom, left, right], [px as f32, py as f32, 0.0, 0.0]));
+                    if recenter {
+                        shift.0 += (left - right) / 2.0;
+                        shift.1 += (top - bottom) / 2.0;
+                    }
+                }
+                Effect::Gradient { strength, center, angle, width, shape, color1, alpha1, color2, alpha2 } => simple(
+                    plan,
+                    &mut cur,
+                    &mut next,
+                    FxKind::Gradient,
+                    vec16x4(
+                        [strength, center[0], center[1], angle],
+                        [width, shape as f32, 0.0, 0.0],
+                        [color1[0], color1[1], color1[2], alpha1],
+                        [color2[0], color2[1], color2[2], alpha2],
+                    ),
+                ),
+                Effect::DirBlur { range, angle, .. } => {
+                    let (s, c) = angle.to_radians().sin_cos();
+                    // 角度 0 は縦方向(AviUtl に合わせた想定。未検証)
+                    simple(plan, &mut cur, &mut next, FxKind::DirBlur, vec16([s * range, -c * range, 0.0, 0.0], [0.0; 4]));
+                }
+                Effect::RadialBlur { amount, center, .. } => {
+                    simple(plan, &mut cur, &mut next, FxKind::RadialBlur, vec16([center[0], center[1], amount, 0.0], [0.0; 4]));
+                }
+                Effect::ChromaShift { width, angle, strength } => {
+                    let (s, c) = angle.to_radians().sin_cos();
+                    simple(plan, &mut cur, &mut next, FxKind::ChromaShift, vec16([c * width, s * width, strength, 0.0], [0.0; 4]));
+                }
+                Effect::ChromaKey { hue_range, sat_range, edge, key, despill } => simple(
+                    plan,
+                    &mut cur,
+                    &mut next,
+                    FxKind::ChromaKey,
+                    vec16([hue_range, sat_range, edge, f32::from(u8::from(despill))], [key[0], key[1], key[2], 0.0]),
+                ),
+                Effect::LumaKey { level, soft, kind } => {
+                    simple(plan, &mut cur, &mut next, FxKind::LumaKey, vec16([level, soft, kind as f32, 0.0], [0.0; 4]));
+                }
                 Effect::Color { bright, contrast, hue, luminance, saturation, saturate } => {
                     let u = plan.uniform(vec16([bright, contrast, hue, luminance], [saturation, f32::from(u8::from(saturate)), 0.0, 0.0]));
                     plan.passes.push(FxPass { kind: FxKind::Color, t0: view(&cur), t1: view(&cur), target: view(&next), uniform: u });
@@ -365,7 +497,7 @@ impl FxPipelines {
                 }
             }
         }
-        FxOutput { texture: cur, width: w, height: h, pad: (px, py) }
+        FxOutput { texture: cur, width: w, height: h, pad: (px, py), shift }
     }
 
     /// `src` を縦横にぼかして `dst` に書く(`tmp` は作業用)

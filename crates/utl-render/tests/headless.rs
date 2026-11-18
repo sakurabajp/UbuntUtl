@@ -508,3 +508,94 @@ fn nested_scene_object() {
     let (_, report) = render_at(&p3, 0).unwrap();
     assert!(report.errors.iter().any(|e| e.contains("自分自身")), "{:?}", report.errors);
 }
+
+#[test]
+fn basic_effects() {
+    let _gpu = serial();
+    let t = |v: f64| Value::Track(utl_core::Track::fixed(v));
+    // 四角形は x, y = 60〜99
+    // クリッピング: 左 20 を切り取る。中心の位置を変更すると、残り(80〜99)が中央(70〜89)へ来る
+    let Some(img) = render_effect(2, "ffffff", "クリッピング", &[("左", t(20.0))]) else { return };
+    assert!(px(&img, 70, 80)[0] < 5 && px(&img, 90, 80)[0] > 240);
+    let img = render_effect(2, "ffffff", "クリッピング", &[("左", t(20.0)), ("中心の位置を変更", Value::Bool(true))]).unwrap();
+    assert!(px(&img, 72, 80)[0] > 240 && px(&img, 95, 80)[0] < 5, "{:?} {:?}", px(&img, 72, 80), px(&img, 95, 80));
+
+    // グラデーション: 上が赤、下が青
+    let img = render_effect(
+        2,
+        "ffffff",
+        "グラデーション",
+        &[("幅", t(40.0)), ("color", Value::Color(Color::parse_hex("ff0000").unwrap())), ("color2", Value::Color(Color::parse_hex("0000ff").unwrap()))],
+    )
+    .unwrap();
+    let (top, bottom) = (px(&img, 80, 62), px(&img, 80, 97));
+    assert!(top[0] > 200 && top[2] < 60 && bottom[2] > 200 && bottom[0] < 60, "{top:?} {bottom:?}");
+
+    // 方向ブラー 90 度(横): 左右にはみ出し、上下にははみ出さない
+    let img = render_effect(2, "ffffff", "方向ブラー", &[("範囲", t(20.0)), ("角度", t(90.0))]).unwrap();
+    assert!(px(&img, 56, 80)[0] > 20, "{:?}", px(&img, 56, 80));
+    assert!(px(&img, 80, 56)[0] < 5);
+
+    // 放射ブラー: 円(半径 20)の外側の斜め(中心から約 22.6)に、中心方向の白がにじむ
+    let plain = render_effect(1, "ffffff", "放射ブラー", &[("範囲", t(0.0))]).unwrap();
+    let img = render_effect(1, "ffffff", "放射ブラー", &[("範囲", t(50.0))]).unwrap();
+    assert!(plain[((64 * 160 + 64) * 4) as usize] < 5);
+    assert!(px(&img, 80, 80)[0] > 240 && px(&img, 64, 64)[0] > 20, "{:?}", px(&img, 64, 64));
+
+    // 色ずれ: 白の左端の外側に赤だけ、右端の外側に青だけが出る(またはその逆)
+    let img = render_effect(2, "ffffff", "色ずれ", &[("ずれ幅", t(5.0))]).unwrap();
+    let (l, r) = (px(&img, 57, 80), px(&img, 102, 80));
+    assert!(l[1] < 5 && r[1] < 5 && (l[0] > 200) != (l[2] > 200) && (r[0] > 200) != (r[2] > 200), "{l:?} {r:?}");
+    assert_eq!(px(&img, 80, 80), [255, 255, 255]);
+
+    // クロマキー: 緑の四角は消え、赤の四角は残る
+    let key = ("color", Value::Color(Color::parse_hex("00ff00").unwrap()));
+    let img = render_effect(2, "00ff00", "クロマキー", std::slice::from_ref(&key)).unwrap();
+    assert!(px(&img, 80, 80)[1] < 5, "{:?}", px(&img, 80, 80));
+    let img = render_effect(2, "ff0000", "クロマキー", std::slice::from_ref(&key)).unwrap();
+    assert!(px(&img, 80, 80)[0] > 240);
+
+    // ルミナンスキー(暗い部分を透過): 暗い灰色は消え、白は残る
+    let img = render_effect(2, "202020", "ルミナンスキー", &[]).unwrap();
+    assert!(px(&img, 80, 80)[0] < 3);
+    let img = render_effect(2, "ffffff", "ルミナンスキー", &[]).unwrap();
+    assert!(px(&img, 80, 80)[0] > 240);
+}
+
+#[test]
+fn fade_in_out() {
+    let _gpu = serial();
+    let Some((device, queue)) = gpu() else { return };
+    // 30fps、0〜59 フレーム。イン・アウトとも 0.5 秒(15 フレーム)
+    let mut p = Project::new(ProjectSettings { width: 160, height: 160, ..Default::default() });
+    let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 59);
+    o.source_mut().unwrap().set("type", Value::Int(0));
+    o.add_effect(utl_core::Filter::new("フェード").unwrap());
+    p.add(o);
+    let media = FrameServer::new(Arc::new(NullBackend));
+    let mut comp = Compositor::new(device, queue);
+    let mut level = |f: u64| {
+        comp.render(&p, f, &media);
+        px(&comp.read_output(), 80, 80)[0]
+    };
+    assert_eq!(level(0), 0, "最初のフレームは透明");
+    let mid = level(7);
+    assert!(mid > 100 && mid < 250, "途中 {mid}");
+    assert_eq!(level(15), 255);
+    assert_eq!(level(44), 255);
+    assert!(level(52) < 250);
+    assert_eq!(level(59), 0, "最後のフレームは透明");
+}
+
+#[test]
+fn radial_blur_expands() {
+    let _gpu = serial();
+    let t = |v: f64| Value::Track(utl_core::Track::fixed(v));
+    let Some(img) = render_effect(2, "ffffff", "放射ブラー", &[("範囲", t(40.0))]) else { return };
+    // 四角形(60〜99)の外側 10px にも、中心から外へ向かってにじむ
+    let row: Vec<u8> = (40..60).map(|x| px(&img, x, 80)[0]).collect();
+    assert!(px(&img, 52, 80)[0] > 20, "{row:?}");
+    // サイズ固定なら広がらない
+    let img = render_effect(2, "ffffff", "放射ブラー", &[("範囲", t(40.0)), ("サイズ固定", Value::Bool(true))]).unwrap();
+    assert!(px(&img, 52, 80)[0] < 3);
+}

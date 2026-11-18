@@ -1,6 +1,7 @@
 //! コマンドラインからの書き出し(画面を開かない)。
 //!
 //! `ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--no-audio] [--range START-END]`
+//! `ubuntutl --still <project.utl|objects.exo> <out.png> [--frame N]`(N は 1 始まり。既定 1)
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -20,18 +21,40 @@ fn load(path: &Path) -> Result<utl_core::Project, String> {
     Ok(loaded.project)
 }
 
-/// `--export` で始まる引数なら書き出しを行い、終了コードを返す。それ以外は None
+const STILL_USAGE: &str = "使い方: ubuntutl --still <project.utl|objects.exo> <out.png> [--frame N(1 始まり)]";
+
+/// `--export` / `--still` で始まる引数なら書き出しを行い、終了コードを返す。それ以外は None
 pub fn run(args: &[String]) -> Option<i32> {
-    if args.get(1).map(String::as_str) != Some("--export") {
-        return None;
-    }
-    Some(match export(&args[2..]) {
+    let result = match args.get(1).map(String::as_str) {
+        Some("--export") => export(&args[2..]),
+        Some("--still") => still(&args[2..]),
+        _ => return None,
+    };
+    Some(match result {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("エラー: {e}");
             1
         }
     })
+}
+
+fn still(args: &[String]) -> Result<(), String> {
+    let mut positional = Vec::new();
+    let mut frame = 1u64;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--frame" => frame = it.next().and_then(|v| v.parse().ok()).ok_or(STILL_USAGE)?,
+            _ => positional.push(PathBuf::from(a)),
+        }
+    }
+    let [input, output] = positional.as_slice() else { return Err(STILL_USAGE.into()) };
+    let project = load(input)?;
+    let (device, queue) = utl_export::headless_gpu()?;
+    let (w, h) = utl_export::export_still(device, queue, &project, frame.max(1) - 1, output)?;
+    eprintln!("{} に {frame} フレーム目を保存しました({w}x{h})", output.display());
+    Ok(())
 }
 
 fn export(args: &[String]) -> Result<(), String> {

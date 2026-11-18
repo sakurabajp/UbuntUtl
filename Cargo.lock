@@ -3741,6 +3741,7 @@ version = "0.1.0"
 name = "utl-export"
 version = "0.1.0"
 dependencies = [
+ "png 0.18.1",
  "pollster",
  "utl-audio",
  "utl-core",

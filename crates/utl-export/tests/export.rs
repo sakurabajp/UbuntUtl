@@ -216,3 +216,20 @@ fn export_root_with_nested_scene() {
     let corner = [f.rgba[0] as i32, f.rgba[1] as i32, f.rgba[2] as i32];
     assert!(near(corner, [0, 0, 255], 16), "端は Root の背景(青) {corner:?}");
 }
+
+#[test]
+fn still_png() {
+    let _gpu = serial();
+    let Ok((device, queue)) = headless_gpu() else { return };
+    let mut p = Project::new(ProjectSettings { width: 64, height: 32, ..Default::default() });
+    background(&mut p, 0, 4, "ff0000");
+    background(&mut p, 5, 9, "00ff00");
+    let out = tmp("still.png");
+    assert_eq!(utl_export::export_still(device, queue, &p, 6, &out).unwrap(), (64, 32));
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height), (64, 32));
+    assert_eq!(&buf[..4], &[0, 255, 0, 255]);
+}

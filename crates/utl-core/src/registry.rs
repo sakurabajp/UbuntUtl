@@ -393,6 +393,93 @@ static FILTERS: &[FilterDef] = &[
             flag("複雑に振動", "0"),
         ],
     },
+    // ---- 追加のフィルタ効果(パラメータ名・既定値は AviUtl の記憶に基づく。未検証) ----
+    FilterDef {
+        name: "フェード",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[tr("イン", 2, 0.0, 10.0, "0.50"), tr("アウト", 2, 0.0, 10.0, "0.50")],
+    },
+    FilterDef {
+        name: "クリッピング",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[
+            tr("上", 0, 0.0, 4000.0, "0"),
+            tr("下", 0, 0.0, 4000.0, "0"),
+            tr("左", 0, 0.0, 4000.0, "0"),
+            tr("右", 0, 0.0, 4000.0, "0"),
+            flag("中心の位置を変更", "0"),
+        ],
+    },
+    FilterDef {
+        name: "グラデーション",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[
+            tr("強さ", 1, 0.0, 100.0, "100.0"),
+            tr("中心X", 0, -2000.0, 2000.0, "0"),
+            tr("中心Y", 0, -2000.0, 2000.0, "0"),
+            tr("角度", 1, -3600.0, 3600.0, "0.0"),
+            tr("幅", 0, 0.0, 2000.0, "100"),
+            int("type", 0, 3, "0"),
+            int("mode", 0, 12, "0"),
+            color("color", "ffffff"),
+            flag("no_color", "0"),
+            color("color2", "000000"),
+            flag("no_color2", "0"),
+        ],
+    },
+    FilterDef {
+        name: "方向ブラー",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[tr("範囲", 0, 0.0, 500.0, "20"), tr("角度", 1, -3600.0, 3600.0, "50.0"), flag("サイズ固定", "0")],
+    },
+    FilterDef {
+        name: "放射ブラー",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[tr("範囲", 1, 0.0, 100.0, "20.0"), tr("X", 0, -2000.0, 2000.0, "0"), tr("Y", 0, -2000.0, 2000.0, "0"), flag("サイズ固定", "0")],
+    },
+    FilterDef {
+        name: "色ずれ",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[tr("ずれ幅", 0, 0.0, 500.0, "5"), tr("角度", 1, -3600.0, 3600.0, "0.0"), tr("強さ", 0, 0.0, 100.0, "100"), int("type", 0, 5, "0")],
+    },
+    FilterDef {
+        name: "クロマキー",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[
+            tr("色相範囲", 0, 0.0, 256.0, "24"),
+            tr("彩度範囲", 0, 0.0, 256.0, "96"),
+            tr("境界補正", 0, 0.0, 5.0, "1"),
+            flag("色彩補正", "0"),
+            flag("透過補正", "0"),
+            color("color", "00ff00"),
+        ],
+    },
+    FilterDef {
+        name: "ルミナンスキー",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[tr("基準輝度", 0, 0.0, 4096.0, "2048"), tr("ぼかし", 0, 0.0, 4096.0, "512"), int("type", 0, 3, "0")],
+    },
+    // ---- 音声のフィルタ効果 ----
+    FilterDef {
+        name: "音量フェード",
+        role: FilterRole::Effect,
+        audio: true,
+        params: &[tr("イン", 2, 0.0, 10.0, "0.50"), tr("アウト", 2, 0.0, 10.0, "0.50")],
+    },
+    FilterDef {
+        name: "音声ディレイ",
+        role: FilterRole::Effect,
+        audio: true,
+        params: &[tr("強さ", 1, 0.0, 100.0, "50.0"), tr("遅延時間", 0, 0.0, 5000.0, "300")],
+    },
 ];
 
 /// 全組み込みフィルタ定義。

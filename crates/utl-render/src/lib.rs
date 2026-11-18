@@ -103,12 +103,16 @@ impl BlendMode {
     }
 }
 
+/// フィルタ効果を適用した画像の (幅, 高さ, 余白, 基準点のずれ)
+type FxResult = (u32, u32, (u32, u32), (f32, f32));
+
 /// フィルタ効果を適用した結果
 struct FxCached {
     key: u64,
     width: u32,
     height: u32,
     pad: (u32, u32),
+    shift: (f32, f32),
     bind_group: wgpu::BindGroup,
     _texture: wgpu::Texture,
 }
@@ -565,12 +569,13 @@ impl Compositor {
     }
 
     /// `slot` の画像にフィルタ効果を適用した結果を用意する(`key` が同じなら前回の結果を使う)
-    fn ensure_fx(&mut self, slot: u64, key: u64, effects: &[Effect]) -> Option<(u32, u32, (u32, u32))> {
+    /// 戻り値は (幅, 高さ, 余白, 基準点のずれ)
+    fn ensure_fx(&mut self, slot: u64, key: u64, effects: &[Effect]) -> Option<FxResult> {
         let t = self.textures.get_mut(&slot)?;
         if let Some(f) = &t.fx
             && f.key == key
         {
-            return Some((f.width, f.height, f.pad));
+            return Some((f.width, f.height, f.pad, f.shift));
         }
         let out = self.fx.plan(&self.device, &mut self.fx_plan, &t.texture, effects);
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -584,8 +589,8 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        let r = (out.width, out.height, out.pad);
-        t.fx = Some(FxCached { key, width: out.width, height: out.height, pad: out.pad, bind_group, _texture: out.texture });
+        let r = (out.width, out.height, out.pad, out.shift);
+        t.fx = Some(FxCached { key, width: out.width, height: out.height, pad: out.pad, shift: out.shift, bind_group, _texture: out.texture });
         Some(r)
     }
 

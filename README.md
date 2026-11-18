@@ -87,12 +87,15 @@ FFmpeg が無い環境では、`crates/utl-media/Cargo.toml` の `default = ["ff
 
 ## 動画ファイルの出力
 
+- 静止画: 「ファイル → 現在のフレームを画像で保存…」で、プレビュー中のフレームを原寸の PNG で保存します。
+
 - 画面から: 「ファイル → 動画ファイルを出力…」で範囲・画質(CRF)・速度・エンコーダ・音声の有無を選び、出力先を指定します。
   出力はバックグラウンドで行われ、進捗の確認と中断ができます。
 - コマンドラインから(画面を開かずに出力):
 
 ```sh
 ubuntutl --export project.utl out.mp4 [--crf 20] [--preset medium] [--encoder x264|auto|vaapi|nvenc] [--no-audio] [--range 1-300]
+ubuntutl --still project.utl out.png [--frame 30]   # 1 フレームを PNG で保存(編集中のシーン)
 ```
 
 形式は mp4(H.264 + AAC、BT.709)。画像サイズは縦横とも偶数にしてください。

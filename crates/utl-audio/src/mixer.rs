@@ -51,6 +51,49 @@ fn voice(project: &Project, o: &TimelineObject, clip: Arc<AudioClip>) -> Voice {
     }
 }
 
+/// 音声のフィルタ効果(値は各トラックの開始値を使う)
+#[derive(Default)]
+struct AudioFx {
+    /// 音量フェード (イン, アウト)(秒)
+    fades: Vec<(f64, f64)>,
+    /// 音声ディレイ (遅延(秒), 強さ)
+    delays: Vec<(f64, f32)>,
+}
+
+impl AudioFx {
+    fn of(o: &TimelineObject) -> Self {
+        let mut fx = AudioFx::default();
+        for f in &o.filters {
+            match f.name.as_str() {
+                "音量フェード" => fx.fades.push((track(Some(f), "イン", 0.5).start.max(0.0), track(Some(f), "アウト", 0.5).start.max(0.0))),
+                "音声ディレイ" => {
+                    let delay = track(Some(f), "遅延時間", 300.0).start.max(0.0) / 1000.0;
+                    let gain = (track(Some(f), "強さ", 50.0).start.clamp(0.0, 100.0) / 100.0) as f32;
+                    if delay > 0.0 && gain > 0.0 {
+                        fx.delays.push((delay, gain));
+                    }
+                }
+                _ => {}
+            }
+        }
+        fx
+    }
+
+    /// 先頭から `local` 秒、長さ `dur` 秒のときのフェードの倍率
+    fn fade(&self, local: f64, dur: f64) -> f32 {
+        let mut k = 1.0;
+        for &(fin, fout) in &self.fades {
+            if fin > 0.0 {
+                k *= (local / fin).min(1.0);
+            }
+            if fout > 0.0 {
+                k *= ((dur - local) / fout).clamp(0.0, 1.0);
+            }
+        }
+        k as f32
+    }
+}
+
 /// 線形補間でサンプルを読む(範囲外は無音)
 fn sample_at(samples: &[f32], pos: f64) -> (f32, f32) {
     if pos < 0.0 {
@@ -138,6 +181,7 @@ fn mix_scene(
                 };
                 let Some(clip) = resolve(path) else { continue };
                 let v = voice(project, o, clip);
+                let fx = AudioFx::of(o);
                 v.clip.read(blocking, |samples| {
                     let clip_frames = samples.len() / 2;
                     let clip_dur = clip_frames as f64 / v.clip.rate as f64;
@@ -151,10 +195,19 @@ fn mix_scene(
                         if v.looped && v.clip.is_complete() && clip_dur > 0.0 {
                             src_t = src_t.rem_euclid(clip_dur);
                         }
-                        let (l, r) = sample_at(samples, src_t * v.clip.rate as f64);
+                        let (mut l, mut r) = sample_at(samples, src_t * v.clip.rate as f64);
+                        // 音声ディレイ: 遅れた音を重ねる(オブジェクトの先頭より前は鳴らさない)
+                        for &(delay, g) in &fx.delays {
+                            if local >= delay {
+                                let (dl, dr) = sample_at(samples, (src_t - delay * v.speed) * v.clip.rate as f64);
+                                l += dl * g;
+                                r += dr * g;
+                            }
+                        }
                         let (gl, gr) = gains(&v.volume, &v.pan, &v.bounds, v.start_frame, v.fps, local);
-                        out[i * 2] += l * gl;
-                        out[i * 2 + 1] += r * gr;
+                        let fade = fx.fade(local, v.end - v.start);
+                        out[i * 2] += l * gl * fade;
+                        out[i * 2 + 1] += r * gr * fade;
                     }
                 });
             }
@@ -172,6 +225,7 @@ fn mix_scene(
                 let sub_len = rate.frame_to_secs(sub.length());
                 let (o_start, o_end) = (rate.frame_to_secs(o.start), rate.frame_to_secs(o.end + 1));
                 let bounds = o.boundaries();
+                let fx = AudioFx::of(o);
                 // このバッファのうちオブジェクトが鳴っている範囲
                 let i0 = (((o_start - start_secs) / dt).ceil().max(0.0) as usize).min(frames);
                 let i1 = (((o_end - start_secs) / dt).ceil().max(0.0) as usize).min(frames);
@@ -193,9 +247,11 @@ fn mix_scene(
                     mix_scene(project, &sub, resolve, sub_t, out_rate, &mut tmp, blocking, stack);
                     stack.pop();
                     for k in 0..n {
-                        let (gl, gr) = gains(&volume, &pan, &bounds, o.start, rate.fps(), local + k as f64 * dt);
-                        out[(i + k) * 2] += tmp[k * 2] * gl;
-                        out[(i + k) * 2 + 1] += tmp[k * 2 + 1] * gr;
+                        let lk = local + k as f64 * dt;
+                        let (gl, gr) = gains(&volume, &pan, &bounds, o.start, rate.fps(), lk);
+                        let fade = fx.fade(lk, o_end - o_start);
+                        out[(i + k) * 2] += tmp[k * 2] * gl * fade;
+                        out[(i + k) * 2 + 1] += tmp[k * 2 + 1] * gr * fade;
                     }
                     i += n;
                 }
@@ -303,6 +359,32 @@ mod tests {
         p.add(TimelineObject::new(ObjectKind::SceneAudio, 1, 0, 19));
         p.switch_scene(0);
         assert!((at(&p, &lib, 1.5).0 - 0.125).abs() < 1e-3);
+    }
+
+    #[test]
+    fn audio_effects() {
+        // 音量フェード 0.5 秒: オブジェクトは 1〜3 秒
+        let (p, lib) = setup(|o| {
+            let mut f = Filter::new("音量フェード").unwrap();
+            f.set("イン", Value::Track(Track::fixed(0.5)));
+            f.set("アウト", Value::Track(Track::fixed(0.5)));
+            o.add_effect(f);
+        });
+        // 1.25 秒: 素材 0.25 秒目(0.125)× フェード 0.5
+        assert!((at(&p, &lib, 1.25).0 - 0.0625).abs() < 1e-3, "{:?}", at(&p, &lib, 1.25));
+        assert!((at(&p, &lib, 2.0).0 - 0.5).abs() < 1e-3);
+        // 2.75 秒: 素材 1.75 秒目(0.875)× 残り 0.25 秒 / 0.5
+        assert!((at(&p, &lib, 2.75).0 - 0.4375).abs() < 1e-3);
+
+        // 音声ディレイ 500ms・強さ 50%: 1.75 秒 = 素材 0.75 秒目 + 0.25 秒目 × 0.5
+        let (p, lib) = setup(|o| {
+            let mut f = Filter::new("音声ディレイ").unwrap();
+            f.set("遅延時間", Value::Track(Track::fixed(500.0)));
+            f.set("強さ", Value::Track(Track::fixed(50.0)));
+            o.add_effect(f);
+        });
+        assert!((at(&p, &lib, 1.25).0 - 0.125).abs() < 1e-3, "遅延より前は元の音だけ");
+        assert!((at(&p, &lib, 1.75).0 - (0.375 + 0.0625)).abs() < 1e-3, "{:?}", at(&p, &lib, 1.75));
     }
 
     #[test]

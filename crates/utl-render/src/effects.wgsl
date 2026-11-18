@@ -274,3 +274,145 @@ fn fs_invert(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     return premul_linear(g, a);
 }
+
+// ---- クリッピング ----
+// p.a = (上, 下, 左, 右)(元画像の端から、px)  p.b.xy = 取り込み時の余白
+@fragment
+fn fs_clip(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(t0));
+    let lo = p.b.xy + vec2<f32>(p.a.z, p.a.x);
+    let hi = dims - p.b.xy - vec2<f32>(p.a.w, p.a.y);
+    if pos.x < lo.x || pos.y < lo.y || pos.x >= hi.x || pos.y >= hi.y {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(t0, vec2<i32>(pos.xy), 0);
+}
+
+// ---- グラデーション ----
+// p.a = (強さ 0〜1, 中心X, 中心Y, 角度[度])  p.b = (幅, 形状)  p.c / p.d = 色1 / 色2(ガンマ空間, a = その端の不透明度)
+@fragment
+fn fs_gradient(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(t0, vec2<i32>(pos.xy), 0);
+    if c.a <= 0.0 {
+        return c;
+    }
+    let dims = vec2<f32>(textureDimensions(t0));
+    let d = pos.xy - (dims * 0.5 + p.a.yz);
+    let w = max(p.b.x, 1.0);
+    var t: f32;
+    if p.b.y < 0.5 {
+        // 線: 角度 0 で上(色1)→ 下(色2)
+        let r = radians(p.a.w);
+        t = dot(d, vec2<f32>(-sin(r), cos(r))) / w + 0.5;
+    } else if p.b.y < 1.5 {
+        t = length(d) / w;
+    } else {
+        t = max(abs(d.x), abs(d.y)) / w;
+    }
+    t = clamp(t, 0.0, 1.0);
+    let g = mix(p.c, p.d, t);
+    return premul_linear(mix(unpremul_gamma(c), g.rgb, g.a * p.a.x), c.a);
+}
+
+// ---- 方向ブラー: 指定方向に前後へ均等にぼかす ----
+// p.a.xy = ぼかす方向と長さ(px)
+@fragment
+fn fs_dirblur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(t0));
+    let n = 48;
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i <= n; i = i + 1) {
+        let o = (f32(i) / f32(n) - 0.5) * p.a.xy;
+        sum = sum + textureSampleLevel(t0, s0, (pos.xy + o) / dims, 0.0);
+    }
+    return sum / f32(n + 1);
+}
+
+// ---- 放射ブラー: 中心に向かってぼかす ----
+// p.a = (中心X, 中心Y(画像中心から), 範囲 0〜1)
+@fragment
+fn fs_radblur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(t0));
+    let center = dims * 0.5 + p.a.xy;
+    let n = 48;
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i <= n; i = i + 1) {
+        let k = 1.0 - p.a.z * f32(i) / f32(n);
+        sum = sum + textureSampleLevel(t0, s0, (center + (pos.xy - center) * k) / dims, 0.0);
+    }
+    return sum / f32(n + 1);
+}
+
+// ---- 色ずれ: 赤と青を逆向きにずらす ----
+// p.a = (ずれX, ずれY, 強さ 0〜1)
+@fragment
+fn fs_chroma_shift(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(t0));
+    let c = textureSampleLevel(t0, s0, pos.xy / dims, 0.0);
+    let r = textureSampleLevel(t0, s0, (pos.xy - p.a.xy) / dims, 0.0);
+    let b = textureSampleLevel(t0, s0, (pos.xy + p.a.xy) / dims, 0.0);
+    let shifted = vec4<f32>(r.r, c.g, b.b, max(c.a, max(r.a, b.a)));
+    return mix(c, shifted, p.a.z);
+}
+
+fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    let d = mx - mn;
+    var h = 0.0;
+    if d > 1e-5 {
+        if mx == c.r {
+            h = (c.g - c.b) / d;
+        } else if mx == c.g {
+            h = (c.b - c.r) / d + 2.0;
+        } else {
+            h = (c.r - c.g) / d + 4.0;
+        }
+        h = fract(h / 6.0 + 1.0);
+    }
+    return vec3<f32>(h, select(0.0, d / mx, mx > 1e-5), mx);
+}
+
+// ---- クロマキー: キー色に近い色相・彩度の部分を透過する ----
+// p.a = (色相範囲 0〜1, 彩度範囲 0〜1, 境界の幅 0〜1, 色彩補正 1/0)  p.b.rgb = キー色(ガンマ空間)
+@fragment
+fn fs_chromakey(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(t0, vec2<i32>(pos.xy), 0);
+    if c.a <= 0.0 {
+        return c;
+    }
+    var g = unpremul_gamma(c);
+    let hsv = rgb_to_hsv(g);
+    let key = rgb_to_hsv(p.b.rgb);
+    let dh = abs(fract(hsv.x - key.x + 0.5) - 0.5) * 2.0;
+    let ds = abs(hsv.y - key.y);
+    // 範囲の内側は透明、境界の幅で滑らかにつなぐ
+    let edge = max(p.a.z, 1e-3);
+    let k = max(smoothstep(p.a.x, p.a.x + edge, dh), smoothstep(p.a.y, p.a.y + edge, ds));
+    // 無彩色(黒・白・灰)はキーにしない
+    let keyed = select(1.0, k, hsv.y > 0.05);
+    if p.a.w > 0.5 {
+        // 色彩補正: 残った部分のキー色のかぶりを減らす
+        let near = 1.0 - smoothstep(p.a.x, p.a.x * 3.0 + edge, dh);
+        g = mix(g, vec3<f32>(luma(g)), near * 0.8);
+    }
+    return premul_linear(g, c.a * keyed);
+}
+
+// ---- ルミナンスキー: 輝度で透過する ----
+// p.a = (基準輝度 0〜1, ぼかし 0〜1, 種類: 0 = 暗い部分を透過 / 1 = 明るい部分を透過)
+@fragment
+fn fs_lumakey(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(t0, vec2<i32>(pos.xy), 0);
+    if c.a <= 0.0 {
+        return c;
+    }
+    let g = unpremul_gamma(c);
+    let l = luma(g);
+    let soft = max(p.a.y, 1e-3);
+    var keep = smoothstep(p.a.x - soft * 0.5, p.a.x + soft * 0.5, l);
+    if p.a.z > 0.5 {
+        keep = 1.0 - keep;
+    }
+    return premul_linear(g, c.a * keep);
+}
