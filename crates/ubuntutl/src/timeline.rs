@@ -1,0 +1,368 @@
+//! レイヤー型タイムライン(AviUtl 拡張編集風)。
+
+use crate::app::UtlApp;
+use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use utl_core::{Frame, ObjectId, ObjectKind, MAX_LAYERS};
+
+const LAYER_H: f32 = 22.0;
+const HEADER_W: f32 = 70.0;
+const RULER_H: f32 = 22.0;
+/// オブジェクト端のリサイズ判定幅(px)
+const EDGE: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug)]
+enum Drag {
+    Seek,
+    Move { id: ObjectId, grab_frame: f64, grab_layer: i64 },
+    ResizeStart { id: ObjectId },
+    ResizeEnd { id: ObjectId },
+}
+
+pub struct TimelineState {
+    /// 1 フレームあたりのピクセル数
+    pub px_per_frame: f32,
+    /// 左端のフレーム
+    pub scroll_frame: f32,
+    /// 上端のレイヤー
+    pub scroll_layer: f32,
+    drag: Option<Drag>,
+    /// ポインタ下のレイヤー(ファイルドロップ先に使う)
+    pub hover_layer: Option<u32>,
+    context_at: Option<(Frame, u32)>,
+}
+
+impl Default for TimelineState {
+    fn default() -> Self {
+        Self {
+            px_per_frame: 4.0,
+            scroll_frame: 0.0,
+            scroll_layer: 0.0,
+            drag: None,
+            hover_layer: None,
+            context_at: None,
+        }
+    }
+}
+
+/// 座標変換
+#[derive(Clone, Copy)]
+struct Geo {
+    rect: Rect,
+    ppf: f32,
+    sf: f32,
+    sl: f32,
+}
+
+impl Geo {
+    fn content(&self) -> Rect {
+        Rect::from_min_max(self.rect.min + Vec2::new(HEADER_W, RULER_H), self.rect.max)
+    }
+    fn x_of(&self, f: f64) -> f32 {
+        self.rect.left() + HEADER_W + (f as f32 - self.sf) * self.ppf
+    }
+    fn frame_at(&self, x: f32) -> f64 {
+        (self.sf + (x - self.rect.left() - HEADER_W) / self.ppf) as f64
+    }
+    fn y_of(&self, layer: u32) -> f32 {
+        self.rect.top() + RULER_H + (layer as f32 - self.sl) * LAYER_H
+    }
+    fn layer_at(&self, y: f32) -> i64 {
+        (self.sl + (y - self.rect.top() - RULER_H) / LAYER_H).floor() as i64
+    }
+    fn obj_rect(&self, layer: u32, start: Frame, end: Frame) -> Rect {
+        let y = self.y_of(layer);
+        Rect::from_min_max(
+            Pos2::new(self.x_of(start as f64), y + 1.0),
+            Pos2::new(self.x_of((end + 1) as f64), y + LAYER_H - 1.0),
+        )
+    }
+}
+
+fn kind_color(kind: ObjectKind) -> Color32 {
+    match kind {
+        ObjectKind::Video => Color32::from_rgb(70, 110, 190),
+        ObjectKind::Image => Color32::from_rgb(70, 150, 140),
+        ObjectKind::Text => Color32::from_rgb(170, 110, 60),
+        ObjectKind::Shape => Color32::from_rgb(140, 90, 170),
+        ObjectKind::Audio => Color32::from_rgb(80, 150, 80),
+        ObjectKind::Other => Color32::from_rgb(110, 110, 110),
+    }
+}
+
+/// 目盛り間隔(フレーム数)を、ラベル同士が詰まりすぎないように選ぶ
+fn tick_step(ppf: f32, fps: f64) -> u64 {
+    let fps = fps.round().max(1.0) as u64;
+    let candidates = [1, 2, 5, 10, fps, fps * 2, fps * 5, fps * 10, fps * 30, fps * 60, fps * 300, fps * 600, fps * 1800];
+    candidates.into_iter().find(|&s| s as f32 * ppf >= 80.0).unwrap_or(fps * 3600)
+}
+
+pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
+    let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let visuals = ui.visuals().clone();
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+
+    // ---- スクロール / ズーム ----
+    if resp.hovered() {
+        let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
+        let ts = &mut app.timeline;
+        if zoom != 1.0 {
+            // ポインタ位置のフレームを固定したまま拡大縮小
+            let anchor_x = pointer.map_or(0.0, |p| (p.x - rect.left() - HEADER_W).max(0.0));
+            let anchor_f = ts.scroll_frame + anchor_x / ts.px_per_frame;
+            ts.px_per_frame = (ts.px_per_frame * zoom).clamp(0.02, 64.0);
+            ts.scroll_frame = (anchor_f - anchor_x / ts.px_per_frame).max(0.0);
+        }
+        ts.scroll_frame = (ts.scroll_frame - scroll.x / ts.px_per_frame).max(0.0);
+        ts.scroll_layer = (ts.scroll_layer - scroll.y / LAYER_H).clamp(0.0, (MAX_LAYERS - 1) as f32);
+    }
+    let geo = Geo {
+        rect,
+        ppf: app.timeline.px_per_frame,
+        sf: app.timeline.scroll_frame,
+        sl: app.timeline.scroll_layer,
+    };
+    let content = geo.content();
+    app.timeline.hover_layer = pointer
+        .filter(|p| content.contains(*p))
+        .map(|p| geo.layer_at(p.y).clamp(0, MAX_LAYERS as i64 - 1) as u32);
+
+    // ---- 当たり判定 ----
+    let hit = |app: &UtlApp, pos: Pos2| -> Option<(ObjectId, Drag)> {
+        if !content.contains(pos) {
+            return None;
+        }
+        let layer = geo.layer_at(pos.y);
+        app.project.objects().iter().find_map(|o| {
+            if o.layer as i64 != layer {
+                return None;
+            }
+            let r = geo.obj_rect(o.layer, o.start, o.end);
+            if !(r.left() - 1.0..=r.right() + 1.0).contains(&pos.x) {
+                return None;
+            }
+            let edge = EDGE.min(r.width() / 3.0);
+            let d = if pos.x <= r.left() + edge {
+                Drag::ResizeStart { id: o.id }
+            } else if pos.x >= r.right() - edge {
+                Drag::ResizeEnd { id: o.id }
+            } else {
+                Drag::Move {
+                    id: o.id,
+                    grab_frame: geo.frame_at(pos.x) - o.start as f64,
+                    grab_layer: layer - o.layer as i64,
+                }
+            };
+            Some((o.id, d))
+        })
+    };
+
+    // カーソル形状
+    if let Some(p) = pointer {
+        match app.timeline.drag.or_else(|| hit(app, p).map(|(_, d)| d)) {
+            Some(Drag::ResizeStart { .. } | Drag::ResizeEnd { .. }) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
+            Some(Drag::Move { .. }) if app.timeline.drag.is_some() => ui.ctx().set_cursor_icon(CursorIcon::Grabbing),
+            _ => {}
+        }
+    }
+
+    // ---- ドラッグ ----
+    if resp.drag_started()
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+    {
+        app.timeline.drag = match hit(app, origin) {
+            Some((id, d)) => {
+                app.selected = Some(id);
+                app.begin_edit();
+                Some(d)
+            }
+            None if origin.x > rect.left() + HEADER_W => Some(Drag::Seek),
+            None => None,
+        };
+    }
+    if resp.dragged()
+        && let (Some(drag), Some(p)) = (app.timeline.drag, resp.interact_pointer_pos())
+    {
+        let f = geo.frame_at(p.x);
+        match drag {
+            Drag::Seek => app.seek(f.max(0.0).round() as Frame),
+            Drag::Move { id, grab_frame, grab_layer } => {
+                if let Some(o) = app.project.get(id) {
+                    let len = o.end - o.start;
+                    let start = (f - grab_frame).round().max(0.0) as Frame;
+                    let layer = (geo.layer_at(p.y) - grab_layer).clamp(0, MAX_LAYERS as i64 - 1) as u32;
+                    // 目的の位置に置けなければ、レイヤーだけ / フレームだけの移動を試す
+                    let candidates = [(layer, start), (o.layer, start), (layer, o.start)];
+                    if let Some(&(l, s)) = candidates.iter().find(|(l, s)| app.project.can_place(*l, *s, *s + len, Some(id))) {
+                        let o = app.project.get_mut(id).unwrap();
+                        o.layer = l;
+                        o.start = s;
+                        o.end = s + len;
+                    }
+                }
+            }
+            Drag::ResizeStart { id } => {
+                if let Some(o) = app.project.get(id) {
+                    let s = (f.round().max(0.0) as Frame).min(o.end);
+                    if app.project.can_place(o.layer, s, o.end, Some(id)) {
+                        app.project.get_mut(id).unwrap().start = s;
+                    }
+                }
+            }
+            Drag::ResizeEnd { id } => {
+                if let Some(o) = app.project.get(id) {
+                    let e = ((f.round() as i64 - 1).max(o.start as i64)) as Frame;
+                    if app.project.can_place(o.layer, o.start, e, Some(id)) {
+                        app.project.get_mut(id).unwrap().end = e;
+                    }
+                }
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        app.timeline.drag = None;
+    }
+
+    // ---- クリック ----
+    if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        match hit(app, p) {
+            Some((id, _)) => app.selected = Some(id),
+            None if p.x > rect.left() + HEADER_W => {
+                if content.contains(p) {
+                    app.selected = None;
+                }
+                app.seek(geo.frame_at(p.x).max(0.0).round() as Frame);
+            }
+            None => {}
+        }
+    }
+    if resp.secondary_clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        if let Some((id, _)) = hit(app, p) {
+            app.selected = Some(id);
+        }
+        let layer = geo.layer_at(p.y).clamp(0, MAX_LAYERS as i64 - 1) as u32;
+        app.timeline.context_at = Some((geo.frame_at(p.x).max(0.0).round() as Frame, layer));
+    }
+    resp.context_menu(|ui| context_menu(app, ui));
+
+    // ---- 描画 ----
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
+
+    let first_layer = geo.sl.floor().max(0.0) as u32;
+    let last_layer = ((geo.sl + content.height() / LAYER_H).ceil() as u32).min(MAX_LAYERS);
+    let layer_painter = painter.with_clip_rect(Rect::from_min_max(
+        Pos2::new(rect.left(), content.top()),
+        rect.max,
+    ));
+    for l in first_layer..last_layer {
+        let y = geo.y_of(l);
+        let row = Rect::from_min_max(Pos2::new(content.left(), y), Pos2::new(rect.right(), y + LAYER_H));
+        if l % 2 == 1 {
+            layer_painter.rect_filled(row, 0.0, visuals.faint_bg_color);
+        }
+        let head = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(content.left(), y + LAYER_H));
+        layer_painter.rect_filled(head, 0.0, visuals.panel_fill);
+        layer_painter.text(
+            head.left_center() + Vec2::new(6.0, 0.0),
+            Align2::LEFT_CENTER,
+            format!("Layer {}", l + 1),
+            FontId::proportional(12.0),
+            visuals.text_color(),
+        );
+        layer_painter.hline(rect.x_range(), y + LAYER_H, Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color));
+    }
+
+    // オブジェクト
+    let obj_painter = painter.with_clip_rect(content);
+    let (view_f0, view_f1) = (geo.frame_at(content.left()), geo.frame_at(content.right()));
+    for o in app.project.objects() {
+        if o.layer < first_layer || o.layer >= last_layer || (o.end + 1) as f64 <= view_f0 || o.start as f64 >= view_f1 {
+            continue;
+        }
+        let r = geo.obj_rect(o.layer, o.start, o.end);
+        let selected = app.selected == Some(o.id);
+        obj_painter.rect_filled(r, 3.0, kind_color(o.kind()));
+        let stroke = if selected {
+            Stroke::new(2.0, Color32::from_rgb(255, 220, 80))
+        } else {
+            Stroke::new(1.0, Color32::from_black_alpha(120))
+        };
+        obj_painter.rect_stroke(r, 3.0, stroke, StrokeKind::Inside);
+        let label_painter = obj_painter.with_clip_rect(r.intersect(content).shrink(2.0));
+        let label = match o.group {
+            Some(g) => format!("[G{g}] {}", o.display_name()),
+            None => o.display_name(),
+        };
+        label_painter.text(
+            Pos2::new(r.left().max(content.left()) + 4.0, r.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+    }
+
+    // ルーラー
+    let ruler = Rect::from_min_max(Pos2::new(content.left(), rect.top()), Pos2::new(rect.right(), content.top()));
+    painter.rect_filled(ruler, 0.0, visuals.panel_fill);
+    painter.rect_filled(
+        Rect::from_min_max(rect.min, Pos2::new(content.left(), content.top())),
+        0.0,
+        visuals.panel_fill,
+    );
+    let rate = app.project.settings.rate;
+    let step = tick_step(geo.ppf, rate.fps());
+    let ruler_painter = painter.with_clip_rect(ruler);
+    let mut f = (view_f0.max(0.0) as u64 / step) * step;
+    while (f as f64) < view_f1 {
+        let x = geo.x_of(f as f64);
+        ruler_painter.vline(x, ruler.bottom() - 8.0..=ruler.bottom(), Stroke::new(1.0, visuals.text_color()));
+        ruler_painter.text(
+            Pos2::new(x + 3.0, ruler.top() + 2.0),
+            Align2::LEFT_TOP,
+            rate.timecode(f),
+            FontId::monospace(10.0),
+            visuals.weak_text_color(),
+        );
+        f += step;
+    }
+
+    // 現在フレーム
+    let cx = geo.x_of(app.frame as f64);
+    if cx >= content.left() && cx <= rect.right() {
+        painter.vline(cx, rect.top()..=rect.bottom(), Stroke::new(1.5, Color32::from_rgb(230, 60, 60)));
+    }
+
+    // 再生中はカーソルが画面外に出たら追従
+    if app.is_playing() && (cx > rect.right() - 20.0 || cx < content.left()) {
+        app.timeline.scroll_frame = app.frame as f32;
+    }
+}
+
+fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
+    let at = app.timeline.context_at;
+    ui.menu_button("ここに追加", |ui| {
+        for kind in [ObjectKind::Text, ObjectKind::Shape] {
+            if ui.button(kind.label()).clicked() {
+                let (f, l) = at.unwrap_or((app.frame, 0));
+                app.add_object(kind, f, Some(l), None);
+                ui.close();
+            }
+        }
+        ui.weak("動画・画像・音声はファイルをドロップ");
+    });
+    ui.separator();
+    let has_sel = app.selected.is_some();
+    if ui.add_enabled(has_sel, egui::Button::new("現在フレームで分割")).clicked() {
+        app.split_selected();
+        ui.close();
+    }
+    if ui.add_enabled(has_sel, egui::Button::new("削除")).clicked() {
+        app.delete_selected();
+        ui.close();
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "utl-format"
+description = "プロジェクトファイル(.utl)の保存/読込と AviUtl .exo の入出力"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+utl-core.workspace = true
+encoding_rs.workspace = true

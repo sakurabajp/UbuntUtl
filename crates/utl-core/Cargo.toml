@@ -1,0 +1,8 @@
+[package]
+name = "utl-core"
+description = "UbuntUtl のデータモデル(プロジェクト・タイムライン・オブジェクト・フィルタ)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]

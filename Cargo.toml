@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+
+[workspace.dependencies]
+utl-core = { path = "crates/utl-core" }
+utl-format = { path = "crates/utl-format" }
+utl-media = { path = "crates/utl-media" }
+eframe = "0.33"
+rfd = "0.15"
+encoding_rs = "0.8"
+
+# 依存クレート(egui等)は開発ビルドでも最適化してプレビューを軽くする
+[profile.dev.package."*"]
+opt-level = 2

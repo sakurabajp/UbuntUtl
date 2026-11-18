@@ -1,0 +1,185 @@
+//! 選択オブジェクトのプロパティ(AviUtl の「設定ダイアログ」に相当)。
+
+use crate::app::UtlApp;
+use eframe::egui::{self, DragValue};
+use utl_core::registry::{self, FilterRole, ParamKind};
+use utl_core::{Filter, Motion, ObjectId, Track, Value};
+
+pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
+    let Some(id) = app.selected else {
+        ui.add_space(8.0);
+        ui.weak("タイムライン上のオブジェクトを選択すると、ここで設定を編集できます。");
+        return;
+    };
+    let Some(orig) = app.project.get(id).cloned() else {
+        app.selected = None;
+        return;
+    };
+
+    // 選択オブジェクトのコピーを編集し、差分があれば Undo を記録して書き戻す
+    let mut obj = orig.clone();
+    let mut remove_filter = None;
+    let mut add_effect: Option<&'static str> = None;
+
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ui.heading(obj.display_name());
+        ui.weak(obj.kind().label());
+        ui.add_space(4.0);
+
+        egui::Grid::new("obj_range").num_columns(2).show(ui, |ui| {
+            // 表示は AviUtl と同じ 1 始まり
+            let mut start = obj.start + 1;
+            let mut end = obj.end + 1;
+            let mut layer = obj.layer + 1;
+            ui.label("開始フレーム");
+            ui.add(DragValue::new(&mut start).range(1..=u64::MAX));
+            ui.end_row();
+            ui.label("終了フレーム");
+            ui.add(DragValue::new(&mut end).range(start..=u64::MAX));
+            ui.end_row();
+            ui.label("レイヤー");
+            ui.add(DragValue::new(&mut layer).range(1..=utl_core::MAX_LAYERS));
+            ui.end_row();
+            obj.start = start - 1;
+            obj.end = (end - 1).max(obj.start);
+            obj.layer = layer - 1;
+            if !obj.audio {
+                ui.label("カメラ制御の対象");
+                ui.checkbox(&mut obj.camera, "");
+                ui.end_row();
+                ui.label("上のオブジェクトでクリッピング");
+                ui.checkbox(&mut obj.clipping, "");
+                ui.end_row();
+            }
+        });
+        ui.separator();
+
+        let n = obj.filters.len();
+        for (fi, f) in obj.filters.iter_mut().enumerate() {
+            let role = f.def().map(|d| d.role);
+            egui::CollapsingHeader::new(&f.name)
+                .id_salt(("filter", id.0, fi, n))
+                .default_open(true)
+                .show(ui, |ui| {
+                    filter_params(ui, id, fi, f);
+                    if role == Some(FilterRole::Effect) && ui.small_button("このフィルタを削除").clicked() {
+                        remove_filter = Some(fi);
+                    }
+                    if role.is_none() {
+                        ui.weak("未対応のフィルタです(値はそのまま保存・出力されます)");
+                    }
+                });
+        }
+
+        ui.separator();
+        egui::ComboBox::from_id_salt(("add_effect", id.0))
+            .selected_text("フィルタ効果を追加…")
+            .show_ui(ui, |ui| {
+                for def in registry::effects(obj.audio) {
+                    if ui.selectable_label(false, def.name).clicked() {
+                        add_effect = Some(def.name);
+                    }
+                }
+            });
+    });
+
+    if let Some(i) = remove_filter {
+        obj.filters.remove(i);
+    }
+    if let Some(name) = add_effect.and_then(Filter::new) {
+        obj.add_effect(name);
+    }
+    // 他オブジェクトと重なる位置・長さへの変更は取り消す
+    if !app.project.can_place(obj.layer, obj.start, obj.end, Some(id)) {
+        obj.layer = orig.layer;
+        obj.start = orig.start;
+        obj.end = orig.end;
+    }
+    if obj != orig {
+        app.begin_edit();
+        if let Some(o) = app.project.get_mut(id) {
+            *o = obj;
+        }
+    }
+}
+
+fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, f: &mut Filter) {
+    let def = f.def();
+    egui::Grid::new(("params", id.0, fi)).num_columns(2).striped(true).show(ui, |ui| {
+        for (pi, (key, value)) in f.params.iter_mut().enumerate() {
+            let kind = def.and_then(|d| d.param(key)).map(|p| p.kind);
+            ui.label(key.as_str());
+            ui.push_id(("param", id.0, fi, pi), |ui| param_widget(ui, kind, value));
+            ui.end_row();
+        }
+    });
+}
+
+fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, value: &mut Value) {
+    match (kind, value) {
+        (Some(ParamKind::Track { decimals, min, max }), Value::Track(t)) => track_widget(ui, t, decimals, min, max),
+        (Some(ParamKind::Int { min, max }), Value::Int(i)) => {
+            ui.add(DragValue::new(i).range(min..=max));
+        }
+        (_, Value::Bool(b)) => {
+            ui.checkbox(b, "");
+        }
+        (_, Value::Color(c)) => {
+            let mut rgb = [c.r, c.g, c.b];
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                (c.r, c.g, c.b) = (rgb[0], rgb[1], rgb[2]);
+            }
+        }
+        (_, Value::Text(s)) => {
+            ui.add(egui::TextEdit::multiline(s).desired_rows(3).desired_width(f32::INFINITY));
+        }
+        (_, Value::Path(p)) => {
+            ui.horizontal(|ui| {
+                if ui.button("参照…").clicked()
+                    && let Some(f) = rfd::FileDialog::new().pick_file()
+                {
+                    *p = f.to_string_lossy().into_owned();
+                }
+                ui.add(egui::TextEdit::singleline(p).desired_width(f32::INFINITY));
+            });
+        }
+        (_, Value::Str(s)) => {
+            ui.text_edit_singleline(s);
+        }
+        (_, Value::Raw(s)) => {
+            ui.add(egui::TextEdit::singleline(s).code_editor())
+                .on_hover_text("未対応のパラメータです(そのまま保存・出力されます)");
+        }
+        (_, Value::Track(t)) => track_widget(ui, t, 2, -1e9, 1e9),
+        (_, Value::Int(i)) => {
+            ui.add(DragValue::new(i));
+        }
+    }
+}
+
+fn track_widget(ui: &mut egui::Ui, t: &mut Track, decimals: u8, min: f64, max: f64) {
+    let speed = ((max - min) / 2000.0).clamp(0.01, 10.0);
+    ui.horizontal(|ui| {
+        ui.add(DragValue::new(&mut t.start).range(min..=max).fixed_decimals(decimals as usize).speed(speed));
+        let fixed = t.motion == Motion::Fixed;
+        egui::ComboBox::from_id_salt("motion")
+            .width(90.0)
+            .selected_text(t.motion.label())
+            .show_ui(ui, |ui| {
+                for m in [Motion::Fixed, Motion::Linear, Motion::Curve, Motion::Instant] {
+                    let label = m.label().to_string();
+                    ui.selectable_value(&mut t.motion, m, label);
+                }
+            });
+        if fixed && t.motion != Motion::Fixed {
+            // 移動を有効にしたときは終了値を開始値から始める
+            t.end = t.start;
+        }
+        if t.motion != Motion::Fixed {
+            ui.label("→");
+            ui.add(DragValue::new(&mut t.end).range(min..=max).fixed_decimals(decimals as usize).speed(speed));
+        } else {
+            t.end = t.start;
+        }
+    });
+}

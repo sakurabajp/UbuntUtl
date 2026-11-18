@@ -1,0 +1,55 @@
+# UbuntUtl
+
+Ubuntu で動く、AviUtl 拡張編集風のレイヤー型動画編集ソフト(開発初期段階)。
+
+- 言語: Rust / GUI: egui (eframe)
+- プロジェクト形式 `.utl` は AviUtl の `.exo` と同じ構造(UTF-8 テキスト)
+- AviUtl 向けに `.exo` をエクスポート / インポートできる
+
+## ビルドと実行
+
+```sh
+cargo run --release                       # 起動
+cargo run --release -- examples/sample.utl  # サンプルを開く
+cargo test                                # テスト
+```
+
+必要なもの: Rust 1.91 以上、日本語フォント(`fonts-noto-cjk` 推奨)。
+今後 FFmpeg バックエンドを追加する際は次も必要になります:
+
+```sh
+sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config clang
+```
+
+## 操作
+
+| 操作 | キー / マウス |
+|---|---|
+| 再生 / 停止 | Space |
+| 1 フレーム移動 | ← / → |
+| 先頭 / 末尾 | Home / End |
+| 分割 | S(選択オブジェクトを現在フレームで) |
+| 削除 | Delete |
+| 元に戻す / やり直し | Ctrl+Z / Ctrl+Y |
+| 保存 / 開く / 新規 | Ctrl+S / Ctrl+O / Ctrl+N |
+| タイムライン拡大縮小 | Ctrl+ホイール |
+| 横スクロール | Shift+ホイール |
+| 素材の追加 | ファイルをウィンドウへドラッグ&ドロップ |
+
+## AviUtl への引き継ぎ
+
+1. 「ファイル → AviUtl .exo をエクスポート」で、Linux→Windows のパス変換ルールを設定して書き出す
+2. AviUtl で同じ解像度・フレームレートの新規プロジェクトを作り、`.exo` をタイムラインへドロップ
+3. AviUtl 側で `.aup` として保存
+
+## 構成
+
+```
+crates/
+├─ utl-core    データモデル(GUI 非依存): プロジェクト / オブジェクト / フィルタ / 評価 / Undo
+├─ utl-format  .utl 保存・読込、.exo 入出力(Shift_JIS・パス変換)
+├─ utl-media   メディアバックエンドの抽象(FFmpeg 実装は今後)
+└─ ubuntutl    GUI アプリ(egui)
+```
+
+設計の詳細は [docs/DESIGN.md](docs/DESIGN.md) を参照。

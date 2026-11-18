@@ -1,0 +1,307 @@
+//! Project ⇔ 拡張編集形式の INI ドキュメント の変換(.utl / .exo 共通部分)。
+
+use crate::ini::{Document, Section};
+use crate::path_map::PathMap;
+use crate::FormatError;
+use utl_core::registry::{format_value, ParamKind};
+use utl_core::{Filter, FrameRate, Project, ProjectSettings, TimelineObject, Value};
+
+/// .exo の text は UTF-16LE を 16 進で 4096 文字(=2048 バイト)に固定長で格納する
+const EXO_TEXT_HEX_LEN: usize = 4096;
+
+pub(crate) enum Flavor<'a> {
+    /// UbuntUtl ネイティブ形式(UTF-8, Linux パス, テキストはエスケープ)
+    Native,
+    /// AviUtl .exo(Shift_JIS, Windows パス, テキストは UTF-16LE hex)
+    Exo(&'a PathMap),
+}
+
+// ---------------------------------------------------------------- テキスト
+
+fn escape_text(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => {}
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+fn unescape_text(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('n') => o.push('\n'),
+                Some(other) => o.push(other),
+                None => o.push('\\'),
+            }
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+pub(crate) fn encode_exo_text(s: &str, warnings: &mut Vec<String>) -> String {
+    let crlf = s.replace("\r\n", "\n").replace('\n', "\r\n");
+    let mut units: Vec<u16> = crlf.encode_utf16().collect();
+    // 末尾に NUL 終端が入る分を残す
+    let max_units = EXO_TEXT_HEX_LEN / 4 - 1;
+    if units.len() > max_units {
+        warnings.push(format!("テキストが長すぎるため {max_units} 文字(UTF-16)で切り詰めました"));
+        units.truncate(max_units);
+    }
+    let mut hex = String::with_capacity(EXO_TEXT_HEX_LEN);
+    for u in units {
+        let [lo, hi] = u.to_le_bytes();
+        hex.push_str(&format!("{lo:02x}{hi:02x}"));
+    }
+    while hex.len() < EXO_TEXT_HEX_LEN {
+        hex.push('0');
+    }
+    hex
+}
+
+pub(crate) fn decode_exo_text(hex: &str) -> Option<String> {
+    let bytes = hex.trim().as_bytes();
+    let mut units = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        let s = std::str::from_utf8(chunk).ok()?;
+        let lo = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let hi = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let u = u16::from_le_bytes([lo, hi]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    Some(String::from_utf16_lossy(&units).replace("\r\n", "\n"))
+}
+
+// ---------------------------------------------------------------- 書き出し
+
+pub(crate) fn project_to_doc(project: &Project, flavor: &Flavor, warnings: &mut Vec<String>) -> Document {
+    let mut doc = Document::default();
+    if let Flavor::Native = flavor {
+        let mut h = Section::new("utl");
+        h.push("version", crate::native::VERSION.to_string());
+        doc.sections.push(h);
+    }
+
+    let s = &project.settings;
+    let mut ex = Section::new("exedit");
+    ex.push("width", s.width.to_string());
+    ex.push("height", s.height.to_string());
+    ex.push("rate", s.rate.rate.to_string());
+    ex.push("scale", s.rate.scale.to_string());
+    ex.push("length", project.length().max(1).to_string());
+    ex.push("audio_rate", s.audio_rate.to_string());
+    ex.push("audio_ch", s.audio_ch.to_string());
+    doc.sections.push(ex);
+
+    // AviUtl に読ませる際に自然な順序(開始フレーム → レイヤー)で並べる
+    let mut objs: Vec<&TimelineObject> = project.objects().iter().collect();
+    objs.sort_by_key(|o| (o.start, o.layer));
+
+    for (i, o) in objs.iter().enumerate() {
+        let mut sec = Section::new(i.to_string());
+        sec.push("start", (o.start + 1).to_string());
+        sec.push("end", (o.end + 1).to_string());
+        sec.push("layer", (o.layer + 1).to_string());
+        if let Some(g) = o.group {
+            sec.push("group", g.to_string());
+        }
+        sec.push("overlay", u8::from(o.overlay).to_string());
+        if o.audio {
+            sec.push("audio", "1");
+        } else {
+            sec.push("camera", u8::from(o.camera).to_string());
+        }
+        if o.clipping {
+            sec.push("clipping", "1");
+        }
+        for (k, v) in &o.extra {
+            sec.push(k.clone(), v.clone());
+        }
+        doc.sections.push(sec);
+
+        for (j, f) in o.filters.iter().enumerate() {
+            let mut fs = Section::new(format!("{i}.{j}"));
+            fs.push("_name", f.name.clone());
+            let def = f.def();
+            for (key, value) in &f.params {
+                let kind = def.and_then(|d| d.param(key)).map(|p| p.kind);
+                let s = match (value, flavor) {
+                    (Value::Text(t), Flavor::Native) => escape_text(t),
+                    (Value::Text(t), Flavor::Exo(_)) => encode_exo_text(t, warnings),
+                    (Value::Path(p), Flavor::Exo(map)) => map.to_windows(p),
+                    (v, _) => format_value(kind.as_ref(), v),
+                };
+                if let Flavor::Exo(_) = flavor
+                    && encoding_rs::SHIFT_JIS.encode(&s).2
+                {
+                    warnings.push(format!(
+                        "オブジェクト{}「{}」の {} に Shift_JIS で表せない文字があります",
+                        i,
+                        f.name,
+                        key
+                    ));
+                }
+                fs.push(key.clone(), s);
+            }
+            doc.sections.push(fs);
+        }
+    }
+    doc
+}
+
+// ---------------------------------------------------------------- 読み込み
+
+fn parse_u<T: std::str::FromStr>(sec: &Section, key: &str) -> Result<T, FormatError> {
+    let raw = sec
+        .get(key)
+        .ok_or_else(|| FormatError::Invalid(format!("[{}] に {key} がありません", sec.name)))?;
+    raw.trim()
+        .parse()
+        .map_err(|_| FormatError::Invalid(format!("[{}] の {key}={raw} が不正です", sec.name)))
+}
+
+pub(crate) fn doc_to_project(doc: &Document, flavor: &Flavor, warnings: &mut Vec<String>) -> Result<Project, FormatError> {
+    let ex = doc
+        .section("exedit")
+        .ok_or_else(|| FormatError::Invalid("[exedit] セクションがありません".into()))?;
+    let settings = ProjectSettings {
+        width: parse_u(ex, "width")?,
+        height: parse_u(ex, "height")?,
+        rate: FrameRate::new(parse_u(ex, "rate")?, parse_u::<u32>(ex, "scale")?.max(1)),
+        audio_rate: parse_u(ex, "audio_rate").unwrap_or(48000),
+        audio_ch: parse_u(ex, "audio_ch").unwrap_or(2),
+    };
+    let mut project = Project::new(settings);
+
+    let mut current: Option<(String, TimelineObject)> = None;
+    let flush = |cur: &mut Option<(String, TimelineObject)>, project: &mut Project, warnings: &mut Vec<String>| {
+        if let Some((name, obj)) = cur.take() {
+            if project.can_place(obj.layer, obj.start, obj.end, None) {
+                project.add(obj);
+            } else {
+                warnings.push(format!("オブジェクト[{name}]が他と重なっているため読み込みませんでした"));
+            }
+        }
+    };
+
+    for sec in &doc.sections {
+        let name = sec.name.as_str();
+        if name.is_empty() || !name.bytes().next().unwrap().is_ascii_digit() {
+            continue;
+        }
+        match name.split_once('.') {
+            None => {
+                flush(&mut current, &mut project, warnings);
+                current = Some((name.to_string(), parse_object(sec)?));
+            }
+            Some((parent, _)) => {
+                let Some((cur_name, obj)) = current.as_mut() else {
+                    warnings.push(format!("[{name}] の親オブジェクトがありません"));
+                    continue;
+                };
+                if cur_name != parent {
+                    warnings.push(format!("[{name}] の親オブジェクトが一致しません"));
+                    continue;
+                }
+                obj.filters.push(parse_filter(sec, flavor));
+            }
+        }
+    }
+    flush(&mut current, &mut project, warnings);
+
+    for o in project.objects() {
+        if o.extra.iter().any(|(k, _)| k == "chain") {
+            warnings.push("中間点(chain)は未対応のため、区間ごとの別オブジェクトとして読み込みました".into());
+            break;
+        }
+    }
+    Ok(project)
+}
+
+fn parse_object(sec: &Section) -> Result<TimelineObject, FormatError> {
+    let start: u64 = parse_u(sec, "start")?;
+    let end: u64 = parse_u(sec, "end")?;
+    let layer: u32 = parse_u(sec, "layer")?;
+    if start == 0 || end < start || layer == 0 {
+        return Err(FormatError::Invalid(format!("[{}] の start/end/layer が不正です", sec.name)));
+    }
+    let mut o = TimelineObject::new(utl_core::ObjectKind::Other, layer - 1, start - 1, end - 1);
+    o.filters.clear();
+    o.audio = false;
+    for (k, v) in &sec.entries {
+        let b = v.trim() == "1";
+        match k.as_str() {
+            "start" | "end" | "layer" => {}
+            "group" => o.group = v.trim().parse().ok(),
+            "overlay" => o.overlay = b,
+            "camera" => o.camera = b,
+            "audio" => o.audio = b,
+            "clipping" => o.clipping = b,
+            _ => o.extra.push((k.clone(), v.clone())),
+        }
+    }
+    Ok(o)
+}
+
+fn parse_filter(sec: &Section, flavor: &Flavor) -> Filter {
+    let name = sec.get("_name").unwrap_or("").to_string();
+    let def = utl_core::registry::find(&name);
+    let mut f = Filter { name, params: Vec::new() };
+    for (k, raw) in &sec.entries {
+        if k == "_name" {
+            continue;
+        }
+        let kind = def.and_then(|d| d.param(k)).map(|p| p.kind);
+        let value = match kind {
+            Some(ParamKind::Text) => {
+                let decoded = match flavor {
+                    Flavor::Native => Some(unescape_text(raw)),
+                    Flavor::Exo(_) => decode_exo_text(raw),
+                };
+                decoded.map(Value::Text).unwrap_or_else(|| Value::Raw(raw.clone()))
+            }
+            Some(ParamKind::Path) => Value::Path(match flavor {
+                Flavor::Native => raw.clone(),
+                Flavor::Exo(map) => map.to_linux(raw),
+            }),
+            Some(kind) => kind.parse(raw),
+            None => Value::Raw(raw.clone()),
+        };
+        f.params.push((k.clone(), value));
+    }
+    f.normalize();
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exo_text_roundtrip() {
+        let mut w = Vec::new();
+        let hex = encode_exo_text("あいう\nabc", &mut w);
+        assert_eq!(hex.len(), EXO_TEXT_HEX_LEN);
+        assert!(hex.starts_with("423044304630"));
+        assert_eq!(decode_exo_text(&hex).unwrap(), "あいう\nabc");
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn native_text_escape() {
+        let s = "a\\b\nc";
+        assert_eq!(unescape_text(&escape_text(s)), s);
+    }
+}

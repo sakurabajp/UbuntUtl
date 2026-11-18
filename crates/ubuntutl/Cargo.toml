@@ -1,0 +1,13 @@
+[package]
+name = "ubuntutl"
+description = "Ubuntu 向けレイヤー型動画編集ソフト (GUI)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+utl-core.workspace = true
+utl-format.workspace = true
+utl-media.workspace = true
+eframe.workspace = true
+rfd.workspace = true

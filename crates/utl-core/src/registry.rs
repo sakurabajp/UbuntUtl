@@ -1,0 +1,289 @@
+//! 組み込みフィルタ(オブジェクト・フィルタ効果)の定義表。
+//!
+//! フィルタ名・パラメータ名・並び順・小数桁は AviUtl 拡張編集の `.exo` 出力に合わせている。
+//! ここに無いフィルタも読み込み時は `Value::Raw` として保持され、そのまま書き出される。
+
+use crate::value::{Color, Track, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParamKind {
+    /// トラックバー(開始値・終了値・移動方法)
+    Track { decimals: u8, min: f64, max: f64 },
+    Int { min: i64, max: i64 },
+    Bool,
+    Color,
+    Text,
+    Path,
+    Str,
+}
+
+impl ParamKind {
+    /// 文字列から値を作る。解釈できない場合は `Value::Raw`。
+    /// `Text` / `Path` は保存形式ごとのデコード後の文字列を渡すこと。
+    pub fn parse(&self, s: &str) -> Value {
+        let parsed = match self {
+            ParamKind::Track { .. } => Track::parse(s).map(Value::Track),
+            ParamKind::Int { .. } => s.trim().parse().ok().map(Value::Int),
+            ParamKind::Bool => match s.trim() {
+                "0" => Some(Value::Bool(false)),
+                "1" => Some(Value::Bool(true)),
+                _ => None,
+            },
+            ParamKind::Color => Color::parse_hex(s).map(Value::Color),
+            ParamKind::Text => Some(Value::Text(s.to_string())),
+            ParamKind::Path => Some(Value::Path(s.to_string())),
+            ParamKind::Str => Some(Value::Str(s.to_string())),
+        };
+        parsed.unwrap_or_else(|| Value::Raw(s.to_string()))
+    }
+
+    /// 値を `.exo` 形式の文字列にする(Text / Path はそのままの文字列を返す)。
+    pub fn format(&self, v: &Value) -> String {
+        format_value(Some(self), v)
+    }
+}
+
+/// 値を文字列化する。`kind` が分かればトラックの小数桁に使う。
+pub fn format_value(kind: Option<&ParamKind>, v: &Value) -> String {
+    match v {
+        Value::Track(t) => {
+            let decimals = match kind {
+                Some(ParamKind::Track { decimals, .. }) => *decimals,
+                _ => 1,
+            };
+            t.format(decimals)
+        }
+        Value::Int(i) => i.to_string(),
+        Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        Value::Color(c) => c.to_hex(),
+        Value::Text(s) | Value::Path(s) | Value::Str(s) | Value::Raw(s) => s.clone(),
+    }
+}
+
+#[derive(Debug)]
+pub struct ParamDef {
+    pub key: &'static str,
+    pub kind: ParamKind,
+    /// `.exo` 形式でのデフォルト値
+    pub default: &'static str,
+}
+
+impl ParamDef {
+    pub fn default_value(&self) -> Value {
+        self.kind.parse(self.default)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterRole {
+    /// オブジェクト本体(動画ファイル・テキスト等)。必ずフィルタ列の先頭
+    Source,
+    /// フィルタ効果(ぼかし等)
+    Effect,
+    /// 標準描画 / 標準再生。必ずフィルタ列の末尾
+    Output,
+}
+
+#[derive(Debug)]
+pub struct FilterDef {
+    pub name: &'static str,
+    pub role: FilterRole,
+    /// 音声系フィルタか
+    pub audio: bool,
+    pub params: &'static [ParamDef],
+}
+
+impl FilterDef {
+    pub fn param(&self, key: &str) -> Option<&'static ParamDef> {
+        self.params.iter().find(|p| p.key == key)
+    }
+}
+
+const fn tr(key: &'static str, decimals: u8, min: f64, max: f64, default: &'static str) -> ParamDef {
+    ParamDef { key, kind: ParamKind::Track { decimals, min, max }, default }
+}
+const fn int(key: &'static str, min: i64, max: i64, default: &'static str) -> ParamDef {
+    ParamDef { key, kind: ParamKind::Int { min, max }, default }
+}
+const fn flag(key: &'static str, default: &'static str) -> ParamDef {
+    ParamDef { key, kind: ParamKind::Bool, default }
+}
+const fn color(key: &'static str, default: &'static str) -> ParamDef {
+    ParamDef { key, kind: ParamKind::Color, default }
+}
+const fn text(key: &'static str) -> ParamDef {
+    ParamDef { key, kind: ParamKind::Text, default: "" }
+}
+const fn path(key: &'static str) -> ParamDef {
+    ParamDef { key, kind: ParamKind::Path, default: "" }
+}
+const fn string(key: &'static str, default: &'static str) -> ParamDef {
+    ParamDef { key, kind: ParamKind::Str, default }
+}
+
+pub const VIDEO_FILE: &str = "動画ファイル";
+pub const IMAGE_FILE: &str = "画像ファイル";
+pub const AUDIO_FILE: &str = "音声ファイル";
+pub const TEXT: &str = "テキスト";
+pub const SHAPE: &str = "図形";
+pub const STANDARD_DRAW: &str = "標準描画";
+pub const STANDARD_PLAY: &str = "標準再生";
+
+static FILTERS: &[FilterDef] = &[
+    // ---- オブジェクト本体(映像) ----
+    FilterDef {
+        name: VIDEO_FILE,
+        role: FilterRole::Source,
+        audio: false,
+        params: &[
+            tr("再生位置", 0, 1.0, 9_999_999.0, "1"),
+            tr("再生速度", 1, -2000.0, 2000.0, "100.0"),
+            flag("ループ再生", "0"),
+            flag("アルファチャンネルを読み込む", "0"),
+            path("file"),
+        ],
+    },
+    FilterDef { name: IMAGE_FILE, role: FilterRole::Source, audio: false, params: &[path("file")] },
+    FilterDef {
+        name: TEXT,
+        role: FilterRole::Source,
+        audio: false,
+        params: &[
+            tr("サイズ", 0, 1.0, 1000.0, "34"),
+            tr("表示速度", 1, 0.0, 800.0, "0.0"),
+            flag("文字毎に個別オブジェクト", "0"),
+            flag("移動座標上に表示する", "0"),
+            flag("自動スクロール", "0"),
+            flag("B", "0"),
+            flag("I", "0"),
+            int("type", 0, 4, "0"),
+            flag("autoadjust", "0"),
+            flag("soft", "1"),
+            flag("monospace", "0"),
+            int("align", 0, 8, "0"),
+            int("spacing_x", -100, 100, "0"),
+            int("spacing_y", -100, 100, "0"),
+            flag("precision", "1"),
+            color("color", "ffffff"),
+            color("color2", "000000"),
+            string("font", "MS UI Gothic"),
+            text("text"),
+        ],
+    },
+    FilterDef {
+        name: SHAPE,
+        role: FilterRole::Source,
+        audio: false,
+        params: &[
+            tr("サイズ", 0, 0.0, 4000.0, "100"),
+            tr("縦横比", 1, -100.0, 100.0, "0.0"),
+            tr("ライン幅", 0, 0.0, 4000.0, "4000"),
+            int("type", 0, 6, "1"),
+            color("color", "ffffff"),
+            string("name", ""),
+        ],
+    },
+    // ---- オブジェクト本体(音声) ----
+    FilterDef {
+        name: AUDIO_FILE,
+        role: FilterRole::Source,
+        audio: true,
+        params: &[
+            tr("再生位置", 2, 0.0, 99_999.0, "0.00"),
+            tr("再生速度", 1, 10.0, 800.0, "100.0"),
+            flag("ループ再生", "0"),
+            flag("動画ファイルと連携", "0"),
+            path("file"),
+        ],
+    },
+    // ---- 出力 ----
+    FilterDef {
+        name: STANDARD_DRAW,
+        role: FilterRole::Output,
+        audio: false,
+        params: &[
+            tr("X", 1, -99_999.0, 99_999.0, "0.0"),
+            tr("Y", 1, -99_999.0, 99_999.0, "0.0"),
+            tr("Z", 1, -99_999.0, 99_999.0, "0.0"),
+            tr("拡大率", 2, 0.0, 5000.0, "100.00"),
+            tr("透明度", 1, 0.0, 100.0, "0.0"),
+            tr("回転", 2, -3600.0, 3600.0, "0.00"),
+            int("blend", 0, 12, "0"),
+        ],
+    },
+    FilterDef {
+        name: STANDARD_PLAY,
+        role: FilterRole::Output,
+        audio: true,
+        params: &[tr("音量", 1, 0.0, 500.0, "100.0"), tr("左右", 1, -100.0, 100.0, "0.0")],
+    },
+    // ---- フィルタ効果 ----
+    FilterDef {
+        name: "色調補正",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[
+            tr("明るさ", 1, 0.0, 200.0, "100.0"),
+            tr("ﾗｲﾄｺﾝﾄﾗｽﾄ", 1, 0.0, 200.0, "100.0"),
+            tr("色相", 1, -360.0, 360.0, "0.0"),
+            tr("輝度", 1, 0.0, 200.0, "100.0"),
+            tr("彩度", 1, 0.0, 200.0, "100.0"),
+            flag("飽和する", "0"),
+        ],
+    },
+    FilterDef {
+        name: "ぼかし",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[
+            tr("範囲", 0, 0.0, 500.0, "4"),
+            tr("縦横比", 1, -100.0, 100.0, "0.0"),
+            tr("光の強さ", 0, 0.0, 100.0, "0"),
+            flag("サイズ固定", "0"),
+        ],
+    },
+    FilterDef {
+        name: "縁取り",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[
+            tr("サイズ", 0, 0.0, 500.0, "3"),
+            tr("ぼかし", 0, 0.0, 100.0, "10"),
+            color("color", "000000"),
+            path("file"),
+        ],
+    },
+];
+
+/// 全組み込みフィルタ定義。
+pub fn filters() -> &'static [FilterDef] {
+    FILTERS
+}
+
+pub fn find(name: &str) -> Option<&'static FilterDef> {
+    FILTERS.iter().find(|f| f.name == name)
+}
+
+/// 指定の種別(映像/音声)に追加できるフィルタ効果。
+pub fn effects(audio: bool) -> impl Iterator<Item = &'static FilterDef> {
+    FILTERS.iter().filter(move |f| f.role == FilterRole::Effect && f.audio == audio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_parse() {
+        for f in filters() {
+            for p in f.params {
+                assert!(
+                    !matches!(p.default_value(), Value::Raw(_)),
+                    "{}::{} のデフォルト値が不正",
+                    f.name,
+                    p.key
+                );
+            }
+        }
+    }
+}

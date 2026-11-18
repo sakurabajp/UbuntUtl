@@ -1,0 +1,202 @@
+//! ダイアログ類(未保存確認・メッセージ・プロジェクト設定・.exo エクスポート)。
+
+use crate::app::{Pending, UtlApp};
+use eframe::egui::{self, DragValue};
+use std::path::PathBuf;
+use utl_core::{FrameRate, ProjectSettings, Value};
+use utl_format::PathRule;
+
+#[derive(Default)]
+pub struct DialogState {
+    pub confirm: Option<(Pending, Option<PathBuf>)>,
+    message: Option<(String, Vec<String>)>,
+    settings: Option<ProjectSettings>,
+    pub exo_export: bool,
+}
+
+impl DialogState {
+    pub fn show_message(&mut self, title: impl Into<String>, lines: Vec<String>) {
+        self.message = Some((title.into(), lines));
+    }
+
+    pub fn open_settings(&mut self, current: &ProjectSettings) {
+        self.settings = Some(current.clone());
+    }
+}
+
+pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
+    confirm_dialog(app, ctx);
+    message_dialog(app, ctx);
+    settings_dialog(app, ctx);
+    exo_dialog(app, ctx);
+}
+
+fn confirm_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some((action, path)) = app.dialogs.confirm.clone() else { return };
+    let mut close = false;
+    egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
+        ui.heading("未保存の変更があります");
+        ui.label("変更を保存しますか?");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("保存する").clicked() {
+                close = true;
+                if app.save() {
+                    app.perform(action, path.clone());
+                }
+            }
+            if ui.button("保存しない").clicked() {
+                close = true;
+                app.dirty = false;
+                app.perform(action, path.clone());
+            }
+            if ui.button("キャンセル").clicked() {
+                close = true;
+            }
+        });
+    });
+    if close {
+        app.dialogs.confirm = None;
+    }
+}
+
+fn message_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some((title, lines)) = &app.dialogs.message else { return };
+    let mut close = false;
+    egui::Modal::new(egui::Id::new("message")).show(ctx, |ui| {
+        ui.heading(title.as_str());
+        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            for l in lines {
+                ui.label(format!("・{l}"));
+            }
+        });
+        ui.add_space(8.0);
+        if ui.button("OK").clicked() {
+            close = true;
+        }
+    });
+    if close {
+        app.dialogs.message = None;
+    }
+}
+
+fn settings_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some(mut s) = app.dialogs.settings.take() else { return };
+    let mut open = true;
+    let mut apply = false;
+    egui::Window::new("プロジェクト設定").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
+            ui.label("画像サイズ");
+            ui.horizontal(|ui| {
+                ui.add(DragValue::new(&mut s.width).range(16..=8192));
+                ui.label("×");
+                ui.add(DragValue::new(&mut s.height).range(16..=8192));
+            });
+            ui.end_row();
+            ui.label("フレームレート");
+            ui.horizontal(|ui| {
+                ui.add(DragValue::new(&mut s.rate.rate).range(1..=240_000));
+                ui.label("/");
+                ui.add(DragValue::new(&mut s.rate.scale).range(1..=10_000));
+                ui.label(format!("= {:.3} fps", s.rate.fps()));
+            });
+            ui.end_row();
+            ui.label("");
+            ui.horizontal(|ui| {
+                for (label, r) in [("24", FrameRate::new(24, 1)), ("29.97", FrameRate::new(30000, 1001)), ("30", FrameRate::new(30, 1)), ("60", FrameRate::new(60, 1))] {
+                    if ui.small_button(label).clicked() {
+                        s.rate = r;
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("音声サンプリングレート");
+            egui::ComboBox::from_id_salt("audio_rate").selected_text(format!("{} Hz", s.audio_rate)).show_ui(ui, |ui| {
+                for r in [44100, 48000] {
+                    ui.selectable_value(&mut s.audio_rate, r, format!("{r} Hz"));
+                }
+            });
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        ui.weak("フレームレートを変更しても、オブジェクトのフレーム位置は変わりません。");
+        if ui.button("適用").clicked() {
+            apply = true;
+        }
+    });
+    if apply {
+        if s != app.project.settings {
+            app.begin_edit();
+            app.project.settings = s;
+        }
+    } else if open {
+        app.dialogs.settings = Some(s);
+    }
+}
+
+fn exo_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    if !app.dialogs.exo_export {
+        return;
+    }
+    let mut open = true;
+    let mut export = false;
+    egui::Window::new("AviUtl .exo エクスポート").open(&mut open).collapsible(false).default_width(560.0).show(ctx, |ui| {
+        ui.label("AviUtl(Windows)側で素材ファイルを参照できるよう、パスの置き換えルールを設定します。");
+        ui.weak("例: /home/user/videos → D:\\videos  (一致しない場合の扱いは下のチェックで指定)");
+        ui.add_space(6.0);
+        let map = &mut app.path_map;
+        let mut remove = None;
+        egui::Grid::new("rules").num_columns(3).striped(true).show(ui, |ui| {
+            ui.strong("Linux 側のフォルダ");
+            ui.strong("Windows 側のフォルダ");
+            ui.label("");
+            ui.end_row();
+            for (i, r) in map.rules.iter_mut().enumerate() {
+                ui.text_edit_singleline(&mut r.linux);
+                ui.text_edit_singleline(&mut r.windows);
+                if ui.small_button("削除").clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = remove {
+            map.rules.remove(i);
+        }
+        if ui.button("ルールを追加").clicked() {
+            map.rules.push(PathRule { linux: String::new(), windows: String::new() });
+        }
+        ui.checkbox(&mut map.wine_fallback, "一致しないパスは Wine 形式 (Z:\\home\\…) にする");
+
+        // 変換結果のプレビュー
+        let files: Vec<String> = app
+            .project
+            .objects()
+            .iter()
+            .filter_map(|o| match o.source().and_then(|f| f.get("file")) {
+                Some(Value::Path(p)) if !p.is_empty() => Some(p.clone()),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !files.is_empty() {
+            ui.separator();
+            ui.strong("変換結果");
+            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                for f in files {
+                    ui.monospace(format!("{f}\n  → {}", app.path_map.to_windows(&f)));
+                }
+            });
+        }
+        ui.separator();
+        ui.weak(".aup(AviUtl プロジェクト)の直接出力は未対応です。AviUtl で新規プロジェクトを作成し、\n書き出した .exo をタイムラインへドラッグ&ドロップしてから .aup として保存してください。");
+        if ui.button("エクスポート…").clicked() {
+            export = true;
+        }
+    });
+    if export {
+        app.export_exo();
+    }
+    app.dialogs.exo_export = open && !export;
+}

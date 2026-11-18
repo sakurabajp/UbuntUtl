@@ -1,0 +1,611 @@
+//! アプリケーション状態・メニュー・ショートカット・ファイル操作。
+
+use crate::{dialogs, fonts, preview, properties, timeline};
+use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use utl_core::{Frame, History, ObjectId, ObjectKind, Project, ProjectSettings, TimelineObject, Value};
+use utl_format::{exo, native, ExoOptions, PathMap};
+
+const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+const REDO2: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+
+/// 未保存確認が必要な操作
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pending {
+    New,
+    Open,
+    Quit,
+}
+
+struct Playback {
+    started: Instant,
+    start_frame: Frame,
+}
+
+pub struct UtlApp {
+    pub project: Project,
+    pub path: Option<PathBuf>,
+    pub dirty: bool,
+    history: History,
+    /// 連続した編集(ドラッグ中・テキスト入力中)を 1 つの Undo 単位にまとめるためのフラグ
+    in_edit: bool,
+    pub selected: Option<ObjectId>,
+    /// 現在フレーム(0 始まり)
+    pub frame: Frame,
+    playback: Option<Playback>,
+    pub timeline: timeline::TimelineState,
+    pub path_map: PathMap,
+    pub dialogs: dialogs::DialogState,
+    pub status: String,
+    allow_close: bool,
+    title: String,
+}
+
+impl UtlApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+        fonts::install_japanese_font(&cc.egui_ctx);
+        let mut app = Self {
+            project: Project::new(ProjectSettings::default()),
+            path: None,
+            dirty: false,
+            history: History::default(),
+            in_edit: false,
+            selected: None,
+            frame: 0,
+            playback: None,
+            timeline: timeline::TimelineState::default(),
+            path_map: PathMap::default(),
+            dialogs: dialogs::DialogState::default(),
+            status: "準備完了".into(),
+            allow_close: false,
+            title: String::new(),
+        };
+        if let Some(p) = initial_file {
+            app.open_path(&p);
+        }
+        app
+    }
+
+    // ------------------------------------------------------------ 編集
+
+    /// プロジェクトを変更する直前に呼ぶ(Undo 用のスナップショットを取る)。
+    pub fn begin_edit(&mut self) {
+        if !self.in_edit {
+            self.history.checkpoint(&self.project);
+            self.in_edit = true;
+        }
+        self.dirty = true;
+    }
+
+    /// 単発の編集(削除・分割など)用。前の編集とまとめないよう区切る。
+    fn single_edit(&mut self) {
+        self.in_edit = false;
+        self.begin_edit();
+        self.in_edit = false;
+    }
+
+    pub fn undo(&mut self) {
+        self.in_edit = false;
+        if self.history.undo(&mut self.project) {
+            self.dirty = true;
+            self.fix_selection();
+            self.status = "元に戻しました".into();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        self.in_edit = false;
+        if self.history.redo(&mut self.project) {
+            self.dirty = true;
+            self.fix_selection();
+            self.status = "やり直しました".into();
+        }
+    }
+
+    fn fix_selection(&mut self) {
+        if self.selected.is_some_and(|id| self.project.get(id).is_none()) {
+            self.selected = None;
+        }
+    }
+
+    /// 現在フレームにオブジェクトを追加する。
+    pub fn add_object(&mut self, kind: ObjectKind, at: Frame, layer: Option<u32>, file: Option<&Path>) -> Option<ObjectId> {
+        let len = self.project.settings.rate.secs_to_frame(5.0).max(1);
+        let (start, end) = (at, at + len - 1);
+        let layer = match layer {
+            Some(l) if self.project.can_place(l, start, end, None) => l,
+            _ => match self.project.first_free_layer(start, end) {
+                Some(l) => l,
+                None => {
+                    self.status = "空いているレイヤーがありません".into();
+                    return None;
+                }
+            },
+        };
+        let mut obj = TimelineObject::new(kind, layer, start, end);
+        if let (Some(f), Some(src)) = (file, obj.source_mut()) {
+            src.set("file", Value::Path(f.to_string_lossy().into_owned()));
+        }
+        if kind == ObjectKind::Text
+            && let Some(src) = obj.source_mut()
+        {
+            src.set("text", Value::Text("テキスト".into()));
+        }
+        self.single_edit();
+        let id = self.project.add(obj);
+        self.selected = Some(id);
+        self.status = format!("{}を追加しました", kind.label());
+        Some(id)
+    }
+
+    /// ファイルをドロップしたときの追加。動画は音声とグループ化して 2 レイヤーに置く(AviUtl と同じ挙動)。
+    fn add_file(&mut self, path: &Path, layer: Option<u32>) {
+        let Some(kind) = utl_media::guess_kind(path) else {
+            match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+                Some("utl" | "exo") => self.request(Pending::Open, Some(path.to_path_buf())),
+                _ => self.status = format!("未対応のファイルです: {}", path.display()),
+            }
+            return;
+        };
+        let at = self.frame;
+        let Some(id) = self.add_object(kind, at, layer, Some(path)) else { return };
+        if kind == ObjectKind::Video {
+            let video_layer = self.project.get(id).map(|o| o.layer);
+            if let Some(aid) = self.add_object(ObjectKind::Audio, at, video_layer.map(|l| l + 1), Some(path)) {
+                let group = self.project.objects().iter().filter_map(|o| o.group).max().unwrap_or(0) + 1;
+                for oid in [id, aid] {
+                    if let Some(o) = self.project.get_mut(oid) {
+                        o.group = Some(group);
+                    }
+                }
+                self.selected = Some(id);
+            }
+        }
+    }
+
+    pub fn delete_selected(&mut self) {
+        if let Some(id) = self.selected.take() {
+            self.single_edit();
+            self.project.remove(id);
+            self.status = "削除しました".into();
+        }
+    }
+
+    pub fn split_selected(&mut self) {
+        let Some(id) = self.selected else { return };
+        let frame = self.frame;
+        if self.project.get(id).is_some_and(|o| frame > o.start && frame <= o.end) {
+            self.single_edit();
+            self.project.split(id, frame);
+            self.status = "分割しました".into();
+        } else {
+            self.status = "現在フレームが選択オブジェクトの範囲外のため分割できません".into();
+        }
+    }
+
+    // ------------------------------------------------------------ 再生
+
+    pub fn is_playing(&self) -> bool {
+        self.playback.is_some()
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.playback.take().is_none() {
+            let len = self.project.length();
+            if self.frame + 1 >= len {
+                self.frame = 0;
+            }
+            self.playback = Some(Playback { started: Instant::now(), start_frame: self.frame });
+        }
+    }
+
+    pub fn seek(&mut self, frame: Frame) {
+        self.frame = frame;
+        if let Some(pb) = &mut self.playback {
+            pb.started = Instant::now();
+            pb.start_frame = frame;
+        }
+    }
+
+    fn tick_playback(&mut self, ctx: &egui::Context) {
+        let Some(pb) = &self.playback else { return };
+        let len = self.project.length();
+        let f = pb.start_frame + self.project.settings.rate.secs_to_frame(pb.started.elapsed().as_secs_f64());
+        if f + 1 >= len {
+            self.frame = len.saturating_sub(1);
+            self.playback = None;
+        } else {
+            self.frame = f;
+            ctx.request_repaint();
+        }
+    }
+
+    // ------------------------------------------------------------ ファイル
+
+    /// 未保存の変更があれば確認してから実行する。
+    pub fn request(&mut self, action: Pending, open_path: Option<PathBuf>) {
+        if self.dirty {
+            self.dialogs.confirm = Some((action, open_path));
+        } else {
+            self.perform(action, open_path);
+        }
+    }
+
+    pub fn perform(&mut self, action: Pending, open_path: Option<PathBuf>) {
+        match action {
+            Pending::New => {
+                self.replace_project(Project::new(ProjectSettings::default()), None);
+                self.status = "新規プロジェクト".into();
+            }
+            Pending::Open => {
+                let path = open_path.or_else(|| {
+                    rfd::FileDialog::new()
+                        .add_filter("プロジェクト / AviUtl オブジェクト", &[native::EXTENSION, exo::EXTENSION])
+                        .pick_file()
+                });
+                if let Some(p) = path {
+                    self.open_path(&p);
+                }
+            }
+            Pending::Quit => self.allow_close = true,
+        }
+    }
+
+    fn replace_project(&mut self, project: Project, path: Option<PathBuf>) {
+        self.project = project;
+        self.path = path;
+        self.dirty = false;
+        self.history.clear();
+        self.in_edit = false;
+        self.selected = None;
+        self.playback = None;
+        self.frame = 0;
+    }
+
+    pub fn open_path(&mut self, path: &Path) {
+        let is_exo = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(exo::EXTENSION));
+        let result = if is_exo {
+            exo::import(path, &ExoOptions { path_map: self.path_map.clone() })
+        } else {
+            native::load(path)
+        };
+        match result {
+            Ok(loaded) => {
+                // .exo はネイティブ形式ではないので、保存時は名前を付けて保存させる
+                let native_path = (!is_exo).then(|| path.to_path_buf());
+                self.replace_project(loaded.project, native_path);
+                if is_exo {
+                    self.dirty = true;
+                }
+                self.status = format!("読み込みました: {}", path.display());
+                if !loaded.warnings.is_empty() {
+                    self.dialogs.show_message("読み込み時の警告", loaded.warnings);
+                }
+            }
+            Err(e) => self.dialogs.show_message("読み込みに失敗しました", vec![format!("{}: {e}", path.display())]),
+        }
+    }
+
+    pub fn save(&mut self) -> bool {
+        match self.path.clone() {
+            Some(p) => self.save_to(&p),
+            None => self.save_as(),
+        }
+    }
+
+    pub fn save_as(&mut self) -> bool {
+        let Some(mut p) = rfd::FileDialog::new()
+            .add_filter("UbuntUtl プロジェクト", &[native::EXTENSION])
+            .set_file_name("untitled.utl")
+            .save_file()
+        else {
+            return false;
+        };
+        if p.extension().is_none() {
+            p.set_extension(native::EXTENSION);
+        }
+        self.save_to(&p)
+    }
+
+    fn save_to(&mut self, path: &Path) -> bool {
+        match native::save(&self.project, path) {
+            Ok(()) => {
+                self.path = Some(path.to_path_buf());
+                self.dirty = false;
+                self.status = format!("保存しました: {}", path.display());
+                true
+            }
+            Err(e) => {
+                self.dialogs.show_message("保存に失敗しました", vec![e.to_string()]);
+                false
+            }
+        }
+    }
+
+    pub fn export_exo(&mut self) {
+        let stem = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map_or_else(|| "untitled".into(), |s| s.to_string_lossy().into_owned());
+        let Some(mut p) = rfd::FileDialog::new()
+            .add_filter("AviUtl オブジェクトファイル", &[exo::EXTENSION])
+            .set_file_name(format!("{stem}.exo"))
+            .save_file()
+        else {
+            return;
+        };
+        if p.extension().is_none() {
+            p.set_extension(exo::EXTENSION);
+        }
+        match exo::export(&self.project, &p, &ExoOptions { path_map: self.path_map.clone() }) {
+            Ok(warnings) => {
+                self.status = format!(".exo をエクスポートしました: {}", p.display());
+                if !warnings.is_empty() {
+                    self.dialogs.show_message("エクスポート時の警告", warnings);
+                }
+            }
+            Err(e) => self.dialogs.show_message("エクスポートに失敗しました", vec![e.to_string()]),
+        }
+    }
+
+    // ------------------------------------------------------------ UI
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map_or_else(|| "無題".into(), |n| n.to_string_lossy().into_owned());
+        let title = format!("{}{} - UbuntUtl", if self.dirty { "*" } else { "" }, name);
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_shortcut(&SAVE)) {
+            self.save();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&OPEN)) {
+            self.request(Pending::Open, None);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&NEW)) {
+            self.request(Pending::New, None);
+        }
+        // テキスト入力中はエディタ側のキー操作を優先する
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&REDO2) || i.consume_shortcut(&REDO)) {
+            self.redo();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&UNDO)) {
+            self.undo();
+        }
+        let (space, del, left, right, home, end, split) = ctx.input(|i| {
+            let p = |k| i.key_pressed(k) && i.modifiers.is_none();
+            (
+                p(Key::Space),
+                p(Key::Delete),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                p(Key::Home),
+                p(Key::End),
+                p(Key::S),
+            )
+        });
+        if space {
+            self.toggle_play();
+        }
+        if del {
+            self.delete_selected();
+        }
+        if split {
+            self.split_selected();
+        }
+        if left {
+            self.seek(self.frame.saturating_sub(1));
+        }
+        if right {
+            self.seek(self.frame + 1);
+        }
+        if home {
+            self.seek(0);
+        }
+        if end {
+            self.seek(self.project.length().saturating_sub(1));
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("ファイル", |ui| {
+                if ui.add(egui::Button::new("新規作成").shortcut_text("Ctrl+N")).clicked() {
+                    self.request(Pending::New, None);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("開く…").shortcut_text("Ctrl+O")).clicked() {
+                    self.request(Pending::Open, None);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("上書き保存").shortcut_text("Ctrl+S")).clicked() {
+                    self.save();
+                    ui.close();
+                }
+                if ui.button("名前を付けて保存…").clicked() {
+                    self.save_as();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("AviUtl .exo をインポート…").clicked() {
+                    self.request(Pending::Open, None);
+                    ui.close();
+                }
+                if ui.button("AviUtl .exo をエクスポート…").clicked() {
+                    self.dialogs.exo_export = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("終了").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.close();
+                }
+            });
+            ui.menu_button("編集", |ui| {
+                let undo = egui::Button::new("元に戻す").shortcut_text("Ctrl+Z");
+                if ui.add_enabled(self.history.can_undo(), undo).clicked() {
+                    self.undo();
+                    ui.close();
+                }
+                let redo = egui::Button::new("やり直し").shortcut_text("Ctrl+Y");
+                if ui.add_enabled(self.history.can_redo(), redo).clicked() {
+                    self.redo();
+                    ui.close();
+                }
+                ui.separator();
+                let has_sel = self.selected.is_some();
+                if ui.add_enabled(has_sel, egui::Button::new("現在フレームで分割").shortcut_text("S")).clicked() {
+                    self.split_selected();
+                    ui.close();
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("削除").shortcut_text("Delete")).clicked() {
+                    self.delete_selected();
+                    ui.close();
+                }
+            });
+            ui.menu_button("オブジェクト追加", |ui| {
+                for kind in ObjectKind::CREATABLE {
+                    if ui.button(kind.label()).clicked() {
+                        let file = if kind.uses_file() { pick_media_file(kind) } else { None };
+                        if !kind.uses_file() || file.is_some() {
+                            match file {
+                                Some(f) => self.add_file(&f, None),
+                                None => {
+                                    self.add_object(kind, self.frame, None, None);
+                                }
+                            }
+                        }
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("設定", |ui| {
+                if ui.button("プロジェクト設定…").clicked() {
+                    self.dialogs.open_settings(&self.project.settings);
+                    ui.close();
+                }
+                if ui.button(".exo パス変換設定…").clicked() {
+                    self.dialogs.exo_export = true;
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("⏮").on_hover_text("先頭へ (Home)").clicked() {
+                self.seek(0);
+            }
+            if ui.button("◀").on_hover_text("1 フレーム戻る (←)").clicked() {
+                self.seek(self.frame.saturating_sub(1));
+            }
+            let play = if self.is_playing() { "⏸" } else { "▶" };
+            if ui.button(play).on_hover_text("再生 / 停止 (Space)").clicked() {
+                self.toggle_play();
+            }
+            if ui.button("▶|").on_hover_text("1 フレーム進む (→)").clicked() {
+                self.seek(self.frame + 1);
+            }
+            if ui.button("⏭").on_hover_text("末尾へ (End)").clicked() {
+                self.seek(self.project.length().saturating_sub(1));
+            }
+            ui.separator();
+            let rate = self.project.settings.rate;
+            let len = self.project.length();
+            ui.monospace(format!(
+                "{} / {}  [{} / {}]",
+                rate.timecode(self.frame),
+                rate.timecode(len),
+                self.frame + 1,
+                len
+            ));
+            ui.separator();
+            let s = &self.project.settings;
+            ui.label(format!("{}x{}  {:.3}fps  {}Hz", s.width, s.height, rate.fps(), s.audio_rate));
+        });
+    }
+}
+
+fn pick_media_file(kind: ObjectKind) -> Option<PathBuf> {
+    let exts: &[&str] = match kind {
+        ObjectKind::Video => &["mp4", "mkv", "mov", "avi", "webm", "m4v", "mpg", "ts", "m2ts", "wmv", "flv"],
+        ObjectKind::Image => &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
+        ObjectKind::Audio => &["wav", "mp3", "flac", "ogg", "opus", "m4a", "aac"],
+        _ => &[],
+    };
+    rfd::FileDialog::new().add_filter(kind.label(), exts).pick_file()
+}
+
+impl eframe::App for UtlApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // ウィンドウを閉じる前の未保存確認
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialogs.confirm = Some((Pending::Quit, None));
+        }
+        if self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // ファイルのドラッグ&ドロップ
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        let drop_layer = self.timeline.hover_layer;
+        for p in dropped {
+            self.add_file(&p, drop_layer);
+        }
+
+        self.handle_shortcuts(ctx);
+        self.tick_playback(ctx);
+
+        egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ui));
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak("ドラッグ&ドロップで素材追加 / Ctrl+ホイールで拡大縮小 / S: 分割");
+                });
+            });
+        });
+        egui::TopBottomPanel::bottom("timeline")
+            .resizable(true)
+            .default_height(280.0)
+            .min_height(120.0)
+            .show(ctx, |ui| timeline::show(self, ui));
+        egui::SidePanel::right("properties")
+            .resizable(true)
+            .default_width(360.0)
+            .min_width(260.0)
+            .show(ctx, |ui| properties::show(self, ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(ctx.style().visuals.extreme_bg_color))
+            .show(ctx, |ui| preview::show(self, ui));
+
+        dialogs::show(self, ctx);
+
+        // ポインタを離し、テキスト入力も終わったら編集のまとまりを区切る
+        if self.in_edit && !ctx.input(|i| i.pointer.any_down()) && !ctx.wants_keyboard_input() {
+            self.in_edit = false;
+        }
+        self.update_title(ctx);
+    }
+}

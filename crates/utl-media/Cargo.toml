@@ -1,0 +1,9 @@
+[package]
+name = "utl-media"
+description = "メディア(動画/画像/音声)のプローブ・デコードの抽象層。FFmpeg バックエンドは今後追加"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+utl-core.workspace = true
