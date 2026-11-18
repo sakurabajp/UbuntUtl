@@ -163,7 +163,7 @@ fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, seg: usize, f: &mut
                     }
                 });
                 if f.name == registry::TEXT && key == "align" {
-                    combo.response.on_hover_text("座標(X, Y)をテキストのどこに合わせるか。縦書き(9 以降)は未対応で、横書きで表示します");
+                    combo.response.on_hover_text("座標(X, Y)をテキストのどこに合わせるか。縦書きは各行を 1 列として右から左へ並べます");
                 }
                 ui.end_row();
                 continue;

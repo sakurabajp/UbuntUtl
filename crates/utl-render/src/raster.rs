@@ -60,6 +60,7 @@ pub struct TextStyle {
     pub bold: bool,
     pub italic: bool,
     /// 0〜8: 左寄せ[上] 〜 右寄せ[下](横方向 = align % 3、縦方向 = align / 3)
+    /// 9〜17: 縦書き(9 + 横の基準(右・中・左)× 3 + 列内の揃え(上寄・中央・下寄))
     pub align: i64,
     pub spacing_x: f32,
     pub spacing_y: f32,
@@ -91,35 +92,6 @@ impl TextRasterizer {
             return None;
         }
         let size = s.size.min(1000.0);
-        let line_height = (size * 1.2 + s.spacing_y).max(1.0);
-        // Windows のフォント名(MS UI Gothic 等)が無い場合はシステムの既定サンセリフ
-        let family = if self.has_family(&s.font) { Family::Name(&s.font) } else { Family::SansSerif };
-        let mut attrs = Attrs::new().family(family).letter_spacing(s.spacing_x / size);
-        if s.bold {
-            attrs = attrs.weight(Weight::BOLD);
-        }
-        if s.italic {
-            attrs = attrs.style(Style::Italic);
-        }
-        let align = match s.align.rem_euclid(3) {
-            0 => Align::Left,
-            1 => Align::Center,
-            _ => Align::Right,
-        };
-
-        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, line_height));
-        buffer.set_size(None, None);
-        buffer.set_text(&s.text, &attrs, Shaping::Advanced, Some(align));
-        buffer.shape_until_scroll(&mut self.fonts, false);
-        // 行揃えのため、最も長い行の幅をバッファ幅にして再レイアウトする
-        let text_w = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max).ceil();
-        let text_h = buffer.layout_runs().map(|r| r.line_top + r.line_height).fold(0.0f32, f32::max).ceil();
-        if text_w <= 0.0 || text_h <= 0.0 {
-            return None;
-        }
-        buffer.set_size(Some(text_w), None);
-        buffer.shape_until_scroll(&mut self.fonts, false);
-
         let pad = match s.decoration {
             1 | 2 => (size / 16.0).ceil().max(1.0),
             3 => (size / 12.0).ceil().max(1.0),
@@ -127,24 +99,8 @@ impl TextRasterizer {
             _ => 0.0,
         } as i32
             + 1;
-        let w = (text_w as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
-        let h = (text_h as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
-        let mut mask = vec![0u8; (w * h) as usize];
-        buffer.draw(&mut self.fonts, &mut self.cache, CtColor::rgb(255, 255, 255), |x, y, gw, gh, c| {
-            let a = c.a();
-            if a == 0 {
-                return;
-            }
-            for yy in 0..gh as i32 {
-                for xx in 0..gw as i32 {
-                    let (px, py) = (x + xx + pad, y + yy + pad);
-                    if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                        let m = &mut mask[(py as u32 * w + px as u32) as usize];
-                        *m = (*m).max(a);
-                    }
-                }
-            }
-        });
+        let vertical = s.align >= 9;
+        let (mask, w, h) = if vertical { self.vertical_mask(s, size, pad)? } else { self.horizontal_mask(s, size, pad)? };
 
         let back = match s.decoration {
             1 | 2 => {
@@ -159,9 +115,149 @@ impl TextRasterizer {
             _ => None,
         };
         let mut img = RasterImage::from_masks(w, h, &mask, s.color, back.as_deref().map(|m| (m, s.color2)));
-        let (ah, av) = (s.align.rem_euclid(3) as f32, (s.align.rem_euclid(9) / 3) as f32);
-        img.pivot = [w as f32 * ah / 2.0, h as f32 * av / 2.0];
+        img.pivot = if vertical {
+            // 縦書き: 9 + 横の基準(右・中・左)× 3 + 列内の揃え(上・中央・下)
+            let k = (s.align - 9).clamp(0, 8);
+            let (vj, hp) = ((k % 3) as f32, (k / 3) as f32);
+            [w as f32 * (1.0 - hp / 2.0), h as f32 * vj / 2.0]
+        } else {
+            let (ah, av) = (s.align.rem_euclid(3) as f32, (s.align.rem_euclid(9) / 3) as f32);
+            [w as f32 * ah / 2.0, h as f32 * av / 2.0]
+        };
         Some(img)
+    }
+
+    fn attrs<'a>(&self, s: &'a TextStyle, size: f32, letter_spacing: f32) -> Attrs<'a> {
+        // Windows のフォント名(MS UI Gothic 等)が無い場合はシステムの既定サンセリフ
+        let family = if self.has_family(&s.font) { Family::Name(&s.font) } else { Family::SansSerif };
+        let mut attrs = Attrs::new().family(family).letter_spacing(letter_spacing / size);
+        if s.bold {
+            attrs = attrs.weight(Weight::BOLD);
+        }
+        if s.italic {
+            attrs = attrs.style(Style::Italic);
+        }
+        attrs
+    }
+
+    /// バッファの文字を、マスク(幅 w)の (ox, oy) の位置に描く
+    fn draw_buffer(&mut self, buffer: &mut Buffer, mask: &mut [u8], w: u32, h: u32, ox: i32, oy: i32) {
+        buffer.draw(&mut self.fonts, &mut self.cache, CtColor::rgb(255, 255, 255), |x, y, gw, gh, c| {
+            let a = c.a();
+            if a == 0 {
+                return;
+            }
+            for yy in 0..gh as i32 {
+                for xx in 0..gw as i32 {
+                    let (px, py) = (x + xx + ox, y + yy + oy);
+                    if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                        let m = &mut mask[(py as u32 * w + px as u32) as usize];
+                        *m = (*m).max(a);
+                    }
+                }
+            }
+        });
+    }
+
+    /// 横書きの文字のマスク(余白 `pad` 付き)
+    fn horizontal_mask(&mut self, s: &TextStyle, size: f32, pad: i32) -> Option<(Vec<u8>, u32, u32)> {
+        let line_height = (size * 1.2 + s.spacing_y).max(1.0);
+        let attrs = self.attrs(s, size, s.spacing_x);
+        let align = match s.align.rem_euclid(3) {
+            0 => Align::Left,
+            1 => Align::Center,
+            _ => Align::Right,
+        };
+        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, line_height));
+        buffer.set_size(None, None);
+        buffer.set_text(&s.text, &attrs, Shaping::Advanced, Some(align));
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        // 行揃えのため、最も長い行の幅をバッファ幅にして再レイアウトする
+        let text_w = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max).ceil();
+        let text_h = buffer.layout_runs().map(|r| r.line_top + r.line_height).fold(0.0f32, f32::max).ceil();
+        if text_w <= 0.0 || text_h <= 0.0 {
+            return None;
+        }
+        buffer.set_size(Some(text_w), None);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+
+        let w = (text_w as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
+        let h = (text_h as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
+        let mut mask = vec![0u8; (w * h) as usize];
+        self.draw_buffer(&mut buffer, &mut mask, w, h, pad, pad);
+        Some((mask, w, h))
+    }
+
+    /// 縦書きの文字のマスク。各行を 1 列とし、右の列から左へ並べる。
+    /// 字間は spacing_x、列の間は spacing_y を使う
+    fn vertical_mask(&mut self, s: &TextStyle, size: f32, pad: i32) -> Option<(Vec<u8>, u32, u32)> {
+        let k = (s.align - 9).clamp(0, 8);
+        let vjust = (k % 3) as f32;
+        let char_h = (size * 1.1 + s.spacing_x).max(1.0);
+        let col_w = (size * 1.2 + s.spacing_y).max(1.0).ceil();
+        let attrs = self.attrs(s, size, 0.0);
+        // 1 文字ずつ改行して中央揃えにすると、縦に並んだ 1 列になる
+        let mut columns = Vec::new();
+        for line in s.text.lines() {
+            let text: String = line.chars().map(vertical_form).map(String::from).collect::<Vec<_>>().join("\n");
+            let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, char_h));
+            buffer.set_size(Some(col_w), None);
+            buffer.set_text(&text, &attrs, Shaping::Advanced, Some(Align::Center));
+            buffer.shape_until_scroll(&mut self.fonts, false);
+            let col_h = if line.is_empty() { 0.0 } else { (line.chars().count() as f32 * char_h).ceil() };
+            columns.push((buffer, col_h));
+        }
+        let text_h = columns.iter().map(|(_, h)| *h).fold(0.0f32, f32::max);
+        if columns.is_empty() || text_h <= 0.0 {
+            return None;
+        }
+        let text_w = col_w * columns.len() as f32;
+        let w = (text_w as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
+        let h = (text_h as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
+        let mut mask = vec![0u8; (w * h) as usize];
+        for (i, (buffer, col_h)) in columns.iter_mut().enumerate() {
+            let x = pad + (text_w - col_w * (i as f32 + 1.0)) as i32;
+            // 列の中の揃え(上寄・中央・下寄)
+            let y = pad + ((text_h - *col_h) * vjust / 2.0) as i32;
+            self.draw_buffer(buffer, &mut mask, w, h, x, y);
+        }
+        Some((mask, w, h))
+    }
+}
+
+/// 縦書きで向きの変わる記号を、縦書き用の文字(Unicode の縦書き形)に置き換える
+fn vertical_form(c: char) -> char {
+    match c {
+        '、' => '︑',
+        '。' => '︒',
+        '，' | ',' => '︐',
+        '「' => '﹁',
+        '」' => '﹂',
+        '『' => '﹃',
+        '』' => '﹄',
+        '（' | '(' => '︵',
+        '）' | ')' => '︶',
+        '【' => '︻',
+        '】' => '︼',
+        '〔' => '︹',
+        '〕' => '︺',
+        '［' | '[' => '﹇',
+        '］' | ']' => '﹈',
+        '｛' | '{' => '︷',
+        '｝' | '}' => '︸',
+        '〈' => '︿',
+        '〉' => '﹀',
+        '《' => '︽',
+        '》' => '︾',
+        'ー' | '―' | '—' | '－' => '︱',
+        '…' => '︙',
+        '‥' => '︰',
+        '～' | '〜' => '≀',
+        '：' | ':' => '︓',
+        '；' | ';' => '︔',
+        '！' => '︕',
+        '？' => '︖',
+        c => c,
     }
 }
 
@@ -303,6 +399,59 @@ pub fn system_font_families() -> Vec<FontFamily> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_text_and_decorations() {
+        let mut r = TextRasterizer::new();
+        let style = |align: i64, decoration: i64, text: &str| TextStyle {
+            text: text.into(),
+            size: 40.0,
+            font: String::new(),
+            color: Color::WHITE,
+            color2: Color { r: 255, g: 0, b: 0 },
+            decoration,
+            bold: false,
+            italic: false,
+            align,
+            spacing_x: 0.0,
+            spacing_y: 0.0,
+        };
+        // 横書き 1 行は横長、縦書き 1 列は縦長
+        let h = r.render(&style(0, 0, "あいうえお")).unwrap();
+        assert!(h.width > h.height * 3);
+        let v = r.render(&style(9, 0, "あいうえお")).unwrap();
+        assert!(v.height > v.width * 3, "{}x{}", v.width, v.height);
+        // 縦書き 2 行 = 2 列(1 列の約 2 倍の幅)
+        let v2 = r.render(&style(9, 0, "あいうえお\nかき")).unwrap();
+        assert!(v2.width as f32 > v.width as f32 * 1.8 && v2.height == v.height);
+        // 基準点: 上寄[右] = 右上、中央[中] = 中央、下寄[左] = 左下
+        assert_eq!(v.pivot, [v.width as f32, 0.0]);
+        let c = r.render(&style(13, 0, "あい")).unwrap();
+        assert_eq!(c.pivot, [c.width as f32 / 2.0, c.height as f32 / 2.0]);
+        let bl = r.render(&style(17, 0, "あい")).unwrap();
+        assert_eq!(bl.pivot, [0.0, bl.height as f32]);
+        // 2 列目(短い列)の揃え: 上寄なら上端、下寄なら下端に文字がある
+        let has_ink = |img: &RasterImage, x0: u32, x1: u32, y0: u32, y1: u32| {
+            (y0..y1).any(|y| (x0..x1).any(|x| img.rgba[((y * img.width + x) * 4 + 3) as usize] > 128))
+        };
+        let top = r.render(&style(9, 0, "あいうえお\nか")).unwrap();
+        let bottom = r.render(&style(11, 0, "あいうえお\nか")).unwrap();
+        let (half, hh) = (top.width / 2, top.height);
+        assert!(has_ink(&top, 0, half, 0, hh / 4) && !has_ink(&top, 0, half, hh * 3 / 4, hh));
+        assert!(has_ink(&bottom, 0, half, hh * 3 / 4, hh) && !has_ink(&bottom, 0, half, 0, hh / 4));
+        // 縦書き用の記号に置き換わる
+        assert_eq!(vertical_form('「'), '﹁');
+        assert_eq!(vertical_form('ー'), '︱');
+
+        // 文字装飾: 縁取りは文字の周りに装飾色(赤)のピクセルができ、標準には無い
+        let red = |img: &RasterImage| img.rgba.chunks(4).any(|p| p[3] > 200 && p[0] > 200 && p[1] < 60);
+        assert!(!red(&r.render(&style(0, 0, "あ")).unwrap()));
+        for deco in [1, 3, 4] {
+            assert!(red(&r.render(&style(0, deco, "あ")).unwrap()), "装飾 {deco}");
+        }
+        // 縦書きにも装飾がかかる
+        assert!(red(&r.render(&style(9, 3, "あい")).unwrap()));
+    }
 
     #[test]
     fn font_families() {
