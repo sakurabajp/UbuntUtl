@@ -1,7 +1,7 @@
 //! アプリケーション状態・メニュー・ショートカット・ファイル操作。
 
 use crate::settings::Settings;
-use crate::{autosave, dialogs, export_ui, fonts, preview, properties, timeline};
+use crate::{autosave, dialogs, export_ui, fonts, preview, properties, proxy_ui, timeline};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -70,6 +70,8 @@ pub struct UtlApp {
     autosave: autosave::Autosave,
     pub dialogs: dialogs::DialogState,
     pub export: export_ui::ExportState,
+    /// プロキシの作成と適用
+    pub proxies: proxy_ui::ProxyManager,
     pub status: String,
     allow_close: bool,
     title: String,
@@ -110,6 +112,7 @@ impl UtlApp {
             autosave: autosave::Autosave::default(),
             dialogs: dialogs::DialogState::default(),
             export: export_ui::ExportState::default(),
+            proxies: proxy_ui::ProxyManager::default(),
             status,
             allow_close: false,
             title: String::new(),
@@ -914,6 +917,7 @@ impl UtlApp {
                     }
                 }
             });
+            ui.menu_button("プロキシ", |ui| self.proxy_menu(ui));
             ui.menu_button("設定", |ui| {
                 if ui.button("プロジェクト設定…").clicked() {
                     self.dialogs.open_settings(&self.project.settings);
@@ -925,6 +929,62 @@ impl UtlApp {
                 }
             });
         });
+    }
+
+    /// 選択中の動画オブジェクトのファイル
+    pub fn selected_video_paths(&self) -> BTreeSet<PathBuf> {
+        proxy_ui::video_paths(self.selected_ids().iter().filter_map(|id| self.project.get(*id)))
+    }
+
+    /// プロキシの作成を予約する
+    pub fn create_proxies(&mut self, paths: BTreeSet<PathBuf>) {
+        let requested = paths.len();
+        let n = self.proxies.enqueue(paths);
+        self.status = match (requested, n) {
+            (0, _) => "動画オブジェクトがありません".into(),
+            (_, 0) => "プロキシは作成済みです".into(),
+            (_, n) => format!("{n} 個のプロキシを作成します"),
+        };
+        if !self.settings.use_proxy && n > 0 {
+            self.settings.use_proxy = true;
+        }
+    }
+
+    fn proxy_menu(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.settings.use_proxy, "プレビューでプロキシを使う")
+            .on_hover_text("作成済みのプロキシ(縮小した編集用の動画)でプレビューします。書き出しには常に元の動画を使います");
+        ui.separator();
+        let selected = self.selected_video_paths();
+        if ui.add_enabled(!selected.is_empty(), egui::Button::new("選択中の動画のプロキシを作成")).clicked() {
+            self.create_proxies(selected);
+            ui.close();
+        }
+        if ui.button("すべての動画のプロキシを作成").clicked() {
+            self.create_proxies(proxy_ui::video_paths(self.project.objects()));
+            ui.close();
+        }
+        if ui.add_enabled(self.proxies.is_running(), egui::Button::new("作成を中止")).clicked() {
+            self.proxies.cancel_all();
+            ui.close();
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("プロキシの高さ");
+            for h in [360u32, 540, 720] {
+                ui.selectable_value(&mut self.settings.proxy_height, h, format!("{h}p"));
+            }
+        })
+        .response
+        .on_hover_text("これから作成するプロキシの大きさ。小さいほど軽く、粗くなります");
+        let mb = self.proxies.cache_bytes() as f64 / 1_048_576.0;
+        if ui.button(format!("作成済みのプロキシを削除 ({mb:.0} MB)")).clicked() {
+            self.status = match self.proxies.clear_cache(&self.media, &self.project) {
+                Ok(()) => "プロキシを削除しました".into(),
+                Err(e) => format!("プロキシを削除できませんでした: {e}"),
+            };
+            ui.close();
+        }
+        ui.weak(format!("保存先: {}", self.proxies.dir.display()));
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -972,6 +1032,10 @@ impl UtlApp {
             })
             .response
             .on_hover_text("プレビューの合成解像度。自動は表示サイズに合わせ、再生中にコマ落ちするとさらに下げます(出力には影響しません)");
+            if self.settings.use_proxy && self.proxies.in_use > 0 {
+                ui.label(egui::RichText::new(format!("プロキシ使用中 ({})", self.proxies.in_use)).color(egui::Color32::from_rgb(120, 200, 255)))
+                    .on_hover_text("プレビューは縮小した動画で表示しています。書き出しは元の動画から行います");
+            }
         });
     }
 }
@@ -1007,14 +1071,26 @@ impl eframe::App for UtlApp {
         self.handle_shortcuts(ctx);
         self.warm_audio_clips();
         self.tick_playback(ctx);
+        if let Some(m) = self.proxies.tick(ctx, &self.project, &self.media, self.settings.use_proxy, self.settings.proxy_height) {
+            self.status = m;
+        }
 
         egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ui));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("ドラッグ&ドロップで素材追加 / Ctrl+ホイール: 拡大縮小 / S: 分割 / P: 中間点 / Alt+ドラッグ: スナップ無効");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.proxies.progress() {
+                    Some((text, ratio)) => {
+                        if ui.small_button("中止").clicked() {
+                            self.proxies.cancel_all();
+                        }
+                        ui.add(egui::ProgressBar::new(ratio).desired_width(160.0).show_percentage());
+                        ui.label(text);
+                    }
+                    None => {
+                        ui.weak("ドラッグ&ドロップで素材追加 / Ctrl+ホイール: 拡大縮小 / S: 分割 / P: 中間点 / Alt+ドラッグ: スナップ無効");
+                    }
                 });
             });
         });

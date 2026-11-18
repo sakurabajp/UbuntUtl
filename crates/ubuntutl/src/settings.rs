@@ -51,6 +51,10 @@ pub struct Settings {
     pub export_preset: String,
     pub export_audio: bool,
     pub preview_quality: PreviewQuality,
+    /// プレビューでプロキシを使う
+    pub use_proxy: bool,
+    /// 作成するプロキシの高さ
+    pub proxy_height: u32,
     /// 最近使ったファイル(新しい順)
     pub recent: Vec<PathBuf>,
 }
@@ -63,6 +67,8 @@ impl Default for Settings {
             export_preset: "medium".into(),
             export_audio: true,
             preview_quality: PreviewQuality::Auto,
+            use_proxy: true,
+            proxy_height: utl_media::proxy::DEFAULT_HEIGHT,
             recent: Vec::new(),
         }
     }
@@ -82,6 +88,15 @@ pub fn data_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ubuntutl")
+}
+
+/// `$XDG_CACHE_HOME` または `~/.cache`(消しても困らないもの: プロキシなど)
+pub fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ubuntutl")
 }
@@ -130,6 +145,8 @@ impl Settings {
 
         let mut pv = Section::new("preview");
         pv.push("quality", self.preview_quality.key());
+        pv.push("use_proxy", if self.use_proxy { "1" } else { "0" });
+        pv.push("proxy_height", self.proxy_height.to_string());
         doc.sections.push(pv);
 
         let mut rc = Section::new("recent");
@@ -159,6 +176,8 @@ impl Settings {
         }
         if let Some(pv) = doc.section("preview") {
             s.preview_quality = PreviewQuality::parse(pv.get("quality").unwrap_or(""));
+            s.use_proxy = pv.get("use_proxy").is_none_or(|v| v.trim() != "0");
+            s.proxy_height = pv.get("proxy_height").and_then(|v| v.trim().parse().ok()).unwrap_or(s.proxy_height).clamp(144, 2160);
         }
         if let Some(rc) = doc.section("recent") {
             s.recent = rc.entries.iter().map(|(_, v)| PathBuf::from(v)).take(MAX_RECENT).collect();
@@ -180,6 +199,8 @@ mod tests {
         s.export_preset = "slow".into();
         s.export_audio = false;
         s.preview_quality = PreviewQuality::Half;
+        s.use_proxy = false;
+        s.proxy_height = 360;
         s.recent = vec!["/tmp/a.utl".into(), "/tmp/b c.exo".into()];
         assert_eq!(Settings::from_ini(&s.to_ini()), s);
         // 壊れた・空の設定ファイルでも既定値で起動できる

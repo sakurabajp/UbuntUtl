@@ -12,6 +12,7 @@ mod export_ui;
 mod fonts;
 mod preview;
 mod properties;
+mod proxy_ui;
 mod settings;
 mod timeline;
 

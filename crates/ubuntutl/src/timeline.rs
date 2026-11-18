@@ -536,6 +536,15 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
         ui.close();
     }
     ui.separator();
+    let videos = app.selected_video_paths();
+    if !videos.is_empty() {
+        let done = videos.iter().all(|p| app.proxies.has_proxy(p));
+        if ui.add_enabled(!done, egui::Button::new(if done { "プロキシ作成済み" } else { "プロキシを作成" })).clicked() {
+            app.create_proxies(videos);
+            ui.close();
+        }
+        ui.separator();
+    }
     if ui.add_enabled(has_sel, egui::Button::new("現在フレームで分割")).clicked() {
         app.split_selected();
         ui.close();
