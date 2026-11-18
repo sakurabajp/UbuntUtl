@@ -8,9 +8,11 @@
 //!    Rgba16Float(リニア・乗算済みアルファ)のキャンバスへ描き込む
 //! 4. キャンバスを表示/出力用の Rgba8UnormSrgb テクスチャへ書き出す
 
+mod fx;
 pub mod raster;
 mod scene;
 
+pub use fx::Effect;
 pub use scene::RenderReport;
 
 use bytemuck::{Pod, Zeroable};
@@ -91,6 +93,16 @@ impl BlendMode {
     }
 }
 
+/// フィルタ効果を適用した結果
+struct FxCached {
+    key: u64,
+    width: u32,
+    height: u32,
+    pad: (u32, u32),
+    bind_group: wgpu::BindGroup,
+    _texture: wgpu::Texture,
+}
+
 /// オブジェクトごとのテクスチャキャッシュ
 struct CachedTexture {
     /// 内容のハッシュ(変わったら再アップロード)
@@ -101,19 +113,24 @@ struct CachedTexture {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     last_used: u64,
+    fx: Option<FxCached>,
 }
 
 /// 1 回の合成で描くもの
 struct DrawItem {
     slot: u64,
     blend: BlendMode,
+    /// フィルタ効果を通した(乗算済みアルファの)画像を描く
+    premul: bool,
     uniform: DrawUniform,
 }
 
 pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipelines: HashMap<BlendMode, wgpu::RenderPipeline>,
+    pipelines: HashMap<(BlendMode, bool), wgpu::RenderPipeline>,
+    fx: fx::FxPipelines,
+    fx_plan: fx::FxPlan,
     present_pipeline: wgpu::RenderPipeline,
     draw_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
@@ -209,8 +226,13 @@ impl Compositor {
             bind_group_layouts: &[&draw_layout, &texture_layout],
             push_constant_ranges: &[],
         });
-        let make_pipeline = |mode: BlendMode| {
-            let fs = if mode == BlendMode::Darken { "fs_darken" } else { "fs_main" };
+        let make_pipeline = |mode: BlendMode, premul: bool| {
+            let fs = match (mode == BlendMode::Darken, premul) {
+                (false, false) => "fs_main",
+                (true, false) => "fs_darken",
+                (false, true) => "fs_premul",
+                (true, true) => "fs_darken_premul",
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("utl-composite"),
                 layout: Some(&layout),
@@ -237,7 +259,11 @@ impl Compositor {
                 cache: None,
             })
         };
-        let pipelines = BlendMode::ALL.iter().map(|&m| (m, make_pipeline(m))).collect();
+        let pipelines = BlendMode::ALL
+            .iter()
+            .flat_map(|&m| [false, true].map(|premul| ((m, premul), make_pipeline(m, premul))))
+            .collect();
+        let fx = fx::FxPipelines::new(&device);
 
         let present_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("utl-present"),
@@ -287,6 +313,8 @@ impl Compositor {
             device,
             queue,
             pipelines,
+            fx,
+            fx_plan: fx::FxPlan::default(),
             present_pipeline,
             draw_layout,
             texture_layout,
@@ -416,11 +444,12 @@ impl Compositor {
             });
             self.textures.insert(
                 slot,
-                CachedTexture { content, width, height, pivot, texture, bind_group, last_used: self.generation },
+                CachedTexture { content, width, height, pivot, texture, bind_group, last_used: self.generation, fx: None },
             );
         }
         let t = self.textures.get_mut(&slot).unwrap();
         t.content = content;
+        t.fx = None;
         t.pivot = pivot;
         t.last_used = self.generation;
         self.queue.write_texture(
@@ -434,6 +463,31 @@ impl Compositor {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * width), rows_per_image: Some(height) },
             size,
         );
+    }
+
+    /// `slot` の画像にフィルタ効果を適用した結果を用意する(`key` が同じなら前回の結果を使う)
+    fn ensure_fx(&mut self, slot: u64, key: u64, effects: &[Effect]) -> Option<(u32, u32, (u32, u32))> {
+        let t = self.textures.get_mut(&slot)?;
+        if let Some(f) = &t.fx
+            && f.key == key
+        {
+            return Some((f.width, f.height, f.pad));
+        }
+        let out = self.fx.plan(&self.device, &mut self.fx_plan, &t.texture, effects);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("utl-fx-result"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&out.texture.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        let r = (out.width, out.height, out.pad);
+        t.fx = Some(FxCached { key, width: out.width, height: out.height, pad: out.pad, bind_group, _texture: out.texture });
+        Some(r)
     }
 
     /// 出力テクスチャを CPU に読み戻す(RGBA8・sRGB、行の詰め物なし)。GPU の完了を待つ。
@@ -504,6 +558,9 @@ impl Compositor {
         }
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("utl-render") });
+        // フィルタ効果を先に処理する
+        let plan = std::mem::take(&mut self.fx_plan);
+        self.fx.encode(&self.device, &self.queue, &mut encoder, &plan);
         {
             let canvas_view = self.canvas.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -520,9 +577,14 @@ impl Compositor {
             });
             for (i, item) in items.iter().enumerate() {
                 let Some(t) = self.textures.get(&item.slot) else { continue };
-                pass.set_pipeline(&self.pipelines[&item.blend]);
+                let bind_group = match (&t.fx, item.premul) {
+                    (Some(f), true) => &f.bind_group,
+                    (_, true) => continue,
+                    (_, false) => &t.bind_group,
+                };
+                pass.set_pipeline(&self.pipelines[&(item.blend, item.premul)]);
                 pass.set_bind_group(0, &self.draw_bind_group, &[(i as u64 * self.uniform_stride) as u32]);
-                pass.set_bind_group(1, &t.bind_group, &[]);
+                pass.set_bind_group(1, bind_group, &[]);
                 pass.draw(0..4, 0..1);
             }
         }

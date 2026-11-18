@@ -16,7 +16,13 @@ enum Drag {
     Move { id: ObjectId, grab_frame: f64, grab_layer: i64 },
     ResizeStart { id: ObjectId },
     ResizeEnd { id: ObjectId },
+    Midpoint { id: ObjectId, index: usize },
 }
+
+/// 吸着する距離(px)
+const SNAP_PX: f32 = 8.0;
+/// 中間点のつかみ判定幅(px)
+const MID_GRAB: f32 = 4.0;
 
 pub struct TimelineState {
     /// 1 フレームあたりのピクセル数
@@ -29,6 +35,10 @@ pub struct TimelineState {
     /// ポインタ下のレイヤー(ファイルドロップ先に使う)
     pub hover_layer: Option<u32>,
     context_at: Option<(Frame, u32)>,
+    /// 右クリックした位置の中間点(削除メニュー用)
+    context_mid: Option<(ObjectId, usize)>,
+    /// ドラッグ中に吸着したフレーム(ガイド線を描く)
+    snap_line: Option<Frame>,
 }
 
 impl Default for TimelineState {
@@ -40,6 +50,8 @@ impl Default for TimelineState {
             drag: None,
             hover_layer: None,
             context_at: None,
+            context_mid: None,
+            snap_line: None,
         }
     }
 }
@@ -140,6 +152,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
             if !(r.left() - 1.0..=r.right() + 1.0).contains(&pos.x) {
                 return None;
             }
+            if let Some(index) = o.midpoints.iter().position(|&m| (geo.x_of(m as f64) - pos.x).abs() <= MID_GRAB) {
+                return Some((o.id, Drag::Midpoint { id: o.id, index }));
+            }
             let edge = EDGE.min(r.width() / 3.0);
             let d = if pos.x <= r.left() + edge {
                 Drag::ResizeStart { id: o.id }
@@ -159,7 +174,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     // カーソル形状
     if let Some(p) = pointer {
         match app.timeline.drag.or_else(|| hit(app, p).map(|(_, d)| d)) {
-            Some(Drag::ResizeStart { .. } | Drag::ResizeEnd { .. }) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
+            Some(Drag::ResizeStart { .. } | Drag::ResizeEnd { .. } | Drag::Midpoint { .. }) => {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal)
+            }
             Some(Drag::Move { .. }) if app.timeline.drag.is_some() => ui.ctx().set_cursor_icon(CursorIcon::Grabbing),
             _ => {}
         }
@@ -183,43 +200,76 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         && let (Some(drag), Some(p)) = (app.timeline.drag, resp.interact_pointer_pos())
     {
         let f = geo.frame_at(p.x);
+        // Alt を押している間はスナップしない
+        let snapping = !ui.input(|i| i.modifiers.alt);
+        let snap = Snap::new(app, drag_id(drag), snapping, SNAP_PX / geo.ppf);
+        let mut snapped = None;
         match drag {
             Drag::Seek => app.seek(f.max(0.0).round() as Frame),
             Drag::Move { id, grab_frame, grab_layer } => {
                 if let Some(o) = app.project.get(id) {
                     let len = o.end - o.start;
-                    let start = (f - grab_frame).round().max(0.0) as Frame;
+                    let raw = (f - grab_frame).round().max(0.0) as i64;
+                    // 先頭と末尾のどちらか近い方を吸着させる
+                    let (start, line) = match (snap.find(raw), snap.find(raw + len as i64 + 1)) {
+                        (Some((_, da)), Some((b, db))) if db < da => (b - len as i64 - 1, Some(b)),
+                        (Some((a, _)), _) => (a, Some(a)),
+                        (None, Some((b, _))) => (b - len as i64 - 1, Some(b)),
+                        (None, None) => (raw, None),
+                    };
+                    let start = start.max(0) as Frame;
                     let layer = (geo.layer_at(p.y) - grab_layer).clamp(0, MAX_LAYERS as i64 - 1) as u32;
                     // 目的の位置に置けなければ、レイヤーだけ / フレームだけの移動を試す
                     let candidates = [(layer, start), (o.layer, start), (layer, o.start)];
                     if let Some(&(l, s)) = candidates.iter().find(|(l, s)| app.project.can_place(*l, *s, *s + len, Some(id))) {
                         let o = app.project.get_mut(id).unwrap();
                         o.layer = l;
-                        o.start = s;
-                        o.end = s + len;
+                        o.move_to(s);
+                        snapped = line.filter(|_| s == start).map(|l| l as Frame);
                     }
                 }
             }
             Drag::ResizeStart { id } => {
                 if let Some(o) = app.project.get(id) {
-                    let s = (f.round().max(0.0) as Frame).min(o.end);
+                    let raw = f.round().max(0.0) as i64;
+                    let (s, line) = snap.find(raw).map_or((raw, None), |(v, _)| (v, Some(v)));
+                    let s = (s.max(0) as Frame).min(o.end);
                     if app.project.can_place(o.layer, s, o.end, Some(id)) {
-                        app.project.get_mut(id).unwrap().start = s;
+                        let o = app.project.get_mut(id).unwrap();
+                        let end = o.end;
+                        o.set_range(s, end);
+                        snapped = line.map(|l| l as Frame);
                     }
                 }
             }
             Drag::ResizeEnd { id } => {
                 if let Some(o) = app.project.get(id) {
-                    let e = ((f.round() as i64 - 1).max(o.start as i64)) as Frame;
+                    let raw = f.round() as i64;
+                    let (edge, line) = snap.find(raw).map_or((raw, None), |(v, _)| (v, Some(v)));
+                    let e = ((edge - 1).max(o.start as i64)) as Frame;
                     if app.project.can_place(o.layer, o.start, e, Some(id)) {
-                        app.project.get_mut(id).unwrap().end = e;
+                        let o = app.project.get_mut(id).unwrap();
+                        let start = o.start;
+                        o.set_range(start, e);
+                        snapped = line.map(|l| l as Frame);
                     }
                 }
             }
+            Drag::Midpoint { id, index } => {
+                let raw = f.round().max(0.0) as i64;
+                let (m, line) = snap.find(raw).map_or((raw, None), |(v, _)| (v, Some(v)));
+                if let Some(o) = app.project.get_mut(id)
+                    && o.move_midpoint(index, m.max(0) as Frame)
+                {
+                    snapped = line.map(|l| l as Frame);
+                }
+            }
         }
+        app.timeline.snap_line = snapped;
     }
     if resp.drag_stopped() {
         app.timeline.drag = None;
+        app.timeline.snap_line = None;
     }
 
     // ---- クリック ----
@@ -240,8 +290,12 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     if resp.secondary_clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
-        if let Some((id, _)) = hit(app, p) {
+        app.timeline.context_mid = None;
+        if let Some((id, d)) = hit(app, p) {
             app.selected = Some(id);
+            if let Drag::Midpoint { id, index } = d {
+                app.timeline.context_mid = Some((id, index));
+            }
         }
         let layer = geo.layer_at(p.y).clamp(0, MAX_LAYERS as i64 - 1) as u32;
         app.timeline.context_at = Some((geo.frame_at(p.x).max(0.0).round() as Frame, layer));
@@ -292,6 +346,17 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
             Stroke::new(1.0, Color32::from_black_alpha(120))
         };
         obj_painter.rect_stroke(r, 3.0, stroke, StrokeKind::Inside);
+        // 中間点
+        for &m in &o.midpoints {
+            let x = geo.x_of(m as f64);
+            obj_painter.vline(x, r.y_range(), Stroke::new(1.5, Color32::from_white_alpha(200)));
+            let top = Pos2::new(x, r.top());
+            obj_painter.add(egui::Shape::convex_polygon(
+                vec![top + Vec2::new(-4.0, 0.0), top + Vec2::new(4.0, 0.0), top + Vec2::new(0.0, 5.0)],
+                Color32::WHITE,
+                Stroke::NONE,
+            ));
+        }
         let label_painter = obj_painter.with_clip_rect(r.intersect(content).shrink(2.0));
         let label = match o.group {
             Some(g) => format!("[G{g}] {}", o.display_name()),
@@ -331,6 +396,12 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         f += step;
     }
 
+    // スナップのガイド線
+    if let Some(f) = app.timeline.snap_line {
+        let x = geo.x_of(f as f64);
+        painter.vline(x, content.y_range(), Stroke::new(1.0, Color32::from_rgb(80, 200, 255)));
+    }
+
     // 現在フレーム
     let cx = geo.x_of(app.frame as f64);
     if cx >= content.left() && cx <= rect.right() {
@@ -357,6 +428,23 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
     });
     ui.separator();
     let has_sel = app.selected.is_some();
+    // 中間点
+    let at_frame = at.map(|(f, _)| f);
+    let can_add = app.selected.and_then(|id| app.project.get(id)).zip(at_frame).is_some_and(|(o, f)| f > o.start && f <= o.end);
+    if ui.add_enabled(can_add, egui::Button::new("ここに中間点を追加")).clicked() {
+        if let (Some(id), Some(f)) = (app.selected, at_frame) {
+            app.add_midpoint(id, f);
+        }
+        ui.close();
+    }
+    let mid = app.timeline.context_mid;
+    if ui.add_enabled(mid.is_some(), egui::Button::new("中間点を削除")).clicked() {
+        if let Some((id, index)) = mid {
+            app.remove_midpoint(id, index);
+        }
+        ui.close();
+    }
+    ui.separator();
     if ui.add_enabled(has_sel, egui::Button::new("現在フレームで分割")).clicked() {
         app.split_selected();
         ui.close();
@@ -364,5 +452,47 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
     if ui.add_enabled(has_sel, egui::Button::new("削除")).clicked() {
         app.delete_selected();
         ui.close();
+    }
+}
+
+fn drag_id(d: Drag) -> Option<ObjectId> {
+    match d {
+        Drag::Seek => None,
+        Drag::Move { id, .. } | Drag::ResizeStart { id } | Drag::ResizeEnd { id } | Drag::Midpoint { id, .. } => Some(id),
+    }
+}
+
+/// スナップ先(他オブジェクトの端・中間点、現在フレーム、先頭)
+struct Snap {
+    targets: Vec<i64>,
+    /// 吸着する距離(フレーム)
+    range: f32,
+}
+
+impl Snap {
+    fn new(app: &UtlApp, ignore: Option<ObjectId>, enabled: bool, range: f32) -> Self {
+        let mut targets = Vec::new();
+        if enabled {
+            targets.push(0);
+            targets.push(app.frame as i64);
+            for o in app.project.objects() {
+                if Some(o.id) == ignore {
+                    continue;
+                }
+                targets.push(o.start as i64);
+                targets.push(o.end as i64 + 1);
+                targets.extend(o.midpoints.iter().map(|&m| m as i64));
+            }
+        }
+        Self { targets, range }
+    }
+
+    /// `frame` の近くにスナップ先があれば、その位置と距離を返す
+    fn find(&self, frame: i64) -> Option<(i64, i64)> {
+        self.targets
+            .iter()
+            .map(|&t| (t, (t - frame).abs()))
+            .filter(|&(_, d)| d as f32 <= self.range)
+            .min_by_key(|&(_, d)| d)
     }
 }

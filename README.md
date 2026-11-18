@@ -11,6 +11,7 @@ Ubuntu で動く、AviUtl 拡張編集風のレイヤー型動画編集ソフト
 ```sh
 cargo run --release                       # 起動
 cargo run --release -- examples/sample.utl  # サンプルを開く
+cargo run --release -- examples/midpoints.utl  # 中間点・縁取り・ぼかしのサンプル
 cargo test                                # テスト
 ```
 
@@ -34,6 +35,9 @@ FFmpeg が無い環境では、`crates/utl-media/Cargo.toml` の `default = ["ff
 | 1 フレーム移動 | ← / → |
 | 先頭 / 末尾 | Home / End |
 | 分割 | S(選択オブジェクトを現在フレームで) |
+| 中間点を追加 | P(選択オブジェクトの現在フレームに)/ 右クリック →「ここに中間点を追加」 |
+| 中間点を移動・削除 | タイムライン上の白い線をドラッグ / 右クリック →「中間点を削除」 |
+| スナップを一時的に無効 | Alt を押しながらドラッグ |
 | 削除 | Delete |
 | 元に戻す / やり直し | Ctrl+Z / Ctrl+Y |
 | 保存 / 開く / 新規 | Ctrl+S / Ctrl+O / Ctrl+N |

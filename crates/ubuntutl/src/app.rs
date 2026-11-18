@@ -217,6 +217,29 @@ impl UtlApp {
         }
     }
 
+    pub fn add_midpoint(&mut self, id: ObjectId, frame: Frame) {
+        let ok = self.project.get(id).is_some_and(|o| frame > o.start && frame <= o.end && !o.midpoints.contains(&frame));
+        if ok {
+            self.single_edit();
+            if let Some(o) = self.project.get_mut(id) {
+                o.add_midpoint(frame);
+            }
+            self.status = "中間点を追加しました".into();
+        } else {
+            self.status = "ここには中間点を追加できません".into();
+        }
+    }
+
+    pub fn remove_midpoint(&mut self, id: ObjectId, index: usize) {
+        if self.project.get(id).is_some_and(|o| index < o.midpoints.len()) {
+            self.single_edit();
+            if let Some(o) = self.project.get_mut(id) {
+                o.remove_midpoint(index);
+            }
+            self.status = "中間点を削除しました".into();
+        }
+    }
+
     pub fn split_selected(&mut self) {
         let Some(id) = self.selected else { return };
         let frame = self.frame;
@@ -490,6 +513,10 @@ impl UtlApp {
                 p(Key::S),
             )
         });
+        let midpoint = ctx.input(|i| i.key_pressed(Key::P) && i.modifiers.is_none());
+        if midpoint && let Some(id) = self.selected {
+            self.add_midpoint(id, self.frame);
+        }
         if space {
             self.toggle_play();
         }
@@ -672,7 +699,7 @@ impl eframe::App for UtlApp {
             ui.horizontal(|ui| {
                 ui.label(&self.status);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("ドラッグ&ドロップで素材追加 / Ctrl+ホイールで拡大縮小 / S: 分割");
+                    ui.weak("ドラッグ&ドロップで素材追加 / Ctrl+ホイール: 拡大縮小 / S: 分割 / P: 中間点 / Alt+ドラッグ: スナップ無効");
                 });
             });
         });

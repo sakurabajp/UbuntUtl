@@ -3,7 +3,8 @@
 use crate::library::{AudioClip, AudioLibrary};
 use std::path::Path;
 use std::sync::Arc;
-use utl_core::{registry, Filter, ObjectKind, Project, TimelineObject, Track, Value};
+use utl_core::object::segment_of;
+use utl_core::{registry, Filter, Frame, ObjectKind, Project, TimelineObject, Track, Value};
 
 /// オブジェクトの音声パラメータ(サンプルごとに文字列キーを引かないよう先に取り出す)
 struct Voice {
@@ -11,8 +12,10 @@ struct Voice {
     /// オブジェクトの開始・終了(秒、終了は含まない)
     start: f64,
     end: f64,
-    /// 進行度の計算用: オブジェクトの長さ(フレーム数 - 1)を秒にしたもの
-    span: f64,
+    /// 中間点の区間境界(フレーム)と、オブジェクトの開始フレーム・プロジェクトの fps
+    bounds: Vec<Frame>,
+    start_frame: Frame,
+    fps: f64,
     /// 素材内の開始位置(秒)
     offset: f64,
     speed: f64,
@@ -37,7 +40,9 @@ fn voice(project: &Project, o: &TimelineObject, clip: Arc<AudioClip>) -> Voice {
         clip,
         start: rate.frame_to_secs(o.start),
         end: rate.frame_to_secs(o.end + 1),
-        span: rate.frame_to_secs(o.end - o.start),
+        bounds: o.boundaries(),
+        start_frame: o.start,
+        fps: rate.fps(),
         offset: track(src, "再生位置", 0.0).start,
         speed: track(src, "再生速度", 100.0).start / 100.0,
         looped: matches!(src.and_then(|f| f.get("ループ再生")), Some(Value::Bool(true))),
@@ -110,15 +115,15 @@ pub(crate) fn mix_with(
                     continue;
                 }
                 let local = t - v.start;
-                let progress = if v.span > 0.0 { (local / v.span).min(1.0) } else { 0.0 };
+                let (seg, u) = segment_of(&v.bounds, v.start_frame as f64 + local * v.fps);
                 let mut src_t = v.offset + local * v.speed;
                 if v.looped && v.clip.is_complete() && clip_dur > 0.0 {
                     src_t = src_t.rem_euclid(clip_dur);
                 }
                 let (l, r) = sample_at(samples, src_t * v.clip.rate as f64);
-                let gain = (v.volume.value_at(progress) / 100.0) as f32;
+                let gain = (v.volume.value_in_segment(seg, u) / 100.0) as f32;
                 // 左右: -100(左のみ)〜 0 〜 100(右のみ)
-                let pan = (v.pan.value_at(progress) / 100.0).clamp(-1.0, 1.0) as f32;
+                let pan = (v.pan.value_in_segment(seg, u) / 100.0).clamp(-1.0, 1.0) as f32;
                 let (gl, gr) = ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0));
                 out[i * 2] += l * gain * gl;
                 out[i * 2 + 1] += r * gain * gr;
@@ -194,7 +199,7 @@ mod tests {
     #[test]
     fn volume_fade() {
         let (p, lib) = setup(|o| {
-            o.filters.last_mut().unwrap().set("音量", Value::Track(Track { start: 0.0, end: 100.0, motion: Motion::Linear }));
+            o.filters.last_mut().unwrap().set("音量", Value::Track(Track::new(0.0, 100.0, Motion::Linear)));
         });
         // 開始時は無音。2.85 秒: 素材 1.85 秒目の値 0.925 × 音量 (1.85 / 1.9)
         assert!(at(&p, &lib, 1.0).0.abs() < 1e-3);

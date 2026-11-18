@@ -3,7 +3,7 @@
 use crate::filter::Filter;
 use crate::registry::{self, FilterRole};
 use crate::time::Frame;
-use crate::value::{Track, Value};
+use crate::value::{Motion, Track, Value};
 
 /// プロジェクト内で一意なオブジェクト ID(保存はされない。読込時に振り直す)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -78,6 +78,8 @@ pub struct TimelineObject {
     pub camera: bool,
     /// 上のオブジェクトでクリッピング(`.exo` の `clipping`)
     pub clipping: bool,
+    /// 中間点(各区間の先頭フレーム。start < m <= end、昇順)。`.exo` の `chain=1` に対応
+    pub midpoints: Vec<Frame>,
     /// フィルタ列。先頭がオブジェクト本体、末尾が標準描画/標準再生。
     pub filters: Vec<Filter>,
     /// 未知のキー(ラウンドトリップ用)
@@ -103,6 +105,7 @@ impl TimelineObject {
             overlay: true,
             camera: false,
             clipping: false,
+            midpoints: Vec::new(),
             filters,
             extra: Vec::new(),
         }
@@ -177,8 +180,121 @@ impl TimelineObject {
         self.filters.insert(at, filter);
     }
 
+    // ------------------------------------------------------------ 中間点
+
+    /// 区間の境界: `[start, 中間点…, end + 1]`
+    pub fn boundaries(&self) -> Vec<Frame> {
+        let mut b = Vec::with_capacity(self.midpoints.len() + 2);
+        b.push(self.start);
+        b.extend_from_slice(&self.midpoints);
+        b.push(self.end + 1);
+        b
+    }
+
+    /// フレーム(小数可)が属する区間と、区間内の進行度
+    pub fn segment_at(&self, frame: f64) -> (usize, f64) {
+        segment_of(&self.boundaries(), frame)
+    }
+
+    /// 値をフレーム `frame` で評価する(トラックは区間に応じて補間)
+    pub fn eval(&self, value: &Value, frame: f64) -> Option<f64> {
+        match value {
+            Value::Track(t) => {
+                let (seg, u) = self.segment_at(frame);
+                Some(t.value_in_segment(seg, u))
+            }
+            other => other.as_f64(),
+        }
+    }
+
+    /// フィルタ `filter` のパラメータ `key` をフレーム `frame` で評価する
+    pub fn number(&self, filter: &Filter, key: &str, frame: f64) -> Option<f64> {
+        self.eval(filter.get(key)?, frame)
+    }
+
+    fn tracks_mut(&mut self) -> impl Iterator<Item = &mut Track> {
+        self.filters.iter_mut().flat_map(|f| f.params.iter_mut()).filter_map(|(_, v)| match v {
+            Value::Track(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    /// 全トラックの中間点の値の数を、中間点の数に合わせる(不足は終了値で埋める)
+    pub fn normalize_tracks(&mut self) {
+        self.midpoints.sort_unstable();
+        self.midpoints.dedup();
+        let (start, end) = (self.start, self.end);
+        self.midpoints.retain(|&m| m > start && m <= end);
+        let n = self.midpoints.len();
+        for t in self.tracks_mut() {
+            let fill = t.end;
+            t.mids.resize(n, fill);
+        }
+    }
+
+    /// `frame` に中間点を追加する。各トラックにはその時点の値を入れるので見た目は変わらない
+    pub fn add_midpoint(&mut self, frame: Frame) -> bool {
+        if frame <= self.start || frame > self.end || self.midpoints.contains(&frame) {
+            return false;
+        }
+        let k = self.midpoints.iter().filter(|&&m| m < frame).count();
+        let (seg, u) = self.segment_at(frame as f64);
+        for t in self.tracks_mut() {
+            let v = t.value_in_segment(seg, u);
+            t.mids.insert(k, v);
+        }
+        self.midpoints.insert(k, frame);
+        true
+    }
+
+    pub fn remove_midpoint(&mut self, index: usize) {
+        if index >= self.midpoints.len() {
+            return;
+        }
+        self.midpoints.remove(index);
+        for t in self.tracks_mut() {
+            if index < t.mids.len() {
+                t.mids.remove(index);
+            }
+        }
+    }
+
+    /// 中間点を移動する(隣の境界は越えられない)
+    pub fn move_midpoint(&mut self, index: usize, frame: Frame) -> bool {
+        if index >= self.midpoints.len() {
+            return false;
+        }
+        let b = self.boundaries();
+        let (prev, next) = (b[index], b[index + 2]);
+        if frame <= prev || frame >= next {
+            return false;
+        }
+        self.midpoints[index] = frame;
+        true
+    }
+
+    /// 中間点ごと平行移動する
+    pub fn move_to(&mut self, start: Frame) {
+        let len = self.end - self.start;
+        let delta = start as i64 - self.start as i64;
+        self.start = start;
+        self.end = start + len;
+        for m in &mut self.midpoints {
+            *m = (*m as i64 + delta) as Frame;
+        }
+    }
+
+    /// 範囲を変更する(範囲外になった中間点は値ごと削除する)
+    pub fn set_range(&mut self, start: Frame, end: Frame) {
+        self.start = start;
+        self.end = end.max(start);
+        while let Some(i) = self.midpoints.iter().position(|&m| m <= self.start || m > self.end) {
+            self.remove_midpoint(i);
+        }
+    }
+
     /// `frame` で 2 つに分割する(`frame` は右側の先頭)。
-    /// トラックバーは分割点の値で繋がるように開始値・終了値を調整する。
+    /// トラックは分割点の値で繋がるように調整し、中間点はそれぞれ振り分ける。
     pub fn split_at(&self, frame: Frame) -> Option<(TimelineObject, TimelineObject)> {
         if frame <= self.start || frame > self.end {
             return None;
@@ -187,45 +303,117 @@ impl TimelineObject {
         let mut right = self.clone();
         left.end = frame - 1;
         right.start = frame;
+        // 左は frame より前の中間点、右は後ろの中間点を持つ(frame ちょうどの中間点は境界になる)
+        let k_left = self.midpoints.iter().filter(|&&m| m < frame).count();
+        let k_right = self.midpoints.iter().filter(|&&m| m <= frame).count();
+        left.midpoints.truncate(k_left);
+        right.midpoints.drain(..k_right);
 
-        // 分割点(左の終端 / 右の始端)における元オブジェクトの進行度
-        let t_left_end = self.progress(left.end);
-        let t_right_start = self.progress(right.start);
-        for (lf, rf) in left.filters.iter_mut().zip(right.filters.iter_mut()) {
-            for ((_, lv), (_, rv)) in lf.params.iter_mut().zip(rf.params.iter_mut()) {
-                if let (Value::Track(lt), Value::Track(rt)) = (lv, rv) {
-                    let orig: Track = lt.clone();
-                    if !matches!(orig.motion, crate::value::Motion::Fixed | crate::value::Motion::Instant) {
-                        lt.end = orig.value_at(t_left_end);
-                        rt.start = orig.value_at(t_right_start);
-                    }
-                }
+        let (seg_l, u_l) = self.segment_at(left.end as f64);
+        let (seg_r, u_r) = self.segment_at(right.start as f64);
+        for (lt, rt) in left.tracks_mut().zip(right.tracks_mut()) {
+            let orig = lt.clone();
+            lt.mids.truncate(k_left);
+            rt.mids.drain(..k_right.min(rt.mids.len()));
+            if orig.motion == Motion::Fixed {
+                continue;
             }
+            lt.end = orig.value_in_segment(seg_l, u_l);
+            rt.start = match orig.motion {
+                // 瞬間移動は区間の開始値を表示するので、右側の開始値はその区間の値
+                Motion::Instant => orig.point(seg_r),
+                _ => orig.value_in_segment(seg_r, u_r),
+            };
         }
         Some((left, right))
     }
 }
 
+/// 境界 `[b0, b1, …, bn]` に対し、フレーム `f` が属する区間と区間内の進行度を返す。
+/// 区間 i は `b[i] ..= b[i+1] - 1` で、最終フレームで進行度 1.0 になる(AviUtl と同じ)。
+pub fn segment_of(bounds: &[Frame], f: f64) -> (usize, f64) {
+    let segs = bounds.len().saturating_sub(1).max(1);
+    let mut i = 0;
+    while i + 1 < segs && f >= bounds[i + 1] as f64 {
+        i += 1;
+    }
+    let (a, b) = (bounds[i] as f64, bounds.get(i + 1).map_or(bounds[i] as f64 + 1.0, |&b| b as f64) - 1.0);
+    let t = if b > a { ((f - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+    (i, t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::Motion;
+
+    fn x_track(o: &TimelineObject) -> Track {
+        match o.filters.last().unwrap().get("X") {
+            Some(Value::Track(t)) => t.clone(),
+            _ => panic!(),
+        }
+    }
 
     #[test]
     fn split_keeps_motion_continuous() {
         let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 100);
         let draw = o.filters.last_mut().unwrap();
-        draw.set("X", Value::Track(Track { start: 0.0, end: 100.0, motion: Motion::Linear }));
+        draw.set("X", Value::Track(Track::new(0.0, 100.0, Motion::Linear)));
 
         let (l, r) = o.split_at(50).unwrap();
         assert_eq!((l.start, l.end, r.start, r.end), (0, 49, 50, 100));
-        let lx = match l.filters.last().unwrap().get("X") { Some(Value::Track(t)) => t.clone(), _ => panic!() };
-        let rx = match r.filters.last().unwrap().get("X") { Some(Value::Track(t)) => t.clone(), _ => panic!() };
+        let (lx, rx) = (x_track(&l), x_track(&r));
         assert_eq!(lx.start, 0.0);
         assert!((lx.end - 49.0).abs() < 1e-9);
         assert!((rx.start - 50.0).abs() < 1e-9);
         assert_eq!(rx.end, 100.0);
         assert!(o.split_at(0).is_none());
+    }
+
+    #[test]
+    fn midpoints() {
+        // 0〜100 フレームで X: 0 → 100、50 フレーム目に中間点を追加して 50 → -50 に変える
+        let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 100);
+        o.filters.last_mut().unwrap().set("X", Value::Track(Track::new(0.0, 100.0, Motion::Linear)));
+        o.normalize_tracks();
+        assert!(o.add_midpoint(50));
+        assert_eq!(o.boundaries(), vec![0, 50, 101]);
+        // 追加しただけでは値は変わらない
+        let x = |o: &TimelineObject, f: f64| o.number(o.filters.last().unwrap(), "X", f).unwrap();
+        assert!((x(&o, 50.0) - 50.0).abs() < 1.5);
+        if let Some(Value::Track(t)) = o.filters.last_mut().unwrap().get_mut("X") {
+            *t.point_mut(1) = -50.0;
+        }
+        assert_eq!(x(&o, 0.0), 0.0);
+        assert_eq!(x(&o, 49.0), -50.0); // 区間 0 の最終フレーム
+        assert_eq!(x(&o, 50.0), -50.0); // 区間 1 の先頭
+        assert_eq!(x(&o, 100.0), 100.0);
+
+        // 平行移動・中間点の移動
+        o.move_to(10);
+        assert_eq!(o.midpoints, vec![60]);
+        assert!(!o.move_midpoint(0, 10));
+        assert!(o.move_midpoint(0, 70));
+
+        // 中間点をまたいで分割
+        let (l, r) = o.split_at(90).unwrap();
+        assert_eq!((l.midpoints.clone(), r.midpoints.clone()), (vec![70], vec![]));
+        assert_eq!(x_track(&l).mids.len(), 1);
+        assert_eq!(x_track(&r).mids.len(), 0);
+        assert_eq!(x(&r, 110.0), 100.0);
+
+        // 範囲を縮めると範囲外の中間点は消える
+        o.set_range(80, 110);
+        assert!(o.midpoints.is_empty());
+        assert!(x_track(&o).mids.is_empty());
+        o.remove_midpoint(0);
+    }
+
+    #[test]
+    fn segment_boundaries() {
+        assert_eq!(segment_of(&[0, 11], 10.0), (0, 1.0));
+        assert_eq!(segment_of(&[0, 5, 11], 5.0), (1, 0.0));
+        assert_eq!(segment_of(&[0, 5, 11], 4.0), (0, 1.0));
+        assert_eq!(segment_of(&[3, 4], 3.0), (0, 0.0));
     }
 
     #[test]

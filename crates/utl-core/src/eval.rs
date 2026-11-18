@@ -30,6 +30,8 @@ impl Default for Transform {
 #[derive(Clone, Debug)]
 pub struct VisibleObject<'a> {
     pub object: &'a TimelineObject,
+    /// 評価したフレーム(タイムライン上の絶対位置)
+    pub frame: Frame,
     /// オブジェクト先頭からのフレーム数
     pub local_frame: Frame,
     /// 進行度(0.0〜1.0)
@@ -38,11 +40,10 @@ pub struct VisibleObject<'a> {
 }
 
 pub fn transform_at(obj: &TimelineObject, frame: Frame) -> Transform {
-    let t = obj.progress(frame);
     let Some(draw) = obj.filters.iter().rev().find(|f| f.name == registry::STANDARD_DRAW) else {
         return Transform::default();
     };
-    let n = |key: &str, default: f64| draw.number_at(key, t).unwrap_or(default);
+    let n = |key: &str, default: f64| obj.number(draw, key, frame as f64).unwrap_or(default);
     Transform {
         x: n("X", 0.0),
         y: n("Y", 0.0),
@@ -63,6 +64,7 @@ pub fn visible_objects(project: &Project, frame: Frame) -> Vec<VisibleObject<'_>
         .filter(|o| !o.audio && o.contains(frame))
         .map(|o| VisibleObject {
             object: o,
+            frame,
             local_frame: frame - o.start,
             progress: o.progress(frame),
             transform: transform_at(o, frame),

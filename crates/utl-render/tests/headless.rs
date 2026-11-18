@@ -91,3 +91,71 @@ fn video_composited_at_correct_time() {
     }
     panic!("デコードが完了しませんでした");
 }
+
+/// 160x160 の黒いキャンバス中央に、サイズ 40 の図形を置き、フィルタ効果をかけて合成する
+fn render_effect(kind: i64, color: &str, effect: &str, params: &[(&str, Value)]) -> Option<Vec<u8>> {
+    let (device, queue) = gpu()?;
+    let mut p = Project::new(ProjectSettings { width: 160, height: 160, ..Default::default() });
+    let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 9);
+    let src = o.source_mut().unwrap();
+    src.set("type", Value::Int(kind));
+    src.set("サイズ", Value::Track(utl_core::Track::fixed(40.0)));
+    src.set("color", Value::Color(Color::parse_hex(color).unwrap()));
+    let mut f = utl_core::Filter::new(effect).unwrap();
+    for (k, v) in params {
+        f.set(k, v.clone());
+    }
+    o.add_effect(f);
+    p.add(o);
+    let media = FrameServer::new(Arc::new(NullBackend));
+    let mut comp = Compositor::new(device, queue);
+    comp.render(&p, 0, &media);
+    Some(comp.read_output())
+}
+
+fn px(img: &[u8], x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * 160 + x) * 4) as usize;
+    [img[i], img[i + 1], img[i + 2]]
+}
+
+#[test]
+fn effect_blur() {
+    let t = |v: f64| Value::Track(utl_core::Track::fixed(v));
+    let Some(img) = render_effect(2, "ffffff", "ぼかし", &[("範囲", t(10.0))]) else { return };
+    // 四角形は x=60..100。中心は白のまま、縁の外側 5px はぼけて中間の明るさ、30px 外は黒
+    assert!(px(&img, 80, 80)[0] > 240, "{:?}", px(&img, 80, 80));
+    let edge = px(&img, 104, 80)[0];
+    assert!(edge > 20 && edge < 200, "edge={edge}");
+    assert!(px(&img, 130, 80)[0] < 5);
+}
+
+#[test]
+fn effect_outline() {
+    let t = |v: f64| Value::Track(utl_core::Track::fixed(v));
+    let red = Value::Color(Color::parse_hex("ff0000").unwrap());
+    let Some(img) = render_effect(1, "ffffff", "縁取り", &[("サイズ", t(10.0)), ("ぼかし", t(0.0)), ("color", red)]) else { return };
+    // 円は半径 20。中心は白、半径 25 は赤い縁、半径 35 は黒(縁は丸い: 斜め方向も同じ距離で止まる)
+    assert_eq!(px(&img, 80, 80), [255, 255, 255]);
+    assert!(px(&img, 105, 80)[0] > 240 && px(&img, 105, 80)[1] < 10, "{:?}", px(&img, 105, 80));
+    assert!(px(&img, 115, 80)[0] < 10);
+    let d = (25.0f32 / 2f32.sqrt()) as u32;
+    assert!(px(&img, 80 + d, 80 + d)[0] > 240, "斜め {:?}", px(&img, 80 + d, 80 + d));
+    let d = (35.0f32 / 2f32.sqrt()) as u32;
+    assert!(px(&img, 80 + d, 80 + d)[0] < 10, "斜め外 {:?}", px(&img, 80 + d, 80 + d));
+}
+
+#[test]
+fn effect_color() {
+    let t = |v: f64| Value::Track(utl_core::Track::fixed(v));
+    // 赤の色相を 120° 回すと緑
+    let Some(img) = render_effect(2, "ff0000", "色調補正", &[("色相", t(120.0))]) else { return };
+    let c = px(&img, 80, 80);
+    assert!(c[1] > 200 && c[0] < 30 && c[2] < 30, "{c:?}");
+    // 明るさ 0 で黒
+    let img = render_effect(2, "ff0000", "色調補正", &[("明るさ", t(0.0))]).unwrap();
+    assert!(px(&img, 80, 80).iter().all(|&v| v < 5));
+    // 彩度 0 で灰色
+    let img = render_effect(2, "ff0000", "色調補正", &[("彩度", t(0.0))]).unwrap();
+    let c = px(&img, 80, 80);
+    assert!(c[0] == c[1] && c[1] == c[2] && c[0] > 50, "{c:?}");
+}

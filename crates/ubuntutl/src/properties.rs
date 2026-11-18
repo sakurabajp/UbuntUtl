@@ -20,6 +20,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     let mut obj = orig.clone();
     let mut remove_filter = None;
     let mut add_effect: Option<&'static str> = None;
+    // 中間点がある場合は、現在フレームを含む区間の値を編集する
+    let seg = if obj.contains(app.frame) { obj.segment_at(app.frame as f64).0 } else { 0 };
+    let seg_count = obj.midpoints.len() + 1;
 
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         ui.heading(obj.display_name());
@@ -40,8 +43,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
             ui.label("レイヤー");
             ui.add(DragValue::new(&mut layer).range(1..=utl_core::MAX_LAYERS));
             ui.end_row();
-            obj.start = start - 1;
-            obj.end = (end - 1).max(obj.start);
+            if (start - 1, end - 1) != (obj.start, obj.end) {
+                obj.set_range(start - 1, (end - 1).max(start - 1));
+            }
             obj.layer = layer - 1;
             if !obj.audio {
                 ui.label("カメラ制御の対象");
@@ -52,6 +56,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                 ui.end_row();
             }
         });
+        if seg_count > 1 {
+            ui.label(format!("中間点: {} 個 / 区間 {} / {} を編集中(現在フレームの区間)", seg_count - 1, seg + 1, seg_count));
+        }
         ui.separator();
 
         let n = obj.filters.len();
@@ -61,7 +68,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                 .id_salt(("filter", id.0, fi, n))
                 .default_open(true)
                 .show(ui, |ui| {
-                    filter_params(ui, id, fi, f);
+                    filter_params(ui, id, fi, seg, f);
                     if role == Some(FilterRole::Effect) && ui.small_button("このフィルタを削除").clicked() {
                         remove_filter = Some(fi);
                     }
@@ -94,6 +101,11 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         obj.layer = orig.layer;
         obj.start = orig.start;
         obj.end = orig.end;
+        // 範囲変更で消えた中間点(とトラックの値)も元に戻す
+        if obj.midpoints != orig.midpoints {
+            obj.midpoints = orig.midpoints.clone();
+            obj.filters = orig.filters.clone();
+        }
     }
     if obj != orig {
         app.begin_edit();
@@ -103,21 +115,21 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     }
 }
 
-fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, f: &mut Filter) {
+fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, seg: usize, f: &mut Filter) {
     let def = f.def();
     egui::Grid::new(("params", id.0, fi)).num_columns(2).striped(true).show(ui, |ui| {
         for (pi, (key, value)) in f.params.iter_mut().enumerate() {
             let kind = def.and_then(|d| d.param(key)).map(|p| p.kind);
             ui.label(key.as_str());
-            ui.push_id(("param", id.0, fi, pi), |ui| param_widget(ui, kind, value));
+            ui.push_id(("param", id.0, fi, pi), |ui| param_widget(ui, kind, seg, value));
             ui.end_row();
         }
     });
 }
 
-fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, value: &mut Value) {
+fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, seg: usize, value: &mut Value) {
     match (kind, value) {
-        (Some(ParamKind::Track { decimals, min, max }), Value::Track(t)) => track_widget(ui, t, decimals, min, max),
+        (Some(ParamKind::Track { decimals, min, max }), Value::Track(t)) => track_widget(ui, t, seg, decimals, min, max),
         (Some(ParamKind::Int { min, max }), Value::Int(i)) => {
             ui.add(DragValue::new(i).range(min..=max));
         }
@@ -150,18 +162,22 @@ fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, value: &mut Value) {
             ui.add(egui::TextEdit::singleline(s).code_editor())
                 .on_hover_text("未対応のパラメータです(そのまま保存・出力されます)");
         }
-        (_, Value::Track(t)) => track_widget(ui, t, 2, -1e9, 1e9),
+        (_, Value::Track(t)) => track_widget(ui, t, seg, 2, -1e9, 1e9),
         (_, Value::Int(i)) => {
             ui.add(DragValue::new(i));
         }
     }
 }
 
-fn track_widget(ui: &mut egui::Ui, t: &mut Track, decimals: u8, min: f64, max: f64) {
+/// トラックバー。区間 `seg` の開始値・終了値と移動方法を編集する
+fn track_widget(ui: &mut egui::Ui, t: &mut Track, seg: usize, decimals: u8, min: f64, max: f64) {
     let speed = ((max - min) / 2000.0).clamp(0.01, 10.0);
+    let seg = seg.min(t.mids.len());
     ui.horizontal(|ui| {
-        ui.add(DragValue::new(&mut t.start).range(min..=max).fixed_decimals(decimals as usize).speed(speed));
-        let fixed = t.motion == Motion::Fixed;
+        let was_fixed = t.motion == Motion::Fixed;
+        // 移動無しはオブジェクト全体で 1 つの値
+        let first = if was_fixed { 0 } else { seg };
+        ui.add(DragValue::new(t.point_mut(first)).range(min..=max).fixed_decimals(decimals as usize).speed(speed));
         egui::ComboBox::from_id_salt("motion")
             .width(90.0)
             .selected_text(t.motion.label())
@@ -171,15 +187,19 @@ fn track_widget(ui: &mut egui::Ui, t: &mut Track, decimals: u8, min: f64, max: f
                     ui.selectable_value(&mut t.motion, m, label);
                 }
             });
-        if fixed && t.motion != Motion::Fixed {
-            // 移動を有効にしたときは終了値を開始値から始める
-            t.end = t.start;
+        if was_fixed && t.motion != Motion::Fixed {
+            // 移動を有効にしたときは、全ての点を開始値から始める
+            let v = t.start;
+            t.end = v;
+            t.mids.iter_mut().for_each(|m| *m = v);
         }
         if t.motion != Motion::Fixed {
             ui.label("→");
-            ui.add(DragValue::new(&mut t.end).range(min..=max).fixed_decimals(decimals as usize).speed(speed));
+            ui.add(DragValue::new(t.point_mut(seg + 1)).range(min..=max).fixed_decimals(decimals as usize).speed(speed));
         } else {
-            t.end = t.start;
+            let v = t.start;
+            t.end = v;
+            t.mids.iter_mut().for_each(|m| *m = v);
         }
     });
 }

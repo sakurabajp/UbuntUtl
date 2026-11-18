@@ -4,7 +4,7 @@ use crate::ini::{Document, Section};
 use crate::path_map::PathMap;
 use crate::FormatError;
 use utl_core::registry::{format_value, ParamKind};
-use utl_core::{Filter, FrameRate, Project, ProjectSettings, TimelineObject, Value};
+use utl_core::{Filter, FrameRate, Motion, Project, ProjectSettings, TimelineObject, Value};
 
 /// .exo の text は UTF-16LE を 16 進で 4096 文字(=2048 バイト)に固定長で格納する
 const EXO_TEXT_HEX_LEN: usize = 4096;
@@ -109,53 +109,64 @@ pub(crate) fn project_to_doc(project: &Project, flavor: &Flavor, warnings: &mut 
     let mut objs: Vec<&TimelineObject> = project.objects().iter().collect();
     objs.sort_by_key(|o| (o.start, o.layer));
 
-    for (i, o) in objs.iter().enumerate() {
-        let mut sec = Section::new(i.to_string());
-        sec.push("start", (o.start + 1).to_string());
-        sec.push("end", (o.end + 1).to_string());
-        sec.push("layer", (o.layer + 1).to_string());
-        if let Some(g) = o.group {
-            sec.push("group", g.to_string());
-        }
-        sec.push("overlay", u8::from(o.overlay).to_string());
-        if o.audio {
-            sec.push("audio", "1");
-        } else {
-            sec.push("camera", u8::from(o.camera).to_string());
-        }
-        if o.clipping {
-            sec.push("clipping", "1");
-        }
-        for (k, v) in &o.extra {
-            sec.push(k.clone(), v.clone());
-        }
-        doc.sections.push(sec);
-
-        for (j, f) in o.filters.iter().enumerate() {
-            let mut fs = Section::new(format!("{i}.{j}"));
-            fs.push("_name", f.name.clone());
-            let def = f.def();
-            for (key, value) in &f.params {
-                let kind = def.and_then(|d| d.param(key)).map(|p| p.kind);
-                let s = match (value, flavor) {
-                    (Value::Text(t), Flavor::Native) => escape_text(t),
-                    (Value::Text(t), Flavor::Exo(_)) => encode_exo_text(t, warnings),
-                    (Value::Path(p), Flavor::Exo(map)) => map.to_windows(p),
-                    (v, _) => format_value(kind.as_ref(), v),
-                };
-                if let Flavor::Exo(_) = flavor
-                    && encoding_rs::SHIFT_JIS.encode(&s).2
-                {
-                    warnings.push(format!(
-                        "オブジェクト{}「{}」の {} に Shift_JIS で表せない文字があります",
-                        i,
-                        f.name,
-                        key
-                    ));
-                }
-                fs.push(key.clone(), s);
+    // 中間点のあるオブジェクトは、区間ごとの [N] に分けて chain=1 で繋ぐ(AviUtl と同じ表現)
+    let mut i = 0usize;
+    for o in objs {
+        let bounds = o.boundaries();
+        for seg in 0..bounds.len() - 1 {
+            let mut sec = Section::new(i.to_string());
+            sec.push("start", (bounds[seg] + 1).to_string());
+            sec.push("end", bounds[seg + 1].to_string());
+            sec.push("layer", (o.layer + 1).to_string());
+            if let Some(g) = o.group {
+                sec.push("group", g.to_string());
             }
-            doc.sections.push(fs);
+            sec.push("overlay", u8::from(o.overlay).to_string());
+            if o.audio {
+                sec.push("audio", "1");
+            } else {
+                sec.push("camera", u8::from(o.camera).to_string());
+            }
+            if o.clipping {
+                sec.push("clipping", "1");
+            }
+            if seg > 0 {
+                sec.push("chain", "1");
+            }
+            for (k, v) in &o.extra {
+                sec.push(k.clone(), v.clone());
+            }
+            doc.sections.push(sec);
+
+            for (j, f) in o.filters.iter().enumerate() {
+                let mut fs = Section::new(format!("{i}.{j}"));
+                fs.push("_name", f.name.clone());
+                let def = f.def();
+                for (key, value) in &f.params {
+                    let kind = def.and_then(|d| d.param(key)).map(|p| p.kind);
+                    let s = match (value, flavor) {
+                        (Value::Text(t), Flavor::Native) => escape_text(t),
+                        (Value::Text(t), Flavor::Exo(_)) => encode_exo_text(t, warnings),
+                        (Value::Path(p), Flavor::Exo(map)) => map.to_windows(p),
+                        (Value::Track(t), _) => {
+                            let decimals = match kind {
+                                Some(ParamKind::Track { decimals, .. }) => decimals,
+                                _ => 1,
+                            };
+                            t.format_segment(seg, decimals)
+                        }
+                        (v, _) => format_value(kind.as_ref(), v),
+                    };
+                    if let Flavor::Exo(_) = flavor
+                        && encoding_rs::SHIFT_JIS.encode(&s).2
+                    {
+                        warnings.push(format!("オブジェクト{i}「{}」の {key} に Shift_JIS で表せない文字があります", f.name));
+                    }
+                    fs.push(key.clone(), s);
+                }
+                doc.sections.push(fs);
+            }
+            i += 1;
         }
     }
     doc
@@ -185,17 +196,8 @@ pub(crate) fn doc_to_project(doc: &Document, flavor: &Flavor, warnings: &mut Vec
     };
     let mut project = Project::new(settings);
 
-    let mut current: Option<(String, TimelineObject)> = None;
-    let flush = |cur: &mut Option<(String, TimelineObject)>, project: &mut Project, warnings: &mut Vec<String>| {
-        if let Some((name, obj)) = cur.take() {
-            if project.can_place(obj.layer, obj.start, obj.end, None) {
-                project.add(obj);
-            } else {
-                warnings.push(format!("オブジェクト[{name}]が他と重なっているため読み込みませんでした"));
-            }
-        }
-    };
-
+    // まず全オブジェクトを読み、chain=1 の区間を直前のオブジェクトに中間点として統合してから配置する
+    let mut parsed: Vec<(String, TimelineObject, bool)> = Vec::new();
     for sec in &doc.sections {
         let name = sec.name.as_str();
         if name.is_empty() || !name.bytes().next().unwrap().is_ascii_digit() {
@@ -203,11 +205,11 @@ pub(crate) fn doc_to_project(doc: &Document, flavor: &Flavor, warnings: &mut Vec
         }
         match name.split_once('.') {
             None => {
-                flush(&mut current, &mut project, warnings);
-                current = Some((name.to_string(), parse_object(sec)?));
+                let chain = sec.get("chain").is_some_and(|v| v.trim() == "1");
+                parsed.push((name.to_string(), parse_object(sec)?, chain));
             }
             Some((parent, _)) => {
-                let Some((cur_name, obj)) = current.as_mut() else {
+                let Some((cur_name, obj, _)) = parsed.last_mut() else {
                     warnings.push(format!("[{name}] の親オブジェクトがありません"));
                     continue;
                 };
@@ -219,15 +221,49 @@ pub(crate) fn doc_to_project(doc: &Document, flavor: &Flavor, warnings: &mut Vec
             }
         }
     }
-    flush(&mut current, &mut project, warnings);
 
-    for o in project.objects() {
-        if o.extra.iter().any(|(k, _)| k == "chain") {
-            warnings.push("中間点(chain)は未対応のため、区間ごとの別オブジェクトとして読み込みました".into());
-            break;
+    let mut merged: Vec<(String, TimelineObject)> = Vec::new();
+    for (name, obj, chain) in parsed {
+        if chain
+            && let Some((_, prev)) = merged.last_mut()
+            && prev.layer == obj.layer
+            && prev.end + 1 == obj.start
+            && prev.filters.len() == obj.filters.len()
+        {
+            append_segment(prev, obj);
+            continue;
+        }
+        if chain {
+            warnings.push(format!("オブジェクト[{name}]の中間点を前の区間と繋げられないため、別オブジェクトとして読み込みました"));
+        }
+        merged.push((name, obj));
+    }
+
+    for (name, mut obj) in merged {
+        obj.normalize_tracks();
+        if project.can_place(obj.layer, obj.start, obj.end, None) {
+            project.add(obj);
+        } else {
+            warnings.push(format!("オブジェクト[{name}]が他と重なっているため読み込みませんでした"));
         }
     }
     Ok(project)
+}
+
+/// 中間点で区切られた次の区間 `seg` を `prev` に統合する
+fn append_segment(prev: &mut TimelineObject, seg: TimelineObject) {
+    prev.midpoints.push(seg.start);
+    prev.end = seg.end;
+    for (pf, sf) in prev.filters.iter_mut().zip(seg.filters) {
+        for (key, value) in pf.params.iter_mut() {
+            if let (Value::Track(pt), Some(Value::Track(st))) = (value, sf.get(key)) {
+                // 前の区間の終了値 = この中間点の値、この区間の終了値が新しい終了値
+                let boundary = if pt.motion == Motion::Fixed { st.start } else { pt.end };
+                pt.mids.push(boundary);
+                pt.end = if st.motion == Motion::Fixed { st.start } else { st.end };
+            }
+        }
+    }
 }
 
 fn parse_object(sec: &Section) -> Result<TimelineObject, FormatError> {
@@ -243,7 +279,7 @@ fn parse_object(sec: &Section) -> Result<TimelineObject, FormatError> {
     for (k, v) in &sec.entries {
         let b = v.trim() == "1";
         match k.as_str() {
-            "start" | "end" | "layer" => {}
+            "start" | "end" | "layer" | "chain" => {}
             "group" => o.group = v.trim().parse().ok(),
             "overlay" => o.overlay = b,
             "camera" => o.camera = b,

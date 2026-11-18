@@ -48,32 +48,89 @@ impl Motion {
     }
 }
 
-/// トラックバー値(開始値・終了値・移動方法)。
+/// トラックバー値。
+///
+/// 中間点がある場合、値は区間の境界ごとに持つ: `[start, mids[0], mids[1], …, end]`
+/// (区間 i は点 i → 点 i+1)。`mids` の数はオブジェクトの中間点の数と一致させる
+/// (`TimelineObject::normalize_tracks` が保証する)。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub start: f64,
     pub end: f64,
     pub motion: Motion,
+    /// 中間点での値
+    pub mids: Vec<f64>,
+}
+
+/// Catmull-Rom スプライン(曲線移動)
+fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let (t2, t3) = (t * t, t * t * t);
+    0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
 }
 
 impl Track {
-    pub fn fixed(v: f64) -> Self {
-        Self { start: v, end: v, motion: Motion::Fixed }
+    pub fn new(start: f64, end: f64, motion: Motion) -> Self {
+        Self { start, end, motion, mids: Vec::new() }
     }
 
-    /// オブジェクト内の進行度 `t`(0.0〜1.0)における値。
-    pub fn value_at(&self, t: f64) -> f64 {
+    pub fn fixed(v: f64) -> Self {
+        Self::new(v, v, Motion::Fixed)
+    }
+
+    /// 点の数(区間数 + 1)
+    pub fn point_count(&self) -> usize {
+        self.mids.len() + 2
+    }
+
+    /// 区間の境界 `i` の値(0 = 開始, point_count()-1 = 終了)
+    pub fn point(&self, i: usize) -> f64 {
+        if i == 0 {
+            self.start
+        } else if i <= self.mids.len() {
+            self.mids[i - 1]
+        } else {
+            self.end
+        }
+    }
+
+    pub fn point_mut(&mut self, i: usize) -> &mut f64 {
+        if i == 0 {
+            &mut self.start
+        } else if i <= self.mids.len() {
+            &mut self.mids[i - 1]
+        } else {
+            &mut self.end
+        }
+    }
+
+    /// 区間 `seg` の中の進行度 `t`(0.0〜1.0)における値。
+    ///
+    /// - 移動無し: オブジェクト全体で開始値
+    /// - 瞬間移動: 各区間の開始値(中間点で値が切り替わる)
+    /// - 直線移動: 区間内で線形補間
+    /// - 曲線移動: 前後の点も使った Catmull-Rom 補間
+    pub fn value_in_segment(&self, seg: usize, t: f64) -> f64 {
         let t = t.clamp(0.0, 1.0);
+        let seg = seg.min(self.mids.len());
+        let (a, b) = (self.point(seg), self.point(seg + 1));
         match self.motion {
-            Motion::Fixed | Motion::Instant => self.start,
-            // 中間点が無い場合、曲線移動は直線と同じ軌跡になる
-            Motion::Linear | Motion::Curve | Motion::Other(_) => {
-                self.start + (self.end - self.start) * t
+            Motion::Fixed => self.start,
+            Motion::Instant => a,
+            Motion::Linear | Motion::Other(_) => a + (b - a) * t,
+            Motion::Curve => {
+                let p0 = if seg == 0 { a } else { self.point(seg - 1) };
+                let p3 = if seg + 2 < self.point_count() { self.point(seg + 2) } else { b };
+                catmull_rom(p0, a, b, p3, t)
             }
         }
     }
 
-    /// `.exo` 形式の文字列をパースする。
+    /// 中間点が無い場合の、進行度 `t` における値
+    pub fn value_at(&self, t: f64) -> f64 {
+        self.value_in_segment(0, t)
+    }
+
+    /// `.exo` 形式の文字列をパースする(1 区間分)。
     pub fn parse(s: &str) -> Option<Self> {
         let mut it = s.splitn(3, ',');
         let start: f64 = it.next()?.trim().parse().ok()?;
@@ -82,17 +139,25 @@ impl Track {
             Some(end) => {
                 let end: f64 = end.trim().parse().ok()?;
                 let motion = it.next().map(Motion::parse).unwrap_or(Motion::Fixed);
-                Some(Self { start, end, motion })
+                Some(Self::new(start, end, motion))
             }
         }
     }
 
-    /// `.exo` 形式で書き出す。`decimals` は小数点以下の桁数。
+    /// `.exo` 形式で書き出す(中間点が無い場合)。`decimals` は小数点以下の桁数。
     pub fn format(&self, decimals: u8) -> String {
-        let s = format_num(self.start, decimals);
+        self.format_segment(0, decimals)
+    }
+
+    /// 区間 `seg` を `.exo` 形式で書き出す(中間点ごとに分かれたオブジェクト用)
+    pub fn format_segment(&self, seg: usize, decimals: u8) -> String {
         match self.motion.code() {
-            None => s,
-            Some(code) => format!("{s},{},{code}", format_num(self.end, decimals)),
+            None => format_num(self.start, decimals),
+            Some(code) => format!(
+                "{},{},{code}",
+                format_num(self.point(seg), decimals),
+                format_num(self.point(seg + 1), decimals)
+            ),
         }
     }
 }
@@ -185,6 +250,28 @@ mod tests {
         let t = Track::parse("1.0,2.0,15@test").unwrap();
         assert_eq!(t.motion, Motion::Other("15@test".into()));
         assert_eq!(t.format(1), "1.0,2.0,15@test");
+    }
+
+    #[test]
+    fn segments_and_curve() {
+        let mut t = Track::new(0.0, 100.0, Motion::Linear);
+        t.mids = vec![50.0, 0.0];
+        assert_eq!(t.value_in_segment(0, 0.5), 25.0);
+        assert_eq!(t.value_in_segment(1, 0.5), 25.0);
+        assert_eq!(t.value_in_segment(2, 1.0), 100.0);
+        assert_eq!(t.format_segment(1, 1), "50.0,0.0,1");
+
+        t.motion = Motion::Instant;
+        assert_eq!(t.value_in_segment(1, 0.9), 50.0);
+
+        // 曲線は各点を通る
+        t.motion = Motion::Curve;
+        assert!((t.value_in_segment(1, 0.0) - 50.0).abs() < 1e-9);
+        assert!((t.value_in_segment(1, 1.0) - 0.0).abs() < 1e-9);
+
+        t.motion = Motion::Fixed;
+        assert_eq!(t.value_in_segment(2, 0.5), 0.0);
+        assert_eq!(t.format_segment(2, 1), "0.0");
     }
 
     #[test]

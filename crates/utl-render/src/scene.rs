@@ -1,10 +1,11 @@
 //! プロジェクトの 1 フレームを描画リストに変換する。
 
 use crate::raster::{render_shape, RasterImage, ShapeStyle, TextStyle};
-use crate::{BlendMode, Compositor, DrawItem, DrawUniform};
+use crate::{BlendMode, Compositor, DrawItem, DrawUniform, Effect};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use utl_core::eval::{visible_objects, VisibleObject};
+use utl_core::registry::FilterRole;
 use utl_core::{Color, Frame, ObjectId, ObjectKind, Project, Value};
 use utl_media::FrameServer;
 
@@ -32,7 +33,7 @@ fn src_value<'a>(v: &'a VisibleObject, key: &str) -> Option<&'a Value> {
 }
 
 fn num(v: &VisibleObject, key: &str, default: f64) -> f64 {
-    v.object.source().and_then(|f| f.number_at(key, v.progress)).unwrap_or(default)
+    v.object.source().and_then(|f| v.object.number(f, key, v.frame as f64)).unwrap_or(default)
 }
 
 fn flag(v: &VisibleObject, key: &str) -> bool {
@@ -44,6 +45,61 @@ fn color(v: &VisibleObject, key: &str, default: Color) -> Color {
         Some(Value::Color(c)) => *c,
         _ => default,
     }
+}
+
+fn srgb_to_linear(c: u8) -> f32 {
+    let c = c as f32 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// オブジェクトのフィルタ効果を、現在フレームの値で評価する(効果の無いものは省く)
+fn effects_of(v: &VisibleObject) -> Vec<Effect> {
+    let mut out = Vec::new();
+    for f in &v.object.filters {
+        if f.def().map(|d| d.role) != Some(FilterRole::Effect) {
+            continue;
+        }
+        let n = |key: &str, default: f64| v.object.number(f, key, v.frame as f64).unwrap_or(default) as f32;
+        let flag = |key: &str| matches!(f.get(key), Some(Value::Bool(true)));
+        match f.name.as_str() {
+            "色調補正" => {
+                let e = Effect::Color {
+                    bright: n("明るさ", 100.0) / 100.0,
+                    contrast: n("ﾗｲﾄｺﾝﾄﾗｽﾄ", 100.0) / 100.0,
+                    hue: n("色相", 0.0),
+                    luminance: n("輝度", 100.0) / 100.0,
+                    saturation: n("彩度", 100.0) / 100.0,
+                    saturate: flag("飽和する"),
+                };
+                let identity = Effect::Color { bright: 1.0, contrast: 1.0, hue: 0.0, luminance: 1.0, saturation: 1.0, saturate: false };
+                if e != identity {
+                    out.push(e);
+                }
+            }
+            "ぼかし" => {
+                let radius = n("範囲", 4.0).max(0.0);
+                if radius >= 0.5 {
+                    out.push(Effect::Blur { radius, aspect: n("縦横比", 0.0), glow: n("光の強さ", 0.0) / 100.0, fixed_size: flag("サイズ固定") });
+                }
+            }
+            "縁取り" => {
+                let size = n("サイズ", 3.0).max(0.0);
+                let c = match f.get("color") {
+                    Some(Value::Color(c)) => *c,
+                    _ => Color::default(),
+                };
+                if size > 0.0 {
+                    out.push(Effect::Outline {
+                        size,
+                        soft: size * n("ぼかし", 10.0).clamp(0.0, 100.0) / 100.0,
+                        color: [srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b)],
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn text_style(v: &VisibleObject) -> TextStyle {
@@ -178,6 +234,19 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
         }
         let Some(tex) = comp.textures.get(&slot) else { continue };
 
+        // フィルタ効果(背景には適用しない)
+        let effects = if background { Vec::new() } else { effects_of(&v) };
+        let (img_w, img_h, pivot, premul) = if effects.is_empty() {
+            (tex.width as f32, tex.height as f32, tex.pivot, false)
+        } else {
+            let key = hash_of((tex.content, format!("{effects:?}")));
+            let pivot = tex.pivot;
+            match comp.ensure_fx(slot, key, &effects) {
+                Some((w, h, (px, py))) => (w as f32, h as f32, [pivot[0] + px as f32, pivot[1] + py as f32], true),
+                None => continue,
+            }
+        };
+
         let t = &v.transform;
         let (blend, supported) = BlendMode::from_exo(t.blend);
         report.unsupported_blend |= !supported;
@@ -197,8 +266,8 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
             DrawUniform {
                 canvas: [cw, ch],
                 pos: [cw / 2.0 + t.x as f32, ch / 2.0 + t.y as f32],
-                size: [tex.width as f32 * scale, tex.height as f32 * scale],
-                pivot: [tex.pivot[0] * scale, tex.pivot[1] * scale],
+                size: [img_w * scale, img_h * scale],
+                pivot: [pivot[0] * scale, pivot[1] * scale],
                 rot: [cos, sin],
                 opacity: t.opacity as f32,
                 _pad: 0.0,
@@ -212,7 +281,7 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
             [uniform.pos[0] + lx * uniform.rot[0] - ly * uniform.rot[1], uniform.pos[1] + lx * uniform.rot[1] + ly * uniform.rot[0]]
         };
         report.bounds.push((v.object.id, [corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0), corner(0.0, 1.0)]));
-        items.push(DrawItem { slot, blend, uniform });
+        items.push(DrawItem { slot, blend, premul, uniform });
     }
     report.errors.dedup();
     (items, report)

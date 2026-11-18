@@ -9,9 +9,20 @@ fn sample_project() -> Project {
     text.filters
         .last_mut()
         .unwrap()
-        .set("X", Value::Track(Track { start: -100.0, end: 100.0, motion: Motion::Linear }));
+        .set("X", Value::Track(Track::new(-100.0, 100.0, Motion::Linear)));
     text.add_effect(utl_core::Filter::new("縁取り").unwrap());
     p.add(text);
+
+    // 中間点つきの図形(X: -200 → 0 → 200, 透明度は移動無し)
+    let mut shape = TimelineObject::new(ObjectKind::Shape, 3, 0, 59);
+    shape.filters.last_mut().unwrap().set("X", Value::Track(Track::new(-200.0, 200.0, Motion::Linear)));
+    shape.normalize_tracks();
+    shape.add_midpoint(30);
+    if let Some(Value::Track(t)) = shape.filters.last_mut().unwrap().get_mut("X") {
+        // 追加直後は補間値が入る。保存時は小数 1 桁に丸められるので、きりの良い値にしておく
+        *t.point_mut(1) = 0.0;
+    }
+    p.add(shape);
 
     let mut video = TimelineObject::new(ObjectKind::Video, 1, 30, 119);
     video.source_mut().unwrap().set("file", Value::Path("/home/user/動画/素材.mp4".into()));
@@ -61,6 +72,9 @@ fn exo_roundtrip() {
     assert!(text.contains("X=-100.0,100.0,1\r\n"));
     assert!(text.contains("file=Z:\\home\\user\\動画\\素材.mp4\r\n"));
     assert!(text.contains("audio=1\r\n"));
+    // 中間点は chain=1 の区間に分かれる
+    assert!(text.contains("start=31\r\nend=60\r\nlayer=4\r\noverlay=1\r\ncamera=0\r\nchain=1\r\n"), "{text}");
+    assert!(text.contains("X=-200.0,0.0,1\r\n") && text.contains("X=0.0,200.0,1\r\n"));
 
     let loaded = exo::from_bytes(&bytes, &opts).unwrap();
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);

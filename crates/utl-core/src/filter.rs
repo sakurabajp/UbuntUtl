@@ -43,14 +43,6 @@ impl Filter {
         }
     }
 
-    /// 進行度 `t` における数値パラメータの値。
-    pub fn number_at(&self, key: &str, t: f64) -> Option<f64> {
-        match self.get(key)? {
-            Value::Track(tr) => Some(tr.value_at(t)),
-            other => other.as_f64(),
-        }
-    }
-
     /// 組み込みフィルタの場合、欠けているパラメータをデフォルト値で補い、定義順に並べ直す。
     /// 定義に無いパラメータは末尾に残す。
     pub fn normalize(&mut self) {
