@@ -272,9 +272,50 @@ pub fn render_shape(s: &ShapeStyle) -> Option<RasterImage> {
     Some(RasterImage::from_masks(w, h, &mask, s.color, None))
 }
 
+/// システムにあるフォントファミリー
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFamily {
+    /// 保存する名前(フォントが持つ最初の名前。多くは英語名)
+    pub name: String,
+    /// 一覧に出す名前(日本語名などがあれば「日本語名 (英語名)」)
+    pub label: String,
+}
+
+/// システムのフォントファミリーを名前順で返す(読み込みに少し時間がかかるので、起動時に別スレッドで呼ぶ)
+pub fn system_font_families() -> Vec<FontFamily> {
+    let fonts = FontSystem::new();
+    let mut map = std::collections::BTreeMap::new();
+    for face in fonts.db().faces() {
+        let Some((name, _)) = face.families.first() else { continue };
+        // 英語以外(日本語など)の名前があれば併記する
+        let local = face.families.iter().map(|(n, _)| n).find(|n| !n.is_ascii() && *n != name);
+        let label = match local {
+            Some(l) => format!("{l} ({name})"),
+            None => name.clone(),
+        };
+        map.entry(name.clone()).or_insert(label);
+    }
+    let mut v: Vec<FontFamily> = map.into_iter().map(|(name, label)| FontFamily { name, label }).collect();
+    v.sort_by_key(|f| f.label.to_lowercase());
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_families() {
+        let v = system_font_families();
+        // 名前の重複が無く、描画側の名前の照合に使える
+        let mut names: Vec<&str> = v.iter().map(|f| f.name.as_str()).collect();
+        names.dedup();
+        assert_eq!(names.len(), v.len());
+        let r = TextRasterizer::new();
+        if let Some(f) = v.first() {
+            assert!(r.has_family(&f.name));
+        }
+    }
 
     #[test]
     fn shape_basic() {

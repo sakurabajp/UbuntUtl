@@ -75,6 +75,8 @@ pub struct UtlApp {
     pub export: export_ui::ExportState,
     /// プロキシの作成と適用
     pub proxies: proxy_ui::ProxyManager,
+    /// システムのフォント一覧(起動時に別スレッドで読み込む。読み終わるまでは空)
+    pub fonts: Arc<std::sync::OnceLock<Vec<utl_render::raster::FontFamily>>>,
     /// 静止画の保存(バックグラウンド)
     still_job: Option<(StillJob, PathBuf)>,
     pub status: String,
@@ -119,6 +121,15 @@ impl UtlApp {
             export: export_ui::ExportState::default(),
             proxies: proxy_ui::ProxyManager::default(),
             still_job: None,
+            fonts: {
+                let fonts = Arc::new(std::sync::OnceLock::new());
+                let (slot, ctx) = (fonts.clone(), cc.egui_ctx.clone());
+                std::thread::spawn(move || {
+                    let _ = slot.set(utl_render::raster::system_font_families());
+                    ctx.request_repaint();
+                });
+                fonts
+            },
             status,
             allow_close: false,
             title: String::new(),

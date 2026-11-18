@@ -4,8 +4,10 @@ use crate::app::UtlApp;
 use eframe::egui::{self, DragValue};
 use utl_core::registry::{self, FilterRole, ParamKind};
 use utl_core::{Filter, Motion, ObjectId, Track, Value};
+use utl_render::raster::FontFamily;
 
 pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
+    let fonts = app.fonts.clone();
     let Some(id) = app.selected else {
         ui.add_space(8.0);
         ui.weak("タイムライン上のオブジェクトを選択すると、ここで設定を編集できます。");
@@ -78,7 +80,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                 .id_salt(("filter", id.0, fi, n))
                 .default_open(true)
                 .show(ui, |ui| {
-                    filter_params(ui, id, fi, seg, f);
+                    filter_params(ui, id, fi, seg, f, fonts.get().map(Vec::as_slice));
                     if role == Some(FilterRole::Effect) && ui.small_button("このフィルタを削除").clicked() {
                         remove_filter = Some(fi);
                     }
@@ -135,12 +137,21 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     }
 }
 
-fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, seg: usize, f: &mut Filter) {
+fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, seg: usize, f: &mut Filter, fonts: Option<&[FontFamily]>) {
     let def = f.def();
     egui::Grid::new(("params", id.0, fi)).num_columns(2).striped(true).show(ui, |ui| {
         for (pi, (key, value)) in f.params.iter_mut().enumerate() {
             let kind = def.and_then(|d| d.param(key)).map(|p| p.kind);
             ui.label(key.as_str());
+            // テキストのフォントはシステムのフォント一覧から選ぶ
+            if f.name == registry::TEXT
+                && key == "font"
+                && let Value::Str(name) = value
+            {
+                font_widget(ui, id, name, fonts);
+                ui.end_row();
+                continue;
+            }
             // シーンチェンジの種類は名前で選ぶ
             if f.name == registry::SCENE_CHANGE
                 && key == "type"
@@ -161,6 +172,32 @@ fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, seg: usize, f: &mut
             ui.end_row();
         }
     });
+}
+
+/// フォントの選択(検索付き)。一覧に無い名前(.exo から読んだ Windows のフォントなど)もそのまま保持する
+fn font_widget(ui: &mut egui::Ui, id: ObjectId, value: &mut String, fonts: Option<&[FontFamily]>) {
+    let Some(fonts) = fonts else {
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(value);
+            ui.spinner().on_hover_text("フォント一覧を読み込み中");
+        });
+        return;
+    };
+    let installed = fonts.iter().find(|f| f.name == *value);
+    let text = installed.map_or_else(|| format!("{value}(未インストール)"), |f| f.label.clone());
+    let combo = egui::ComboBox::from_id_salt(("font", id.0)).selected_text(text).width(230.0).height(360.0).show_ui(ui, |ui| {
+        let search_id = ui.id().with("font_search");
+        let mut query: String = ui.data_mut(|d| d.get_temp(search_id).unwrap_or_default());
+        ui.add(egui::TextEdit::singleline(&mut query).hint_text("検索…").desired_width(f32::INFINITY)).request_focus();
+        ui.data_mut(|d| d.insert_temp(search_id, query.clone()));
+        let q = query.to_lowercase();
+        for f in fonts.iter().filter(|f| q.is_empty() || f.label.to_lowercase().contains(&q)) {
+            ui.selectable_value(value, f.name.clone(), &f.label);
+        }
+    });
+    if installed.is_none() {
+        combo.response.on_hover_text("このフォントはシステムに無いため、既定のフォントで表示します(名前はそのまま保存・出力します)");
+    }
 }
 
 fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, seg: usize, value: &mut Value) {
