@@ -12,7 +12,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         return;
     };
     let Some(orig) = app.project.get(id).cloned() else {
-        app.selected = None;
+        app.clear_selection();
         return;
     };
 
@@ -31,6 +31,10 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         ui.add_enabled_ui(!locked, |ui| {
         ui.heading(obj.display_name());
+        let others = app.selection.iter().filter(|s| **s != id).count();
+        if others > 0 {
+            ui.weak(format!("ほか {others} 個を選択中(タイムライン・プレビューでまとめて移動できます)"));
+        }
         ui.weak(obj.kind().label());
         ui.add_space(4.0);
 

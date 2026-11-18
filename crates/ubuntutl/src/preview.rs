@@ -129,11 +129,13 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     handle_input(app, ui, &resp, screen, k, &report.bounds);
 
     // 選択オブジェクトの枠
-    if let Some(sel) = app.selected
-        && let Some((_, corners)) = report.bounds.iter().find(|(id, _)| *id == sel)
-    {
+    for (id, corners) in &report.bounds {
+        if !app.is_selected(*id) {
+            continue;
+        }
         let pts: Vec<Pos2> = corners.iter().map(|c| screen.min + Vec2::new(c[0], c[1]) * k).collect();
-        painter.add(Shape::closed_line(pts, Stroke::new(1.5, Color32::from_rgb(255, 220, 80))));
+        let width = if app.selected == Some(*id) { 1.5 } else { 1.0 };
+        painter.add(Shape::closed_line(pts, Stroke::new(width, Color32::from_rgb(255, 220, 80))));
     }
 
     // 状態表示
@@ -158,10 +160,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
 
 /// プレビュー上のドラッグ(標準描画の X/Y を動かす)
 pub struct PreviewDrag {
-    id: utl_core::ObjectId,
     origin: Pos2,
-    x: Option<utl_core::Track>,
-    y: Option<utl_core::Track>,
+    /// 動かすオブジェクトと、ドラッグ開始時の X/Y
+    targets: Vec<(utl_core::ObjectId, Option<utl_core::Track>, Option<utl_core::Track>)>,
 }
 
 /// 凸四角形の内側か
@@ -201,23 +202,38 @@ fn handle_input(app: &mut UtlApp, ui: &egui::Ui, resp: &egui::Response, screen: 
             .map(|(id, _)| *id)
     };
 
+    let ctrl = ui.input(|i| i.modifiers.command);
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
-        app.selected = hit(app, p);
+        match hit(app, p) {
+            Some(id) if ctrl => app.toggle_select(id),
+            Some(id) => app.select_only(id),
+            None if !ctrl => app.clear_selection(),
+            None => {}
+        }
     }
     if resp.drag_started()
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         && let Some(id) = hit(app, origin)
     {
+        // 選択済みのものを掴んだら、選択中の全オブジェクトを一緒に動かす
+        if !app.is_selected(id) {
+            app.select_only(id);
+        }
         app.selected = Some(id);
-        if let Some(o) = app.project.get_mut(id) {
-            let x = draw_track_mut(o, "X").cloned();
-            let y = draw_track_mut(o, "Y").cloned();
-            if x.is_some() || y.is_some() {
-                app.preview_drag = Some(PreviewDrag { id, origin, x, y });
-                app.begin_edit();
-            }
+        let ids = app.selected_ids();
+        let targets: Vec<_> = ids
+            .iter()
+            .filter_map(|&oid| {
+                let o = app.project.get_mut(oid)?;
+                let (x, y) = (draw_track_mut(o, "X").cloned(), draw_track_mut(o, "Y").cloned());
+                (x.is_some() || y.is_some()).then_some((oid, x, y))
+            })
+            .collect();
+        if !targets.is_empty() {
+            app.preview_drag = Some(PreviewDrag { origin, targets });
+            app.begin_edit();
         }
     }
     if resp.dragged()
@@ -241,13 +257,19 @@ fn handle_input(app: &mut UtlApp, ui: &egui::Ui, resp: &egui::Response, screen: 
             }
             t
         };
-        let (nx, ny) = (d.x.as_ref().map(|t| shifted(t, delta.x)), d.y.as_ref().map(|t| shifted(t, delta.y)));
-        if let Some(o) = app.project.get_mut(d.id) {
-            if let (Some(n), Some(t)) = (nx, draw_track_mut(o, "X")) {
-                *t = n;
-            }
-            if let (Some(n), Some(t)) = (ny, draw_track_mut(o, "Y")) {
-                *t = n;
+        let updates: Vec<_> = d
+            .targets
+            .iter()
+            .map(|(id, x, y)| (*id, x.as_ref().map(|t| shifted(t, delta.x)), y.as_ref().map(|t| shifted(t, delta.y))))
+            .collect();
+        for (id, nx, ny) in updates {
+            if let Some(o) = app.project.get_mut(id) {
+                if let (Some(n), Some(t)) = (nx, draw_track_mut(o, "X")) {
+                    *t = n;
+                }
+                if let (Some(n), Some(t)) = (ny, draw_track_mut(o, "Y")) {
+                    *t = n;
+                }
             }
         }
     }

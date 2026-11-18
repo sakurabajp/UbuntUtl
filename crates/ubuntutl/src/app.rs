@@ -3,6 +3,7 @@
 use crate::settings::Settings;
 use crate::{autosave, dialogs, export_ui, fonts, preview, properties, timeline};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,7 +45,12 @@ pub struct UtlApp {
     history: History,
     /// 連続した編集(ドラッグ中・テキスト入力中)を 1 つの Undo 単位にまとめるためのフラグ
     in_edit: bool,
+    /// 主選択(プロパティに表示する)
     pub selected: Option<ObjectId>,
+    /// 選択中の全オブジェクト(主選択を含む)
+    pub selection: BTreeSet<ObjectId>,
+    /// コピーしたオブジェクト(アプリ内)
+    clipboard: Vec<TimelineObject>,
     /// 現在フレーム(0 始まり)
     pub frame: Frame,
     playback: Option<Playback>,
@@ -89,6 +95,8 @@ impl UtlApp {
             history: History::default(),
             in_edit: false,
             selected: None,
+            selection: BTreeSet::new(),
+            clipboard: Vec::new(),
             frame: 0,
             playback: None,
             timeline: timeline::TimelineState::default(),
@@ -164,9 +172,158 @@ impl UtlApp {
     }
 
     fn fix_selection(&mut self) {
-        if self.selected.is_some_and(|id| self.project.get(id).is_none()) {
-            self.selected = None;
+        let project = &self.project;
+        self.selection.retain(|id| project.get(*id).is_some());
+        if self.selected.is_some_and(|id| project.get(id).is_none()) {
+            self.selected = self.selection.iter().next().copied();
         }
+    }
+
+    // ------------------------------------------------------------ 選択
+
+    /// `id` と同じグループのオブジェクト(ロックされたレイヤーは除く)
+    fn group_of(&self, id: ObjectId) -> Vec<ObjectId> {
+        let Some(g) = self.project.get(id).and_then(|o| o.group) else { return vec![id] };
+        self.project
+            .objects()
+            .iter()
+            .filter(|o| o.group == Some(g) && (o.id == id || !self.project.is_locked(o.layer)))
+            .map(|o| o.id)
+            .collect()
+    }
+
+    /// `id`(とそのグループ)だけを選択する
+    pub fn select_only(&mut self, id: ObjectId) {
+        self.selection = self.group_of(id).into_iter().collect();
+        self.selection.insert(id);
+        self.selected = Some(id);
+    }
+
+    /// 選択に追加/選択から外す(Ctrl+クリック)
+    pub fn toggle_select(&mut self, id: ObjectId) {
+        let members = self.group_of(id);
+        if self.is_selected(id) {
+            for m in members {
+                self.selection.remove(&m);
+            }
+            if self.selected.is_some_and(|s| !self.selection.contains(&s)) {
+                self.selected = self.selection.iter().next().copied();
+            }
+        } else {
+            self.selection.extend(members);
+            self.selection.insert(id);
+            self.selected = Some(id);
+        }
+    }
+
+    pub fn add_to_selection(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
+        for id in ids {
+            self.selection.insert(id);
+            if self.selected.is_none() {
+                self.select_only(id);
+            }
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selection.clear();
+    }
+
+    pub fn is_selected(&self, id: ObjectId) -> bool {
+        self.selected == Some(id) || self.selection.contains(&id)
+    }
+
+    /// 選択中のオブジェクト(存在し、ロックされていないもの)
+    pub fn selected_ids(&self) -> Vec<ObjectId> {
+        let mut ids: BTreeSet<ObjectId> = self.selection.clone();
+        ids.extend(self.selected);
+        ids.into_iter()
+            .filter(|id| self.project.get(*id).is_some_and(|o| !self.project.is_locked(o.layer)))
+            .collect()
+    }
+
+    pub fn select_all(&mut self) {
+        let ids: Vec<ObjectId> = self.project.objects().iter().filter(|o| !self.project.is_locked(o.layer)).map(|o| o.id).collect();
+        self.selection = ids.iter().copied().collect();
+        self.selected = ids.first().copied().filter(|_| self.selected.is_none()).or(self.selected);
+    }
+
+    pub fn can_move_many(&self, ids: &[ObjectId], dframe: i64, dlayer: i64) -> bool {
+        self.project.can_move_many(ids, dframe, dlayer)
+    }
+
+    pub fn move_many(&mut self, ids: &[ObjectId], dframe: i64, dlayer: i64) {
+        self.project.move_many(ids, dframe, dlayer);
+    }
+
+    // ------------------------------------------------------------ クリップボード
+
+    pub fn copy_selection(&mut self) -> bool {
+        let ids = self.selected_ids();
+        if ids.is_empty() {
+            return false;
+        }
+        self.clipboard = ids.iter().filter_map(|id| self.project.get(*id).cloned()).collect();
+        self.status = format!("{} 個のオブジェクトをコピーしました", self.clipboard.len());
+        true
+    }
+
+    pub fn cut_selection(&mut self) {
+        if self.copy_selection() {
+            self.delete_selected();
+        }
+    }
+
+    /// 現在フレームに貼り付ける。元のレイヤーから下へ、全体が重ならずに置ける場所を探す
+    pub fn paste(&mut self) {
+        if self.clipboard.is_empty() {
+            return;
+        }
+        let base_start = self.clipboard.iter().map(|o| o.start).min().unwrap_or(0);
+        let base_layer = self.clipboard.iter().map(|o| o.layer).min().unwrap_or(0);
+        let at = self.frame;
+        let Some(top) = self.project.find_paste_layer(&self.clipboard, at) else {
+            self.status = "貼り付ける場所がありません".into();
+            return;
+        };
+        self.single_edit();
+        // グループ番号は新しく振り直す(元のグループと混ざらないように)
+        let mut next_group = self.project.objects().iter().filter_map(|o| o.group).max().unwrap_or(0) + 1;
+        let mut remap = std::collections::HashMap::new();
+        let mut new_ids = Vec::new();
+        for o in self.clipboard.clone() {
+            let mut n = o.clone();
+            n.layer = o.layer - base_layer + top;
+            n.move_to(o.start - base_start + at);
+            n.group = o.group.map(|g| {
+                *remap.entry(g).or_insert_with(|| {
+                    next_group += 1;
+                    next_group - 1
+                })
+            });
+            new_ids.push(self.project.add(n));
+        }
+        self.clear_selection();
+        self.add_to_selection(new_ids.iter().copied());
+        self.status = format!("{} 個のオブジェクトを貼り付けました", new_ids.len());
+    }
+
+    /// 選択中のオブジェクトを 1 つのグループにする / グループを解除する
+    pub fn set_group(&mut self, grouped: bool) {
+        let ids = self.selected_ids();
+        if ids.is_empty() || (grouped && ids.len() < 2) {
+            self.status = "グループ化するには 2 つ以上選択してください".into();
+            return;
+        }
+        self.single_edit();
+        let g = grouped.then(|| self.project.objects().iter().filter_map(|o| o.group).max().unwrap_or(0) + 1);
+        for id in &ids {
+            if let Some(o) = self.project.get_mut(*id) {
+                o.group = g;
+            }
+        }
+        self.status = if grouped { format!("{} 個をグループ化しました", ids.len()) } else { "グループを解除しました".into() };
     }
 
     /// 現在フレームにオブジェクトを追加する。
@@ -205,7 +362,7 @@ impl UtlApp {
         }
         self.single_edit();
         let id = self.project.add(obj);
-        self.selected = Some(id);
+        self.select_only(id);
         self.status = format!("{}を追加しました", kind.label());
         Some(id)
     }
@@ -240,11 +397,16 @@ impl UtlApp {
         if self.selected_locked() {
             return;
         }
-        if let Some(id) = self.selected.take() {
-            self.single_edit();
-            self.project.remove(id);
-            self.status = "削除しました".into();
+        let ids = self.selected_ids();
+        if ids.is_empty() {
+            return;
         }
+        self.single_edit();
+        for id in &ids {
+            self.project.remove(*id);
+        }
+        self.clear_selection();
+        self.status = format!("{} 個のオブジェクトを削除しました", ids.len());
     }
 
     pub fn add_midpoint(&mut self, id: ObjectId, frame: Frame) {
@@ -403,7 +565,7 @@ impl UtlApp {
         self.dirty = false;
         self.history.clear();
         self.in_edit = false;
-        self.selected = None;
+        self.clear_selection();
         self.stop_playback();
         self.frame = 0;
         // 新しいプロジェクトで使わない音声クリップを解放する
@@ -565,6 +727,38 @@ impl UtlApp {
                 p(Key::S),
             )
         });
+        let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
+        // egui はコピー/切り取り/貼り付けをキー入力ではなく専用イベントで送ることがあるので、
+        // どちらで来ても 1 回だけ実行する
+        let (ev_copy, ev_cut, ev_paste) = ctx.input(|i| {
+            i.events.iter().fold((false, false, false), |r, e| match e {
+                egui::Event::Copy => (true, r.1, r.2),
+                egui::Event::Cut => (r.0, true, r.2),
+                egui::Event::Paste(_) => (r.0, r.1, true),
+                _ => r,
+            })
+        });
+        let copy = ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::C))) | ev_copy;
+        let cut = ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::X))) | ev_cut;
+        let paste = ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::V))) | ev_paste;
+        if copy {
+            self.copy_selection();
+        }
+        if cut {
+            self.cut_selection();
+        }
+        if paste {
+            self.paste();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
+            self.select_all();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::G))) {
+            self.set_group(false);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::G))) {
+            self.set_group(true);
+        }
         let midpoint = ctx.input(|i| i.key_pressed(Key::P) && i.modifiers.is_none());
         if midpoint && let Some(id) = self.selected {
             self.add_midpoint(id, self.frame);
@@ -672,6 +866,33 @@ impl UtlApp {
                     self.split_selected();
                     ui.close();
                 }
+                ui.separator();
+                if ui.add_enabled(has_sel, egui::Button::new("コピー").shortcut_text("Ctrl+C")).clicked() {
+                    self.copy_selection();
+                    ui.close();
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("切り取り").shortcut_text("Ctrl+X")).clicked() {
+                    self.cut_selection();
+                    ui.close();
+                }
+                if ui.add_enabled(!self.clipboard.is_empty(), egui::Button::new("現在フレームに貼り付け").shortcut_text("Ctrl+V")).clicked() {
+                    self.paste();
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("すべて選択").shortcut_text("Ctrl+A")).clicked() {
+                    self.select_all();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(has_sel, egui::Button::new("グループ化").shortcut_text("Ctrl+G")).clicked() {
+                    self.set_group(true);
+                    ui.close();
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("グループ解除").shortcut_text("Ctrl+Shift+G")).clicked() {
+                    self.set_group(false);
+                    ui.close();
+                }
+                ui.separator();
                 if ui.add_enabled(has_sel, egui::Button::new("削除").shortcut_text("Delete")).clicked() {
                     self.delete_selected();
                     ui.close();

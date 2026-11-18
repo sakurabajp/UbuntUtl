@@ -17,6 +17,8 @@ enum Drag {
     ResizeStart { id: ObjectId },
     ResizeEnd { id: ObjectId },
     Midpoint { id: ObjectId, index: usize },
+    /// Ctrl+ドラッグでの範囲選択
+    Rubber { origin: Pos2 },
 }
 
 /// 吸着する距離(px)
@@ -39,6 +41,8 @@ pub struct TimelineState {
     context_mid: Option<(ObjectId, usize)>,
     /// ドラッグ中に吸着したフレーム(ガイド線を描く)
     snap_line: Option<Frame>,
+    /// 範囲選択の矩形
+    rubber: Option<Rect>,
 }
 
 impl Default for TimelineState {
@@ -52,6 +56,7 @@ impl Default for TimelineState {
             context_at: None,
             context_mid: None,
             snap_line: None,
+            rubber: None,
         }
     }
 }
@@ -186,12 +191,22 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     if resp.drag_started()
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
     {
+        let ctrl = ui.input(|i| i.modifiers.command);
         app.timeline.drag = match hit(app, origin) {
             Some((id, d)) => {
+                // 選択済みのものを掴んだら複数選択のまま動かす
+                if !app.is_selected(id) {
+                    if ctrl {
+                        app.toggle_select(id);
+                    } else {
+                        app.select_only(id);
+                    }
+                }
                 app.selected = Some(id);
                 app.begin_edit();
                 Some(d)
             }
+            None if ctrl && content.contains(origin) => Some(Drag::Rubber { origin }),
             None if origin.x > rect.left() + HEADER_W => Some(Drag::Seek),
             None => None,
         };
@@ -202,7 +217,11 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         let f = geo.frame_at(p.x);
         // Alt を押している間はスナップしない
         let snapping = !ui.input(|i| i.modifiers.alt);
-        let snap = Snap::new(app, drag_id(drag), snapping, SNAP_PX / geo.ppf);
+        let moving: Vec<ObjectId> = match drag {
+            Drag::Move { .. } => app.selected_ids(),
+            _ => drag_id(drag).into_iter().collect(),
+        };
+        let snap = Snap::new(app, &moving, snapping, SNAP_PX / geo.ppf);
         let mut snapped = None;
         match drag {
             Drag::Seek => app.seek(f.max(0.0).round() as Frame),
@@ -217,16 +236,14 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                         (None, Some((b, _))) => (b - len as i64 - 1, Some(b)),
                         (None, None) => (raw, None),
                     };
-                    let start = start.max(0) as Frame;
-                    let layer = (geo.layer_at(p.y) - grab_layer).clamp(0, MAX_LAYERS as i64 - 1) as u32;
-                    // 目的の位置に置けなければ、レイヤーだけ / フレームだけの移動を試す
-                    let candidates = [(layer, start), (o.layer, start), (layer, o.start)];
-                    let ok = |l: u32, s: Frame| !app.project.is_locked(l) && app.project.can_place(l, s, s + len, Some(id));
-                    if let Some(&(l, s)) = candidates.iter().find(|(l, s)| ok(*l, *s)) {
-                        let o = app.project.get_mut(id).unwrap();
-                        o.layer = l;
-                        o.move_to(s);
-                        snapped = line.filter(|_| s == start).map(|l| l as Frame);
+                    let start = start.max(0);
+                    let layer = (geo.layer_at(p.y) - grab_layer).clamp(0, MAX_LAYERS as i64 - 1);
+                    // 選択中の全オブジェクトを同じだけ動かす。置けなければフレームだけ / レイヤーだけを試す
+                    let (df, dl) = (start - o.start as i64, layer - o.layer as i64);
+                    let ids = if moving.contains(&id) { moving.clone() } else { vec![id] };
+                    if let Some(&(df2, dl2)) = [(df, dl), (df, 0), (0, dl)].iter().find(|(f, l)| (*f, *l) != (0, 0) && app.can_move_many(&ids, *f, *l)) {
+                        app.move_many(&ids, df2, dl2);
+                        snapped = line.filter(|_| df2 == df).map(|l| l as Frame);
                     }
                 }
             }
@@ -256,6 +273,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                     }
                 }
             }
+            Drag::Rubber { origin } => {
+                app.timeline.rubber = Some(Rect::from_two_pos(origin, p).intersect(content));
+            }
             Drag::Midpoint { id, index } => {
                 let raw = f.round().max(0.0) as i64;
                 let (m, line) = snap.find(raw).map_or((raw, None), |(v, _)| (v, Some(v)));
@@ -269,6 +289,17 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         app.timeline.snap_line = snapped;
     }
     if resp.drag_stopped() {
+        // 範囲選択: 矩形にかかったオブジェクトを選択に加える
+        if let Some(r) = app.timeline.rubber.take() {
+            let ids: Vec<ObjectId> = app
+                .project
+                .objects()
+                .iter()
+                .filter(|o| !app.project.is_locked(o.layer) && geo.obj_rect(o.layer, o.start, o.end).intersects(r))
+                .map(|o| o.id)
+                .collect();
+            app.add_to_selection(ids);
+        }
         app.timeline.drag = None;
         app.timeline.snap_line = None;
     }
@@ -277,11 +308,13 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
+        let ctrl = ui.input(|i| i.modifiers.command);
         match hit(app, p) {
-            Some((id, _)) => app.selected = Some(id),
+            Some((id, _)) if ctrl => app.toggle_select(id),
+            Some((id, _)) => app.select_only(id),
             None if p.x > rect.left() + HEADER_W => {
-                if content.contains(p) {
-                    app.selected = None;
+                if content.contains(p) && !ctrl {
+                    app.clear_selection();
                 }
                 app.seek(geo.frame_at(p.x).max(0.0).round() as Frame);
             }
@@ -293,6 +326,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     {
         app.timeline.context_mid = None;
         if let Some((id, d)) = hit(app, p) {
+            if !app.is_selected(id) {
+                app.select_only(id);
+            }
             app.selected = Some(id);
             if let Drag::Midpoint { id, index } = d {
                 app.timeline.context_mid = Some((id, index));
@@ -374,7 +410,8 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
             continue;
         }
         let r = geo.obj_rect(o.layer, o.start, o.end);
-        let selected = app.selected == Some(o.id);
+        let primary = app.selected == Some(o.id);
+        let selected = app.is_selected(o.id);
         let mut fill = kind_color(o.kind());
         if app.project.is_hidden(o.layer) {
             fill = fill.gamma_multiply(0.35);
@@ -382,8 +419,10 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
             fill = fill.gamma_multiply(0.7);
         }
         obj_painter.rect_filled(r, 3.0, fill);
-        let stroke = if selected {
-            Stroke::new(2.0, Color32::from_rgb(255, 220, 80))
+        let stroke = if primary {
+            Stroke::new(2.5, Color32::from_rgb(255, 220, 80))
+        } else if selected {
+            Stroke::new(2.0, Color32::from_rgb(255, 235, 150))
         } else {
             Stroke::new(1.0, Color32::from_black_alpha(120))
         };
@@ -440,6 +479,11 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
             visuals.weak_text_color(),
         );
         f += step;
+    }
+
+    // 範囲選択の矩形
+    if let Some(r) = app.timeline.rubber {
+        painter.rect(r, 0.0, Color32::from_rgba_unmultiplied(80, 160, 255, 30), Stroke::new(1.0, Color32::from_rgb(80, 160, 255)), StrokeKind::Inside);
     }
 
     // スナップのガイド線
@@ -503,7 +547,7 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
 
 fn drag_id(d: Drag) -> Option<ObjectId> {
     match d {
-        Drag::Seek => None,
+        Drag::Seek | Drag::Rubber { .. } => None,
         Drag::Move { id, .. } | Drag::ResizeStart { id } | Drag::ResizeEnd { id } | Drag::Midpoint { id, .. } => Some(id),
     }
 }
@@ -516,13 +560,13 @@ struct Snap {
 }
 
 impl Snap {
-    fn new(app: &UtlApp, ignore: Option<ObjectId>, enabled: bool, range: f32) -> Self {
+    fn new(app: &UtlApp, ignore: &[ObjectId], enabled: bool, range: f32) -> Self {
         let mut targets = Vec::new();
         if enabled {
             targets.push(0);
             targets.push(app.frame as i64);
             for o in app.project.objects() {
-                if Some(o.id) == ignore {
+                if ignore.contains(&o.id) {
                     continue;
                 }
                 targets.push(o.start as i64);

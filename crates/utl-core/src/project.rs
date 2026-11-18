@@ -121,6 +121,45 @@ impl Project {
         self.objects.iter().map(|o| o.end + 1).max().unwrap_or(0)
     }
 
+    /// `ids` のオブジェクトをまとめて (`dframe`, `dlayer`) だけ動かせるか。
+    /// 動かすもの同士は相対位置が変わらないので、それ以外のオブジェクトとの重なりとロックだけを見る
+    pub fn can_move_many(&self, ids: &[ObjectId], dframe: i64, dlayer: i64) -> bool {
+        ids.iter().all(|id| {
+            let Some(o) = self.get(*id) else { return false };
+            let (s, l) = (o.start as i64 + dframe, o.layer as i64 + dlayer);
+            if s < 0 || l < 0 || l >= MAX_LAYERS as i64 || self.is_locked(l as u32) {
+                return false;
+            }
+            let (s, e, l) = (s as Frame, (o.end as i64 + dframe) as Frame, l as u32);
+            !self.objects.iter().any(|other| !ids.contains(&other.id) && other.overlaps(l, s, e))
+        })
+    }
+
+    pub fn move_many(&mut self, ids: &[ObjectId], dframe: i64, dlayer: i64) {
+        for id in ids {
+            if let Some(o) = self.get_mut(*id) {
+                let start = (o.start as i64 + dframe) as Frame;
+                o.layer = (o.layer as i64 + dlayer) as u32;
+                o.move_to(start);
+            }
+        }
+    }
+
+    /// `objs` を、先頭フレームが `at` になるよう相対位置を保って置ける最も上のレイヤーのずれ
+    /// (元の一番上のレイヤーを基準に下へ探す)。置けなければ None
+    pub fn find_paste_layer(&self, objs: &[TimelineObject], at: Frame) -> Option<u32> {
+        let base_start = objs.iter().map(|o| o.start).min()?;
+        let base_layer = objs.iter().map(|o| o.layer).min()?;
+        let span = objs.iter().map(|o| o.layer).max()? - base_layer;
+        (base_layer..MAX_LAYERS.saturating_sub(span)).find(|&top| {
+            objs.iter().all(|o| {
+                let l = o.layer - base_layer + top;
+                let s = o.start - base_start + at;
+                !self.is_locked(l) && self.can_place(l, s, s + o.end - o.start, None)
+            })
+        })
+    }
+
     /// `at` で分割する。成功すれば右側の ID を返す。
     pub fn split(&mut self, id: ObjectId, at: Frame) -> Option<ObjectId> {
         let (left, right) = self.get(id)?.split_at(at)?;
@@ -143,6 +182,23 @@ mod tests {
         assert!(p.can_place(0, 10, 40, Some(a)));
         assert_eq!(p.first_free_layer(10, 20), Some(1));
         assert_eq!(p.length(), 30);
+
+        // まとめて移動: 選択同士は重なっても良いが、他とは重ならない
+        let c = p.add(TimelineObject::new(ObjectKind::Text, 1, 0, 9));
+        let d = p.add(TimelineObject::new(ObjectKind::Text, 1, 40, 49));
+        assert!(p.can_move_many(&[a, c], 5, 0));
+        assert!(!p.can_move_many(&[c], 35, 0)); // d と重なる
+        assert!(p.can_move_many(&[c, d], 35, 0)); // d も一緒に動くなら可
+        assert!(!p.can_move_many(&[c], 0, -1)); // a と重なる
+        p.update_layer(2, |l| l.locked = true);
+        assert!(!p.can_move_many(&[c], 0, 1)); // ロックされたレイヤーへは入れない
+        p.move_many(&[c, d], 100, 2);
+        assert_eq!((p.get(c).unwrap().layer, p.get(c).unwrap().start), (3, 100));
+
+        // 貼り付け位置: レイヤー 0 は a があるので下へずれる
+        let clip = vec![TimelineObject::new(ObjectKind::Shape, 0, 0, 9)];
+        assert_eq!(p.find_paste_layer(&clip, 5), Some(1));
+        assert_eq!(p.find_paste_layer(&clip, 50), Some(0));
 
         let b = p.split(a, 15).unwrap();
         assert_eq!(p.get(a).unwrap().end, 14);
