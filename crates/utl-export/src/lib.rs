@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use utl_audio::AudioLibrary;
 use utl_core::{Frame, Project, Value};
-use utl_media::{EncodeSettings, FrameServer, Mp4Writer};
+use utl_media::{EncodeSettings, FrameServer, Mp4Writer, VideoEncoder};
 use utl_render::{wgpu, Compositor};
 
 /// 1 フレームの素材デコードを待つ上限
@@ -25,12 +25,14 @@ pub struct ExportOptions {
     pub crf: u8,
     pub preset: String,
     pub audio: bool,
+    /// 映像エンコーダ(ハードウェアが使えなければ x264 に戻る)
+    pub encoder: VideoEncoder,
 }
 
 impl ExportOptions {
     /// プロジェクト全体
     pub fn whole(project: &Project) -> Self {
-        Self { start: 0, end: project.length().saturating_sub(1), crf: 20, preset: "medium".into(), audio: true }
+        Self { start: 0, end: project.length().saturating_sub(1), crf: 20, preset: "medium".into(), audio: true, encoder: VideoEncoder::X264 }
     }
 }
 
@@ -170,10 +172,14 @@ fn run(
         audio_rate,
         crf: opts.crf,
         preset: opts.preset.clone(),
+        encoder: opts.encoder,
         ..Default::default()
     };
     let mut writer = Mp4Writer::create(path, &settings).map_err(|e| e.to_string())?;
     let encoder_name = writer.video_encoder_name().to_string();
+    if let Some(note) = writer.fallback_note() {
+        warnings.push(note.to_string());
+    }
 
     let mut comp = Compositor::new(device, queue);
     // 動画素材は、エンコードしている間に先のフレームをデコードさせておく

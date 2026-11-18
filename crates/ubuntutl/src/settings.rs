@@ -50,6 +50,7 @@ pub struct Settings {
     pub export_crf: u8,
     pub export_preset: String,
     pub export_audio: bool,
+    pub export_encoder: utl_media::VideoEncoder,
     pub preview_quality: PreviewQuality,
     /// プレビューでプロキシを使う
     pub use_proxy: bool,
@@ -68,6 +69,7 @@ impl Default for Settings {
             export_crf: 20,
             export_preset: "medium".into(),
             export_audio: true,
+            export_encoder: utl_media::VideoEncoder::X264,
             preview_quality: PreviewQuality::Auto,
             use_proxy: true,
             proxy_height: utl_media::proxy::DEFAULT_HEIGHT,
@@ -144,6 +146,7 @@ impl Settings {
         ex.push("crf", self.export_crf.to_string());
         ex.push("preset", self.export_preset.clone());
         ex.push("audio", if self.export_audio { "1" } else { "0" });
+        ex.push("encoder", self.export_encoder.key());
         doc.sections.push(ex);
 
         let mut pv = Section::new("preview");
@@ -177,6 +180,7 @@ impl Settings {
                 s.export_preset = p.trim().to_string();
             }
             s.export_audio = ex.get("audio").is_none_or(|v| v.trim() != "0");
+            s.export_encoder = ex.get("encoder").and_then(utl_media::VideoEncoder::parse).unwrap_or(s.export_encoder);
         }
         if let Some(pv) = doc.section("preview") {
             s.preview_quality = PreviewQuality::parse(pv.get("quality").unwrap_or(""));
@@ -203,6 +207,7 @@ mod tests {
         s.export_crf = 18;
         s.export_preset = "slow".into();
         s.export_audio = false;
+        s.export_encoder = utl_media::VideoEncoder::Vaapi;
         s.preview_quality = PreviewQuality::Half;
         s.use_proxy = false;
         s.proxy_height = 360;

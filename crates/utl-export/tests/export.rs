@@ -157,3 +157,33 @@ fn cancel_removes_partial_file() {
     let e = export(device, queue, &p2, &out, &ExportOptions::whole(&p2), &ExportProgress::default()).unwrap_err();
     assert!(e.contains("偶数"), "{e}");
 }
+
+/// ハードウェアエンコーダを選んでも、使えない環境では x264 に戻って正しく書き出せること
+#[test]
+fn hardware_encoder_or_fallback() {
+    let _gpu = serial();
+    let Ok((device, queue)) = headless_gpu() else { return };
+    let mut p = Project::new(ProjectSettings { width: 128, height: 72, rate: FrameRate::new(30, 1), ..Default::default() });
+    background(&mut p, 0, 14, "ff0000");
+    background(&mut p, 15, 29, "0000ff");
+    for enc in [utl_media::VideoEncoder::Vaapi, utl_media::VideoEncoder::Nvenc, utl_media::VideoEncoder::Auto] {
+        let out = tmp(&format!("export_hw_{}.mp4", enc.key()));
+        let mut opts = ExportOptions::whole(&p);
+        opts.audio = false;
+        opts.encoder = enc;
+        let report = export(device.clone(), queue.clone(), &p, &out, &opts, &ExportProgress::default()).unwrap();
+        eprintln!("{enc:?} → {} {:?}", report.video_encoder, report.warnings);
+        let hw = report.video_encoder.contains("vaapi") || report.video_encoder.contains("nvenc");
+        // 明示的に選んだハードウェアが使えなかったときだけ警告が出る
+        let warned = report.warnings.iter().any(|w| w.contains("使えなかった"));
+        assert_eq!(warned, !hw && enc != utl_media::VideoEncoder::Auto, "{:?}", report.warnings);
+
+        let backend = utl_media::default_backend();
+        let info = backend.probe(&out).unwrap();
+        assert_eq!((info.width, info.height), (128, 72));
+        assert!((info.duration_secs.unwrap() - 1.0).abs() < 0.1);
+        let mut v = backend.open_video(&out).unwrap();
+        assert!(near(center_rgb(&v.frame_at(5.0 / 30.0).unwrap()), [255, 0, 0], 16));
+        assert!(near(center_rgb(&v.frame_at(20.0 / 30.0).unwrap()), [0, 0, 255], 16));
+    }
+}

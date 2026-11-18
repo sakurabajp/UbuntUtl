@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use utl_export::{ExportOptions, ExportProgress, ExportReport};
+use utl_media::VideoEncoder;
 
 const PRESETS: [&str; 9] = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
 
@@ -19,11 +20,12 @@ pub struct ExportForm {
     crf: u8,
     preset: String,
     audio: bool,
+    encoder: VideoEncoder,
 }
 
 impl Default for ExportForm {
     fn default() -> Self {
-        Self { whole: true, start: 1, end: 1, crf: 20, preset: "medium".into(), audio: true }
+        Self { whole: true, start: 1, end: 1, crf: 20, preset: "medium".into(), audio: true, encoder: VideoEncoder::X264 }
     }
 }
 
@@ -69,6 +71,7 @@ fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
         f.crf = app.settings.export_crf;
         f.preset = app.settings.export_preset.clone();
         f.audio = app.settings.export_audio;
+        f.encoder = app.settings.export_encoder;
         app.export.form_loaded = true;
     }
     let len = app.project.length();
@@ -110,6 +113,15 @@ fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
                     ui.selectable_value(&mut form.preset, p.to_string(), p);
                 }
             });
+            ui.end_row();
+            ui.label("エンコーダ");
+            egui::ComboBox::from_id_salt("encoder").selected_text(form.encoder.label()).show_ui(ui, |ui| {
+                for e in VideoEncoder::ALL {
+                    ui.selectable_value(&mut form.encoder, e, e.label());
+                }
+            })
+            .response
+            .on_hover_text("ハードウェアエンコーダは速い代わりに、同じ画質設定でもファイルが大きくなりがちです。使えない環境では x264 で書き出します");
             ui.end_row();
             ui.label("音声");
             ui.checkbox(&mut form.audio, "含める");
@@ -155,6 +167,8 @@ fn start_job(app: &mut UtlApp) {
     opts.crf = f.crf;
     opts.preset = f.preset.clone();
     opts.audio = f.audio;
+    opts.encoder = f.encoder;
+    app.settings.export_encoder = f.encoder;
     app.settings.export_crf = f.crf;
     app.settings.export_preset = f.preset.clone();
     app.settings.export_audio = f.audio;

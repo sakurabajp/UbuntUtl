@@ -1,6 +1,6 @@
 //! コマンドラインからの書き出し(画面を開かない)。
 //!
-//! `ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--no-audio] [--range START-END]`
+//! `ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--no-audio] [--range START-END]`
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use utl_export::{ExportOptions, ExportProgress};
 use utl_format::{exo, native, ExoOptions};
 
-const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--no-audio] [--range 開始-終了(1 始まり)]";
+const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--no-audio] [--range 開始-終了(1 始まり)]";
 
 fn load(path: &Path) -> Result<utl_core::Project, String> {
     let is_exo = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exo"));
@@ -37,11 +37,13 @@ pub fn run(args: &[String]) -> Option<i32> {
 fn export(args: &[String]) -> Result<(), String> {
     let mut positional = Vec::new();
     let (mut crf, mut preset, mut audio, mut range) = (20u8, "medium".to_string(), true, None);
+    let mut encoder = utl_media::VideoEncoder::X264;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--crf" => crf = it.next().and_then(|v| v.parse().ok()).ok_or(USAGE)?,
             "--preset" => preset = it.next().cloned().ok_or(USAGE)?,
+            "--encoder" => encoder = it.next().and_then(|v| utl_media::VideoEncoder::parse(v)).ok_or(USAGE)?,
             "--no-audio" => audio = false,
             "--range" => {
                 let v = it.next().ok_or(USAGE)?;
@@ -63,6 +65,7 @@ fn export(args: &[String]) -> Result<(), String> {
     opts.crf = crf;
     opts.preset = preset;
     opts.audio = audio;
+    opts.encoder = encoder;
 
     let (device, queue) = utl_export::headless_gpu()?;
     let progress = Arc::new(ExportProgress::default());
