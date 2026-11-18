@@ -38,6 +38,16 @@ fn fs_import(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(c.rgb * a, a);
 }
 
+// ---- 取り込み(キャンバス): 既にリニア・乗算済みなのでそのまま写す ----
+@fragment
+fn fs_import_premul(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let q = vec2<i32>(pos.xy) - vec2<i32>(p.a.xy);
+    if !in_bounds(q, textureDimensions(t0)) {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(t0, q, 0);
+}
+
 // ---- 色調補正 ----
 // p.a = (明るさ, コントラスト, 色相[度], 輝度)  p.b.x = 彩度, p.b.y = 飽和する(1/0)  ※ 100% = 1.0
 fn hue_rotate(c: vec3<f32>, deg: f32) -> vec3<f32> {

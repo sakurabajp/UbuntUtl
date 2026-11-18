@@ -106,6 +106,8 @@ fn kind_color(kind: ObjectKind) -> Color32 {
         ObjectKind::Camera => Color32::from_rgb(170, 70, 90),
         ObjectKind::Scene => Color32::from_rgb(60, 130, 170),
         ObjectKind::SceneAudio => Color32::from_rgb(60, 140, 110),
+        ObjectKind::FilterObject => Color32::from_rgb(120, 120, 160),
+        ObjectKind::SceneChange => Color32::from_rgb(160, 100, 140),
         ObjectKind::Other => Color32::from_rgb(110, 110, 110),
     }
 }
@@ -520,13 +522,30 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
 fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
     let at = app.timeline.context_at;
     ui.menu_button("ここに追加", |ui| {
-        for kind in [ObjectKind::Text, ObjectKind::Shape, ObjectKind::Scene, ObjectKind::SceneAudio, ObjectKind::GroupControl, ObjectKind::Camera] {
+        for kind in [
+            ObjectKind::Text,
+            ObjectKind::Shape,
+            ObjectKind::Scene,
+            ObjectKind::SceneAudio,
+            ObjectKind::SceneChange,
+            ObjectKind::GroupControl,
+            ObjectKind::Camera,
+        ] {
             if ui.button(kind.label()).clicked() {
                 let (f, l) = at.unwrap_or((app.frame, 0));
                 app.add_object(kind, f, Some(l), None);
                 ui.close();
             }
         }
+        ui.menu_button("フィルタオブジェクト", |ui| {
+            for def in utl_core::registry::effects(false) {
+                if ui.button(def.name).clicked() {
+                    let (f, l) = at.unwrap_or((app.frame, 0));
+                    app.add_filter_object(def.name, f, Some(l));
+                    ui.close();
+                }
+            }
+        });
         ui.weak("動画・画像・音声はファイルをドロップ");
     });
     ui.separator();

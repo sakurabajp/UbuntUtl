@@ -3774,6 +3774,7 @@ dependencies = [
  "pollster",
  "tiny-skia",
  "utl-core",
+ "utl-format",
  "utl-media",
  "wgpu",
 ]

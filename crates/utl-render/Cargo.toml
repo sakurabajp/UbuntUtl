@@ -15,4 +15,5 @@ cosmic-text = "0.19"
 tiny-skia = "0.11"
 
 [dev-dependencies]
+utl-format.workspace = true
 pollster = "0.4"

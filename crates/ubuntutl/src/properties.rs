@@ -141,6 +141,22 @@ fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, seg: usize, f: &mut
         for (pi, (key, value)) in f.params.iter_mut().enumerate() {
             let kind = def.and_then(|d| d.param(key)).map(|p| p.kind);
             ui.label(key.as_str());
+            // シーンチェンジの種類は名前で選ぶ
+            if f.name == registry::SCENE_CHANGE
+                && key == "type"
+                && let Value::Int(i) = value
+            {
+                let names = registry::SCENE_CHANGE_TYPES;
+                egui::ComboBox::from_id_salt(("scene_change", id.0))
+                    .selected_text(names.get(*i as usize).copied().unwrap_or("?"))
+                    .show_ui(ui, |ui| {
+                        for (k, name) in names.iter().enumerate() {
+                            ui.selectable_value(i, k as i64, *name);
+                        }
+                    });
+                ui.end_row();
+                continue;
+            }
             ui.push_id(("param", id.0, fi, pi), |ui| param_widget(ui, kind, seg, value));
             ui.end_row();
         }

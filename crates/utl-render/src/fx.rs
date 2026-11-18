@@ -147,6 +147,7 @@ pub(crate) struct FxUniform([f32; 16]);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FxKind {
     Import,
+    ImportPremul,
     Color,
     Blur,
     Seed,
@@ -295,6 +296,7 @@ impl FxPipelines {
         };
         let pipelines = vec![
             (FxKind::Import, make("fs_import", WORK_FORMAT)),
+            (FxKind::ImportPremul, make("fs_import_premul", WORK_FORMAT)),
             (FxKind::Color, make("fs_color", WORK_FORMAT)),
             (FxKind::Blur, make("fs_blur", WORK_FORMAT)),
             (FxKind::Seed, make("fs_seed", SEED_FORMAT)),
@@ -356,14 +358,16 @@ impl FxPipelines {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            // COPY_SRC: フィルタオブジェクトの結果をキャンバスへ書き戻すため
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     }
 
     /// `source`(sRGB・ストレートアルファ)に `effects` を順に適用する処理を `plan` に積む
-    /// `opaque` なら元画像のアルファを無視する
-    pub fn plan(&self, device: &wgpu::Device, plan: &mut FxPlan, source: &wgpu::Texture, opaque: bool, effects: &[Effect]) -> FxOutput {
+    /// `opaque` なら元画像のアルファを無視する。`premul` なら元画像は合成中のキャンバス
+    /// (Rgba16Float・リニア・乗算済み。フィルタオブジェクト用)
+    pub fn plan(&self, device: &wgpu::Device, plan: &mut FxPlan, source: &wgpu::Texture, opaque: bool, premul: bool, effects: &[Effect]) -> FxOutput {
         let max = device.limits().max_texture_dimension_2d;
         let (sw, sh) = (source.width(), source.height());
         let (mut px, mut py) = effects.iter().map(|e| e.pad_for(sw, sh)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
@@ -376,7 +380,8 @@ impl FxPipelines {
         let mut next = Self::target(device, w, h, WORK_FORMAT);
         let src_view = view(source);
         let u = plan.uniform(vec16([px as f32, py as f32, f32::from(u8::from(opaque)), 0.0], [0.0; 4]));
-        plan.passes.push(FxPass { kind: FxKind::Import, t0: src_view.clone(), t1: src_view, target: view(&cur), uniform: u });
+        let import = if premul { FxKind::ImportPremul } else { FxKind::Import };
+        plan.passes.push(FxPass { kind: import, t0: src_view.clone(), t1: src_view, target: view(&cur), uniform: u });
         let mut shift = (0.0f32, 0.0f32);
         // 1 パスで済む効果
         let simple = |plan: &mut FxPlan, cur: &mut wgpu::Texture, next: &mut wgpu::Texture, kind: FxKind, u: [f32; 16]| {
@@ -511,8 +516,8 @@ impl FxPipelines {
         plan.passes.push(FxPass { kind: FxKind::Blur, t0: view(tmp), t1: view(tmp), target: view(dst), uniform: u });
     }
 
-    /// 予定したパスを GPU に転送・記録する
-    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, plan: &FxPlan) {
+    /// 予定したパスのパラメータを GPU に転送する(1 回の合成で 1 度だけ呼ぶ)
+    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, plan: &FxPlan) {
         if plan.is_empty() {
             return;
         }
@@ -528,8 +533,11 @@ impl FxPipelines {
             bytes[off..off + std::mem::size_of::<FxUniform>()].copy_from_slice(bytemuck::bytes_of(u));
         }
         queue.write_buffer(&self.uniform_buffer, 0, &bytes);
+    }
 
-        for pass in &plan.passes {
+    /// 予定したパスのうち `range` を記録する([`Self::upload`] の後で)
+    pub fn encode_range(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, plan: &FxPlan, range: std::ops::Range<usize>) {
+        for pass in &plan.passes[range] {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("utl-fx"),
                 layout: &self.texture_layout,

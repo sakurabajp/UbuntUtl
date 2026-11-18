@@ -599,3 +599,97 @@ fn radial_blur_expands() {
     let img = render_effect(2, "ffffff", "放射ブラー", &[("範囲", t(40.0)), ("サイズ固定", Value::Bool(true))]).unwrap();
     assert!(px(&img, 52, 80)[0] < 3);
 }
+
+/// フィルタオブジェクトは、それより上のレイヤーまでの合成結果にだけ効く
+#[test]
+fn filter_object() {
+    let _gpu = serial();
+    let mut p = Project::new(ProjectSettings { width: 160, height: 160, ..Default::default() });
+    // レイヤー 0: 白い四角(中央)、レイヤー 1: 単色化(青)、レイヤー 2: 白い四角(右下)
+    let square = |p: &mut Project, layer: u32, x: f64| {
+        let mut o = TimelineObject::new(ObjectKind::Shape, layer, 0, 9);
+        let src = o.source_mut().unwrap();
+        src.set("type", Value::Int(2));
+        src.set("サイズ", track(30.0));
+        src.set("color", Value::Color(Color::parse_hex("ffffff").unwrap()));
+        o.filters.last_mut().unwrap().set("X", track(x));
+        o.filters.last_mut().unwrap().set("Y", track(x));
+        p.add(o);
+    };
+    square(&mut p, 0, 0.0);
+    let mut mono = utl_core::Filter::new("単色化").unwrap();
+    mono.set("color", Value::Color(Color::parse_hex("0000ff").unwrap()));
+    mono.set("輝度を保持する", Value::Bool(false));
+    let fo = TimelineObject::new_filter_object(mono, 1, 0, 9);
+    assert_eq!(fo.kind(), ObjectKind::FilterObject);
+    p.add(fo);
+    square(&mut p, 2, 50.0);
+    let Some(img) = render_pixels(&p) else { return };
+    assert_eq!(px(&img, 80, 80), [0, 0, 255], "フィルタより上は青に");
+    assert_eq!(px(&img, 130, 130), [255, 255, 255], "フィルタより下のレイヤーは影響を受けない");
+    assert_eq!(px(&img, 5, 5), [0, 0, 0]);
+
+    // ぼかしのフィルタオブジェクト: 縁がぼける。保存・読み込み後もフィルタオブジェクトのまま
+    let mut q = Project::new(ProjectSettings { width: 160, height: 160, ..Default::default() });
+    square(&mut q, 0, 0.0);
+    let mut blur = utl_core::Filter::new("ぼかし").unwrap();
+    blur.set("範囲", track(8.0));
+    q.add(TimelineObject::new_filter_object(blur, 1, 0, 9));
+    let img = render_pixels(&q).unwrap();
+    let edge = px(&img, 97, 80)[0];
+    assert!(edge > 10 && edge < 200, "edge={edge}");
+    let text = utl_format::native::to_string(&q);
+    let back = utl_format::native::from_str(&text).unwrap().project;
+    assert_eq!(back.objects().iter().filter(|o| o.kind() == ObjectKind::FilterObject).count(), 1);
+}
+
+/// シーンチェンジ: 上のレイヤーの、直前(赤)と直後(青)の絵を切り替える。下のレイヤーはそのまま
+#[test]
+fn scene_change() {
+    let _gpu = serial();
+    let make = |kind: i64| {
+        let mut p = Project::new(ProjectSettings { width: 160, height: 160, ..Default::default() });
+        for (start, color) in [(0u64, "ff0000"), (20, "0000ff")] {
+            let mut o = TimelineObject::new(ObjectKind::Shape, 0, start, start + 9);
+            o.source_mut().unwrap().set("type", Value::Int(0));
+            o.source_mut().unwrap().set("color", Value::Color(Color::parse_hex(color).unwrap()));
+            p.add(o);
+        }
+        let mut sc = TimelineObject::new(ObjectKind::SceneChange, 1, 10, 19);
+        sc.source_mut().unwrap().set("type", Value::Int(kind));
+        p.add(sc);
+        // 下のレイヤーの白い四角(中央、20)は切り替えの影響を受けない
+        let mut w = TimelineObject::new(ObjectKind::Shape, 2, 0, 29);
+        w.source_mut().unwrap().set("type", Value::Int(2));
+        w.source_mut().unwrap().set("サイズ", track(20.0));
+        p.add(w);
+        p
+    };
+    let Some((device, queue)) = gpu() else { return };
+    let media = FrameServer::new(Arc::new(NullBackend));
+    let mut comp = Compositor::new(device, queue);
+    let mut at = |p: &Project, f: u64, x: u32| at_y(&mut comp, &media, p, f, x, 40);
+    // クロスフェード
+    let p = make(0);
+    let first = at(&p, 10, 40);
+    let mid = at(&p, 14, 40);
+    let last = at(&p, 19, 40);
+    assert!(first[0] > 200 && first[2] < 120, "{first:?}");
+    assert!(mid[0] > 80 && mid[2] > 80, "{mid:?}");
+    assert!(last[2] > 200 && last[0] < 120, "{last:?}");
+    let mid_white = at(&p, 14, 80);
+    assert!(mid_white[0] > 80 && mid_white[2] > 80, "(80, 40) は白い四角の外 {mid_white:?}");
+
+    // スライド(左へ): 途中では、左に前の絵(赤)、右に後の絵(青)
+    let p = make(2);
+    let (l, r) = (at(&p, 14, 5), at(&p, 14, 155));
+    assert!(l[0] > 200 && l[2] < 10 && r[2] > 200 && r[0] < 10, "{l:?} {r:?}");
+    // 下のレイヤー(中央の白い四角)は切り替えの影響を受けない
+    assert_eq!(at_y(&mut comp, &media, &make(0), 14, 80, 80), [255, 255, 255]);
+}
+
+fn at_y(comp: &mut Compositor, media: &FrameServer, p: &Project, f: u64, x: u32, y: u32) -> [u8; 3] {
+    let r = comp.render(p, f, media);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    px(&comp.read_output(), x, y)
+}

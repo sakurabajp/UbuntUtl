@@ -133,6 +133,10 @@ pub const EXTENDED_DRAW: &str = "拡張描画";
 pub const CAMERA_CONTROL: &str = "カメラ制御";
 pub const SCENE: &str = "シーン";
 pub const SCENE_AUDIO: &str = "シーン(音声)";
+pub const SCENE_CHANGE: &str = "シーンチェンジ";
+
+/// シーンチェンジの種類(`type` の値の順)
+pub const SCENE_CHANGE_TYPES: [&str; 5] = ["クロスフェード", "フェードアウトイン", "スライド(左へ)", "スライド(上へ)", "ズーム"];
 
 static FILTERS: &[FilterDef] = &[
     // ---- オブジェクト本体(映像) ----
@@ -236,6 +240,13 @@ static FILTERS: &[FilterDef] = &[
             tr("視野角", 2, 0.0, 179.0, "0.00"),
             flag("Zバッファ/シャドウマップを有効にする", "0"),
         ],
+    },
+    // 注: AviUtl のシーンチェンジは種類を名前で持つ。ここでは番号(type)で持つ独自の形(未検証)
+    FilterDef {
+        name: SCENE_CHANGE,
+        role: FilterRole::Source,
+        audio: false,
+        params: &[int("type", 0, 4, "0"), flag("反転", "0")],
     },
     // ---- オブジェクト本体(音声) ----
     FilterDef {

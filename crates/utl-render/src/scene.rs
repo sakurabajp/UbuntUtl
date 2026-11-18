@@ -302,12 +302,77 @@ pub(crate) struct Nest {
     stack: Vec<u32>,
     /// 入れ子の中のオブジェクトのスロットを、外側と区別するための値(最上位は 0)
     salt: u64,
+    /// このレイヤーより上(番号が小さい)だけを描く(シーンチェンジの前後の絵用)
+    layer_limit: Option<u32>,
 }
 
 impl Nest {
     pub(crate) fn root(scene: u32) -> Self {
-        Self { stack: vec![scene], salt: 0 }
+        Self { stack: vec![scene], salt: 0, layer_limit: None }
     }
+}
+
+/// 全画面に画像を描く行列(`offset` は画面の幅・高さに対するずれ、`zoom` は中央を基準にした拡大率)
+fn full_screen(offset: [f64; 2], zoom: f64) -> Mat4 {
+    Mat4([
+        [2.0 * zoom, 0.0, 0.0, -zoom + 2.0 * offset[0]],
+        [0.0, -2.0 * zoom, 0.0, zoom - 2.0 * offset[1]],
+        [0.0, 0.0, 0.0, 0.5],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+}
+
+fn full_item(slot: u64, offset: [f64; 2], zoom: f64, opacity: f64) -> DrawItem {
+    let uniform = DrawUniform { matrix: full_screen(offset, zoom).to_gpu(), opacity: opacity as f32, clip: 0.0, mode: 0.0, opaque: 0.0 };
+    DrawItem { slot, blend: Blend::Fixed(crate::BlendMode::Normal), mask: None, premul: false, uniform, canvas_effects: Vec::new() }
+}
+
+/// シーンチェンジの描画項目(前の絵 `a`・後の絵 `b`。無い側は None)
+fn transition_items(kind: usize, reverse: bool, t: f64, a: Option<u64>, b: Option<u64>) -> Vec<DrawItem> {
+    let mut v = Vec::new();
+    let mut push = |slot: Option<u64>, offset: [f64; 2], zoom: f64, opacity: f64| {
+        if let Some(s) = slot
+            && opacity > 0.0
+            && zoom > 0.0
+        {
+            v.push(full_item(s, offset, zoom, opacity));
+        }
+    };
+    let dir = if reverse { -1.0 } else { 1.0 };
+    match kind {
+        // フェードアウトイン: 前半で前の絵が消え、後半で後の絵が現れる
+        1 => {
+            if t < 0.5 {
+                push(a, [0.0; 2], 1.0, 1.0 - 2.0 * t);
+            } else {
+                push(b, [0.0; 2], 1.0, 2.0 * t - 1.0);
+            }
+        }
+        // スライド: 前の絵が押し出され、後の絵が入ってくる(反転で逆向き)
+        2 => {
+            push(a, [-t * dir, 0.0], 1.0, 1.0);
+            push(b, [(1.0 - t) * dir, 0.0], 1.0, 1.0);
+        }
+        3 => {
+            push(a, [0.0, -t * dir], 1.0, 1.0);
+            push(b, [0.0, (1.0 - t) * dir], 1.0, 1.0);
+        }
+        // ズーム: 後の絵が中央から広がる(反転で、前の絵が中央へ縮む)
+        4 if reverse => {
+            push(b, [0.0; 2], 1.0, 1.0);
+            push(a, [0.0; 2], 1.0 - t, 1.0);
+        }
+        4 => {
+            push(a, [0.0; 2], 1.0, 1.0);
+            push(b, [0.0; 2], t, 1.0);
+        }
+        // クロスフェード
+        _ => {
+            push(a, [0.0; 2], 1.0, 1.0);
+            push(b, [0.0; 2], 1.0, t);
+        }
+    }
+    v
 }
 
 /// シーンの入れ子の深さの上限
@@ -330,9 +395,19 @@ pub(crate) fn build(
     let mut layers: Vec<u32> = Vec::new();
     let (pw, ph) = (f64::from(scene.width.max(1)), f64::from(scene.height.max(1)));
 
-    for v in visible_objects_in(scene, frame) {
+    let limit = nest.layer_limit;
+    for v in visible_objects_in(scene, frame).into_iter().filter(|v| limit.is_none_or(|l| v.object.layer < l)) {
         // 同じシーンが複数のシーンオブジェクトから使われても、テクスチャ・デコーダが混ざらないようにする
         let slot = if nest.salt == 0 { v.object.id.0 } else { hash_of((nest.salt, v.object.id.0)) };
+        // フィルタオブジェクト: ここまでに描いたキャンバス全体に効果をかける(効果の大きさはキャンバスの縮小率に合わせる)
+        if v.object.kind() == ObjectKind::FilterObject {
+            let effects: Vec<Effect> = effects_of(&v).into_iter().map(|e| e.scaled(ps)).collect();
+            if !effects.is_empty() {
+                items.push(DrawItem::canvas_filter(slot, effects));
+                layers.push(v.object.layer);
+            }
+            continue;
+        }
         let mut background = false;
         let ready = match v.object.kind() {
             ObjectKind::Text => {
@@ -421,15 +496,47 @@ pub(crate) fn build(
                 // フレームレートは全シーン共通なので、フレーム単位で対応させる
                 let mut f = num(&v, "再生位置", 1.0) - 1.0 + v.local_frame as f64 * num(&v, "再生速度", 100.0) / 100.0;
                 f = if flag(&v, "ループ再生") { f.rem_euclid(len as f64) } else { f.clamp(0.0, (len - 1) as f64) };
-                let saved = nest.salt;
+                let (saved, limit) = (nest.salt, nest.layer_limit.take());
                 nest.stack.push(index);
                 nest.salt = hash_of((saved, slot));
-                comp.render_scene_to_slot(slot, project, &sub, f.floor() as Frame, media, ps, nest, &mut report);
+                comp.render_scene_to_slot(slot, project, &sub, f.floor() as Frame, media, ps, sub.alpha, nest, &mut report);
                 nest.stack.pop();
                 nest.salt = saved;
+                nest.layer_limit = limit;
                 true
             }
-            ObjectKind::Audio | ObjectKind::SceneAudio | ObjectKind::GroupControl | ObjectKind::Camera | ObjectKind::Other => continue,
+            ObjectKind::SceneChange => {
+                // 上のレイヤーの、開始直前と終了直後の絵(止まった絵)を作り、ここまでの合成結果と置き換える
+                let (s, e) = (v.object.start, v.object.end);
+                let t = (frame - s + 1) as f64 / (e - s + 2) as f64;
+                let mut still = |tag: &str, at: Option<Frame>| -> Option<u64> {
+                    let at = at?;
+                    let target = hash_of((slot, tag));
+                    let (saved, limit) = (nest.salt, nest.layer_limit);
+                    nest.salt = hash_of((saved, target));
+                    nest.layer_limit = Some(v.object.layer);
+                    comp.render_scene_to_slot(target, project, scene, at, media, ps, true, nest, &mut report);
+                    nest.salt = saved;
+                    nest.layer_limit = limit;
+                    Some(target)
+                };
+                let a = still("before", s.checked_sub(1));
+                let b = still("after", Some(e + 1));
+                items.clear();
+                layers.clear();
+                let kind = num(&v, "type", 0.0).max(0.0) as usize;
+                for item in transition_items(kind, flag(&v, "反転"), t, a, b) {
+                    items.push(item);
+                    layers.push(v.object.layer);
+                }
+                continue;
+            }
+            ObjectKind::Audio
+            | ObjectKind::SceneAudio
+            | ObjectKind::GroupControl
+            | ObjectKind::Camera
+            | ObjectKind::FilterObject
+            | ObjectKind::Other => continue,
         };
         if !ready {
             continue;
@@ -492,7 +599,7 @@ pub(crate) fn build(
         let opacity = t.opacity * fade_factor(&v, project.settings.rate.fps());
         let opaque = if !premul && comp.textures.get(&slot).is_some_and(|t| t.opaque) { 1.0 } else { 0.0 };
         let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: opacity as f32, clip, mode, opaque };
-        items.push(DrawItem { slot, blend, mask, premul, uniform });
+        items.push(DrawItem { slot, blend, mask, premul, uniform, canvas_effects: Vec::new() });
         layers.push(v.object.layer);
     }
     report.errors.dedup();

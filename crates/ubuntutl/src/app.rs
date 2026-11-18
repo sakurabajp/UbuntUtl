@@ -337,6 +337,23 @@ impl UtlApp {
 
     /// 現在フレームにオブジェクトを追加する。
     pub fn add_object(&mut self, kind: ObjectKind, at: Frame, layer: Option<u32>, file: Option<&Path>) -> Option<ObjectId> {
+        self.add_object_with(kind, at, layer, file, None)
+    }
+
+    /// フィルタ効果 `name` のフィルタオブジェクトを追加する
+    pub fn add_filter_object(&mut self, name: &str, at: Frame, layer: Option<u32>) -> Option<ObjectId> {
+        let effect = utl_core::Filter::new(name)?;
+        self.add_object_with(ObjectKind::FilterObject, at, layer, None, Some(effect))
+    }
+
+    fn add_object_with(
+        &mut self,
+        kind: ObjectKind,
+        at: Frame,
+        layer: Option<u32>,
+        file: Option<&Path>,
+        effect: Option<utl_core::Filter>,
+    ) -> Option<ObjectId> {
         // 動画・音声は素材の長さに合わせる。分からなければ 5 秒
         let duration = match (kind, file) {
             (ObjectKind::Video | ObjectKind::Audio, Some(f)) => match self.media.probe(f) {
@@ -346,6 +363,8 @@ impl UtlApp {
                     None
                 }
             },
+            // シーンチェンジは短く
+            (ObjectKind::SceneChange, _) => Some(1.0),
             _ => None,
         };
         let len = self.project.settings.rate.secs_to_frame(duration.unwrap_or(5.0)).max(1);
@@ -361,6 +380,9 @@ impl UtlApp {
             },
         };
         let mut obj = TimelineObject::new(kind, layer, start, end);
+        if let Some(effect) = effect {
+            obj = TimelineObject::new_filter_object(effect, layer, start, end);
+        }
         if let (Some(f), Some(src)) = (file, obj.source_mut()) {
             src.set("file", Value::Path(f.to_string_lossy().into_owned()));
         }
@@ -1058,6 +1080,15 @@ impl UtlApp {
                 }
             });
             ui.menu_button("オブジェクト追加", |ui| {
+                ui.menu_button("フィルタオブジェクト", |ui| {
+                    ui.weak("上のレイヤーまでの合成結果にかける");
+                    for def in utl_core::registry::effects(false) {
+                        if ui.button(def.name).clicked() {
+                            self.add_filter_object(def.name, self.frame, None);
+                            ui.close();
+                        }
+                    }
+                });
                 for kind in ObjectKind::CREATABLE {
                     if ui.button(kind.label()).clicked() {
                         let file = if kind.uses_file() { pick_media_file(kind) } else { None };

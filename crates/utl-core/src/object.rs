@@ -24,12 +24,16 @@ pub enum ObjectKind {
     Scene,
     /// 別のシーンの音声を鳴らす
     SceneAudio,
+    /// フィルタオブジェクト: 本体を持たず、上のレイヤーまでの合成結果にフィルタ効果をかける
+    FilterObject,
+    /// シーンチェンジ: 上のレイヤーの、直前の絵から直後の絵へ切り替える
+    SceneChange,
     /// 未対応のオブジェクト(読込データを保持するだけ)
     Other,
 }
 
 impl ObjectKind {
-    pub const CREATABLE: [ObjectKind; 9] = [
+    pub const CREATABLE: [ObjectKind; 10] = [
         ObjectKind::Text,
         ObjectKind::Shape,
         ObjectKind::Image,
@@ -37,6 +41,7 @@ impl ObjectKind {
         ObjectKind::Audio,
         ObjectKind::Scene,
         ObjectKind::SceneAudio,
+        ObjectKind::SceneChange,
         ObjectKind::GroupControl,
         ObjectKind::Camera,
     ];
@@ -52,7 +57,8 @@ impl ObjectKind {
             ObjectKind::Camera => registry::CAMERA_CONTROL,
             ObjectKind::Scene => registry::SCENE,
             ObjectKind::SceneAudio => registry::SCENE_AUDIO,
-            ObjectKind::Other => return None,
+            ObjectKind::SceneChange => registry::SCENE_CHANGE,
+            ObjectKind::FilterObject | ObjectKind::Other => return None,
         })
     }
 
@@ -67,12 +73,16 @@ impl ObjectKind {
             registry::CAMERA_CONTROL => ObjectKind::Camera,
             registry::SCENE => ObjectKind::Scene,
             registry::SCENE_AUDIO => ObjectKind::SceneAudio,
+            registry::SCENE_CHANGE => ObjectKind::SceneChange,
             _ => ObjectKind::Other,
         }
     }
 
     pub fn label(self) -> &'static str {
-        self.source_filter().unwrap_or("その他")
+        match self {
+            ObjectKind::FilterObject => "フィルタオブジェクト",
+            k => k.source_filter().unwrap_or("その他"),
+        }
     }
 
     pub fn is_audio(self) -> bool {
@@ -82,6 +92,11 @@ impl ObjectKind {
     /// 自身は描画せず、他のオブジェクトの写り方を変える制御オブジェクト
     pub fn is_control(self) -> bool {
         matches!(self, ObjectKind::GroupControl | ObjectKind::Camera)
+    }
+
+    /// 自身の画像を持たない(標準描画を持たない)オブジェクト
+    pub fn has_no_draw(self) -> bool {
+        self.is_control() || self == ObjectKind::SceneChange
     }
 
     pub fn uses_file(self) -> bool {
@@ -124,7 +139,7 @@ impl TimelineObject {
             filters.push(src);
         }
         // 制御オブジェクトは自身を描画しないので標準描画を持たない
-        if !kind.is_control() {
+        if !kind.has_no_draw() {
             let output = if kind.is_audio() { registry::STANDARD_PLAY } else { registry::STANDARD_DRAW };
             filters.push(Filter::new(output).expect("組み込みフィルタ"));
         }
@@ -145,7 +160,21 @@ impl TimelineObject {
     }
 
     pub fn kind(&self) -> ObjectKind {
-        self.filters.first().map_or(ObjectKind::Other, |f| ObjectKind::from_filter_name(&f.name))
+        let Some(first) = self.filters.first() else { return ObjectKind::Other };
+        match ObjectKind::from_filter_name(&first.name) {
+            // 先頭がフィルタ効果なら(本体が無い)フィルタオブジェクト
+            ObjectKind::Other if !self.audio && first.def().is_some_and(|d| d.role == FilterRole::Effect && !d.audio) => {
+                ObjectKind::FilterObject
+            }
+            k => k,
+        }
+    }
+
+    /// フィルタ効果 `effect` 1 つだけのフィルタオブジェクト
+    pub fn new_filter_object(effect: Filter, layer: u32, start: Frame, end: Frame) -> Self {
+        let mut o = Self::new(ObjectKind::Other, layer, start, end);
+        o.filters = vec![effect];
+        o
     }
 
     pub fn source(&self) -> Option<&Filter> {
@@ -223,6 +252,11 @@ impl TimelineObject {
                     Some(name) if !name.is_empty() => name.to_string(),
                     _ => format!("{}(未設定)", k.label()),
                 }
+            }
+            ObjectKind::FilterObject => format!("フィルタ({})", self.filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join("・")),
+            ObjectKind::SceneChange => {
+                let t = src.and_then(|f| f.get("type")).and_then(Value::as_f64).unwrap_or(0.0) as usize;
+                format!("シーンチェンジ({})", registry::SCENE_CHANGE_TYPES.get(t).unwrap_or(&"?"))
             }
             ObjectKind::Scene | ObjectKind::SceneAudio => {
                 let n = src.and_then(|f| f.get("scene")).and_then(Value::as_f64).unwrap_or(0.0);
