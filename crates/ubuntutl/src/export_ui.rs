@@ -39,6 +39,7 @@ pub struct ExportState {
     /// 設定ダイアログを開いているか
     pub open: bool,
     form: ExportForm,
+    form_loaded: bool,
     job: Option<ExportJob>,
 }
 
@@ -61,6 +62,14 @@ pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
 fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
     if !app.export.open {
         return;
+    }
+    // 開いたときは保存されている出力設定から始める
+    if !app.export.form_loaded {
+        let f = &mut app.export.form;
+        f.crf = app.settings.export_crf;
+        f.preset = app.settings.export_preset.clone();
+        f.audio = app.settings.export_audio;
+        app.export.form_loaded = true;
     }
     let len = app.project.length();
     let rate = app.project.settings.rate;
@@ -146,6 +155,9 @@ fn start_job(app: &mut UtlApp) {
     opts.crf = f.crf;
     opts.preset = f.preset.clone();
     opts.audio = f.audio;
+    app.settings.export_crf = f.crf;
+    app.settings.export_preset = f.preset.clone();
+    app.settings.export_audio = f.audio;
 
     let progress = Arc::new(ExportProgress::default());
     let project = app.project.clone();

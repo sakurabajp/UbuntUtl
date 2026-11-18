@@ -159,3 +159,25 @@ fn effect_color() {
     let c = px(&img, 80, 80);
     assert!(c[0] == c[1] && c[1] == c[2] && c[0] > 50, "{c:?}");
 }
+
+/// プレビュー用の縮小合成: 出力が小さくなり、配置は相似で、報告する座標はプロジェクト座標のまま
+#[test]
+fn scaled_preview() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut p = Project::new(ProjectSettings { width: 320, height: 180, ..Default::default() });
+    shape(&mut p, 0, 0, "ff0000", 0.0, 0.0, 0);
+    shape(&mut p, 1, 1, "0000ff", 100.0, 0.0, 0); // 中心 (260, 90) の円(直径 100)
+    let media = FrameServer::new(Arc::new(NullBackend));
+    let mut comp = Compositor::new(device, queue);
+    let report = comp.render_scaled(&p, 0, &media, 0.5);
+    assert_eq!(comp.size(), (160, 90));
+    let px = comp.read_output();
+    let at = |x: u32, y: u32| {
+        let i = ((y * 160 + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    assert_eq!(at(130, 45), [0, 0, 255]);
+    assert_eq!(at(60, 45), [255, 0, 0]);
+    let (_, c) = report.bounds[1];
+    assert!((c[0][0] - 210.0).abs() < 0.5 && (c[2][0] - 310.0).abs() < 0.5, "{c:?}");
+}

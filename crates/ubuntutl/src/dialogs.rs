@@ -12,6 +12,8 @@ pub struct DialogState {
     message: Option<(String, Vec<String>)>,
     settings: Option<ProjectSettings>,
     pub exo_export: bool,
+    /// 復元候補(異常終了時の自動保存)
+    pub recovery: Vec<crate::autosave::Orphan>,
 }
 
 impl DialogState {
@@ -25,10 +27,58 @@ impl DialogState {
 }
 
 pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
+    recovery_dialog(app, ctx);
     confirm_dialog(app, ctx);
     message_dialog(app, ctx);
     settings_dialog(app, ctx);
     exo_dialog(app, ctx);
+}
+
+fn recovery_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    if app.dialogs.recovery.is_empty() || app.dialogs.confirm.is_some() {
+        return;
+    }
+    let mut action: Option<(usize, bool)> = None;
+    let mut later = false;
+    egui::Modal::new(egui::Id::new("recovery")).show(ctx, |ui| {
+        ui.heading("前回、保存されずに終了したプロジェクトがあります");
+        ui.label("自動保存された内容から復元できます。");
+        ui.add_space(6.0);
+        for (i, o) in app.dialogs.recovery.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let name = o.original.as_ref().map_or_else(|| "無題のプロジェクト".to_string(), |p| p.display().to_string());
+                let when = o
+                    .modified
+                    .and_then(|m| m.elapsed().ok())
+                    .map(|d| format!("({} 分前)", d.as_secs() / 60))
+                    .unwrap_or_default();
+                ui.label(format!("{name} {when}"));
+                if ui.button("復元").clicked() {
+                    action = Some((i, true));
+                }
+                if ui.button("破棄").clicked() {
+                    action = Some((i, false));
+                }
+            });
+        }
+        ui.add_space(6.0);
+        if ui.button("あとで(次回の起動時に再度確認)").clicked() {
+            later = true;
+        }
+    });
+    if let Some((i, restore)) = action {
+        let orphan = app.dialogs.recovery.remove(i);
+        if restore {
+            // 復元は 1 つだけ。残りは次回に回す
+            app.restore(&orphan);
+            app.dialogs.recovery.clear();
+        } else {
+            orphan.discard();
+        }
+    }
+    if later {
+        app.dialogs.recovery.clear();
+    }
 }
 
 fn confirm_dialog(app: &mut UtlApp, ctx: &egui::Context) {
@@ -144,7 +194,7 @@ fn exo_dialog(app: &mut UtlApp, ctx: &egui::Context) {
         ui.label("AviUtl(Windows)側で素材ファイルを参照できるよう、パスの置き換えルールを設定します。");
         ui.weak("例: /home/user/videos → D:\\videos  (一致しない場合の扱いは下のチェックで指定)");
         ui.add_space(6.0);
-        let map = &mut app.path_map;
+        let map = &mut app.settings.path_map;
         let mut remove = None;
         egui::Grid::new("rules").num_columns(3).striped(true).show(ui, |ui| {
             ui.strong("Linux 側のフォルダ");
@@ -185,7 +235,7 @@ fn exo_dialog(app: &mut UtlApp, ctx: &egui::Context) {
             ui.strong("変換結果");
             egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                 for f in files {
-                    ui.monospace(format!("{f}\n  → {}", app.path_map.to_windows(&f)));
+                    ui.monospace(format!("{f}\n  → {}", app.settings.path_map.to_windows(&f)));
                 }
             });
         }

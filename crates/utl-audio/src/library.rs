@@ -13,11 +13,22 @@ pub struct AudioClip {
     samples: RwLock<Vec<f32>>,
     complete: AtomicBool,
     error: Mutex<Option<String>>,
+    /// 波形表示用のピーク(PEAK_BLOCK サンプルごとの左右の絶対値の最大)
+    peaks: Mutex<Option<Arc<Vec<f32>>>>,
 }
+
+/// 波形のピーク 1 つあたりのサンプル数
+pub const PEAK_BLOCK: usize = 256;
 
 impl AudioClip {
     fn new(rate: u32) -> Self {
-        Self { rate, samples: RwLock::new(Vec::new()), complete: AtomicBool::new(false), error: Mutex::new(None) }
+        Self {
+            rate,
+            samples: RwLock::new(Vec::new()),
+            complete: AtomicBool::new(false),
+            error: Mutex::new(None),
+            peaks: Mutex::new(None),
+        }
     }
 
     /// テストや生成音用: サンプルから直接作る
@@ -35,6 +46,23 @@ impl AudioClip {
 
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap().clone()
+    }
+
+    /// 波形表示用のピーク。デコードが終わってから最初の呼び出しで計算する
+    pub fn peaks(&self) -> Option<Arc<Vec<f32>>> {
+        if !self.is_complete() {
+            return None;
+        }
+        let mut cache = self.peaks.lock().ok()?;
+        if cache.is_none() {
+            let samples = self.samples.read().ok()?;
+            let p: Vec<f32> = samples
+                .chunks(PEAK_BLOCK * 2)
+                .map(|block| block.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+                .collect();
+            *cache = Some(Arc::new(p));
+        }
+        cache.clone()
     }
 
     /// デコード済みの長さ(秒)
@@ -111,5 +139,21 @@ impl AudioLibrary {
     /// 使われていないクリップを解放する
     pub fn retain(&self, mut keep: impl FnMut(&Path) -> bool) {
         self.clips.lock().unwrap().retain(|p, _| keep(p));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peaks() {
+        // 1 ブロック目は小さく、2 ブロック目の右チャンネルに大きな値
+        let mut samples = vec![0.1f32; PEAK_BLOCK * 2 * 2];
+        samples[PEAK_BLOCK * 2 + 5] = -0.9;
+        let clip = AudioClip::from_samples(48000, samples);
+        let p = clip.peaks().unwrap();
+        assert_eq!(p.len(), 2);
+        assert!((p[0] - 0.1).abs() < 1e-6 && (p[1] - 0.9).abs() < 1e-6);
     }
 }

@@ -1,0 +1,200 @@
+//! アプリの設定(`~/.config/ubuntutl/settings.ini`)。
+//!
+//! ウィンドウ位置・パネル幅は eframe の persistence が別途保存する。
+
+use std::path::{Path, PathBuf};
+use utl_format::ini::{Document, Section};
+use utl_format::{PathMap, PathRule};
+
+const MAX_RECENT: usize = 10;
+
+/// プレビューの合成解像度
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewQuality {
+    /// 表示サイズと再生速度に合わせて自動
+    Auto,
+    Full,
+    Half,
+    Quarter,
+}
+
+impl PreviewQuality {
+    pub const ALL: [PreviewQuality; 4] = [PreviewQuality::Auto, PreviewQuality::Full, PreviewQuality::Half, PreviewQuality::Quarter];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PreviewQuality::Auto => "自動",
+            PreviewQuality::Full => "100%",
+            PreviewQuality::Half => "50%",
+            PreviewQuality::Quarter => "25%",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            PreviewQuality::Auto => "auto",
+            PreviewQuality::Full => "100",
+            PreviewQuality::Half => "50",
+            PreviewQuality::Quarter => "25",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        Self::ALL.into_iter().find(|q| q.key() == s.trim()).unwrap_or(PreviewQuality::Auto)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub path_map: PathMap,
+    pub export_crf: u8,
+    pub export_preset: String,
+    pub export_audio: bool,
+    pub preview_quality: PreviewQuality,
+    /// 最近使ったファイル(新しい順)
+    pub recent: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            path_map: PathMap::default(),
+            export_crf: 20,
+            export_preset: "medium".into(),
+            export_audio: true,
+            preview_quality: PreviewQuality::Auto,
+            recent: Vec::new(),
+        }
+    }
+}
+
+/// `$XDG_CONFIG_HOME` または `~/.config`
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ubuntutl")
+}
+
+/// `$XDG_DATA_HOME` または `~/.local/share`
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ubuntutl")
+}
+
+impl Settings {
+    fn file() -> PathBuf {
+        config_dir().join("settings.ini")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::file()).map(|t| Self::from_ini(&t)).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::file();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("ini.tmp");
+        std::fs::write(&tmp, self.to_ini())?;
+        std::fs::rename(tmp, path)
+    }
+
+    pub fn push_recent(&mut self, path: &Path) {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.recent.retain(|p| *p != path);
+        self.recent.insert(0, path);
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    fn to_ini(&self) -> String {
+        let mut doc = Document::default();
+        let mut pm = Section::new("path_map");
+        pm.push("wine_fallback", if self.path_map.wine_fallback { "1" } else { "0" });
+        for (i, r) in self.path_map.rules.iter().enumerate() {
+            pm.push(format!("rule.{i}.linux"), r.linux.clone());
+            pm.push(format!("rule.{i}.windows"), r.windows.clone());
+        }
+        doc.sections.push(pm);
+
+        let mut ex = Section::new("export");
+        ex.push("crf", self.export_crf.to_string());
+        ex.push("preset", self.export_preset.clone());
+        ex.push("audio", if self.export_audio { "1" } else { "0" });
+        doc.sections.push(ex);
+
+        let mut pv = Section::new("preview");
+        pv.push("quality", self.preview_quality.key());
+        doc.sections.push(pv);
+
+        let mut rc = Section::new("recent");
+        for (i, p) in self.recent.iter().enumerate() {
+            rc.push(i.to_string(), p.to_string_lossy().into_owned());
+        }
+        doc.sections.push(rc);
+        doc.write("\n")
+    }
+
+    fn from_ini(text: &str) -> Self {
+        let doc = Document::parse(text);
+        let mut s = Settings::default();
+        if let Some(pm) = doc.section("path_map") {
+            s.path_map.wine_fallback = pm.get("wine_fallback").is_none_or(|v| v.trim() != "0");
+            for i in 0.. {
+                let (Some(l), Some(w)) = (pm.get(&format!("rule.{i}.linux")), pm.get(&format!("rule.{i}.windows"))) else { break };
+                s.path_map.rules.push(PathRule { linux: l.to_string(), windows: w.to_string() });
+            }
+        }
+        if let Some(ex) = doc.section("export") {
+            s.export_crf = ex.get("crf").and_then(|v| v.trim().parse().ok()).unwrap_or(s.export_crf).min(51);
+            if let Some(p) = ex.get("preset").filter(|p| !p.trim().is_empty()) {
+                s.export_preset = p.trim().to_string();
+            }
+            s.export_audio = ex.get("audio").is_none_or(|v| v.trim() != "0");
+        }
+        if let Some(pv) = doc.section("preview") {
+            s.preview_quality = PreviewQuality::parse(pv.get("quality").unwrap_or(""));
+        }
+        if let Some(rc) = doc.section("recent") {
+            s.recent = rc.entries.iter().map(|(_, v)| PathBuf::from(v)).take(MAX_RECENT).collect();
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip() {
+        let mut s = Settings::default();
+        s.path_map.rules.push(PathRule { linux: "/home/a/動画".into(), windows: "D:\\videos=1".into() });
+        s.path_map.wine_fallback = false;
+        s.export_crf = 18;
+        s.export_preset = "slow".into();
+        s.export_audio = false;
+        s.preview_quality = PreviewQuality::Half;
+        s.recent = vec!["/tmp/a.utl".into(), "/tmp/b c.exo".into()];
+        assert_eq!(Settings::from_ini(&s.to_ini()), s);
+        // 壊れた・空の設定ファイルでも既定値で起動できる
+        assert_eq!(Settings::from_ini("garbage\n[export]\ncrf=abc"), Settings::default());
+    }
+
+    #[test]
+    fn recent_order() {
+        let mut s = Settings::default();
+        for i in 0..12 {
+            s.push_recent(Path::new(&format!("/nonexistent/{i}.utl")));
+        }
+        s.push_recent(Path::new("/nonexistent/5.utl"));
+        assert_eq!(s.recent.len(), MAX_RECENT);
+        assert_eq!(s.recent[0], PathBuf::from("/nonexistent/5.utl"));
+        assert_eq!(s.recent.iter().filter(|p| p.ends_with("5.utl")).count(), 1);
+    }
+}

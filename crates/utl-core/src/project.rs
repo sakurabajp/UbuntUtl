@@ -1,6 +1,7 @@
 //! プロジェクト全体。`.exo` の `[exedit]` セクション + オブジェクト群に対応。
 
 use crate::object::{ObjectId, TimelineObject};
+use std::collections::BTreeMap;
 use crate::time::{Frame, FrameRate};
 
 /// AviUtl 拡張編集と同じレイヤー上限
@@ -21,16 +22,51 @@ impl Default for ProjectSettings {
     }
 }
 
+/// レイヤーの状態(既定値以外のものだけ保持する)
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct LayerState {
+    /// 非表示: プレビュー・音声・出力のいずれにも含めない
+    pub hidden: bool,
+    /// ロック: タイムライン・プレビューで選択・編集できない
+    pub locked: bool,
+    pub name: String,
+}
+
+impl LayerState {
+    pub fn is_default(&self) -> bool {
+        *self == LayerState::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Project {
     pub settings: ProjectSettings,
     objects: Vec<TimelineObject>,
     next_id: u64,
+    /// レイヤー(0 始まり) → 状態
+    pub layers: BTreeMap<u32, LayerState>,
 }
 
 impl Project {
     pub fn new(settings: ProjectSettings) -> Self {
-        Self { settings, objects: Vec::new(), next_id: 1 }
+        Self { settings, objects: Vec::new(), next_id: 1, layers: BTreeMap::new() }
+    }
+
+    pub fn is_hidden(&self, layer: u32) -> bool {
+        self.layers.get(&layer).is_some_and(|l| l.hidden)
+    }
+
+    pub fn is_locked(&self, layer: u32) -> bool {
+        self.layers.get(&layer).is_some_and(|l| l.locked)
+    }
+
+    /// レイヤーの状態を変更する(既定値に戻ったものは取り除く)
+    pub fn update_layer(&mut self, layer: u32, f: impl FnOnce(&mut LayerState)) {
+        let st = self.layers.entry(layer).or_default();
+        f(st);
+        if st.is_default() {
+            self.layers.remove(&layer);
+        }
     }
 
     pub fn objects(&self) -> &[TimelineObject] {

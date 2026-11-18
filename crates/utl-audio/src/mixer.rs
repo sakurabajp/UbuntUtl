@@ -93,7 +93,7 @@ pub(crate) fn mix_with(
     let end_secs = start_secs + frames as f64 * dt;
 
     for o in project.objects() {
-        if !o.audio || o.kind() != ObjectKind::Audio {
+        if !o.audio || o.kind() != ObjectKind::Audio || project.is_hidden(o.layer) {
             continue;
         }
         let rate = project.settings.rate;

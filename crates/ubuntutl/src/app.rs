@@ -1,12 +1,13 @@
 //! アプリケーション状態・メニュー・ショートカット・ファイル操作。
 
-use crate::{dialogs, export_ui, fonts, preview, properties, timeline};
+use crate::settings::Settings;
+use crate::{autosave, dialogs, export_ui, fonts, preview, properties, timeline};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use utl_core::{Frame, History, ObjectId, ObjectKind, Project, ProjectSettings, TimelineObject, Value};
-use utl_format::{exo, native, ExoOptions, PathMap};
+use utl_format::{exo, native, ExoOptions};
 use utl_audio::{AudioEngine, AudioLibrary};
 use utl_media::FrameServer;
 
@@ -52,10 +53,15 @@ pub struct UtlApp {
     pub media: Arc<FrameServer>,
     /// GPU 合成プレビュー(wgpu が使えない場合は None)
     pub gpu: Option<preview::GpuPreview>,
-    audio_library: Arc<AudioLibrary>,
+    pub preview_drag: Option<preview::PreviewDrag>,
+    pub audio_library: Arc<AudioLibrary>,
     /// 音声出力(デバイスが無い場合は None。そのときは無音で実時間クロックを使う)
     audio: Option<AudioEngine>,
-    pub path_map: PathMap,
+    /// 保存される設定(.exo パス変換・出力設定・最近使ったファイルなど)
+    pub settings: Settings,
+    /// 最後にファイルへ書いた設定(変更検知用)
+    settings_saved: Settings,
+    autosave: autosave::Autosave,
     pub dialogs: dialogs::DialogState,
     pub export: export_ui::ExportState,
     pub status: String,
@@ -75,6 +81,7 @@ impl UtlApp {
             Ok(engine) => (Some(engine), "準備完了".to_string()),
             Err(e) => (None, format!("音声出力を開けません(無音で再生します): {e}")),
         };
+        let settings = Settings::load();
         let mut app = Self {
             project: Project::new(ProjectSettings::default()),
             path: None,
@@ -87,9 +94,12 @@ impl UtlApp {
             timeline: timeline::TimelineState::default(),
             media,
             gpu,
+            preview_drag: None,
             audio_library,
             audio,
-            path_map: PathMap::default(),
+            settings: settings.clone(),
+            settings_saved: settings,
+            autosave: autosave::Autosave::default(),
             dialogs: dialogs::DialogState::default(),
             export: export_ui::ExportState::default(),
             status,
@@ -99,6 +109,8 @@ impl UtlApp {
         if let Some(p) = initial_file {
             app.open_path(&p);
         }
+        // 前回異常終了したプロジェクトがあれば復元を提案する
+        app.dialogs.recovery = autosave::find_orphans();
         app
     }
 
@@ -118,6 +130,19 @@ impl UtlApp {
         self.in_edit = false;
         self.begin_edit();
         self.in_edit = false;
+    }
+
+    pub fn single_edit_pub(&mut self) {
+        self.single_edit();
+    }
+
+    /// 選択中のオブジェクトがロックされたレイヤーにあるか(あればステータスに表示)
+    fn selected_locked(&mut self) -> bool {
+        let locked = self.selected.and_then(|id| self.project.get(id)).is_some_and(|o| self.project.is_locked(o.layer));
+        if locked {
+            self.status = "ロックされたレイヤーのオブジェクトは編集できません".into();
+        }
+        locked
     }
 
     pub fn undo(&mut self) {
@@ -212,6 +237,9 @@ impl UtlApp {
     }
 
     pub fn delete_selected(&mut self) {
+        if self.selected_locked() {
+            return;
+        }
         if let Some(id) = self.selected.take() {
             self.single_edit();
             self.project.remove(id);
@@ -220,6 +248,10 @@ impl UtlApp {
     }
 
     pub fn add_midpoint(&mut self, id: ObjectId, frame: Frame) {
+        if self.project.get(id).is_some_and(|o| self.project.is_locked(o.layer)) {
+            self.status = "ロックされたレイヤーのオブジェクトは編集できません".into();
+            return;
+        }
         let ok = self.project.get(id).is_some_and(|o| frame > o.start && frame <= o.end && !o.midpoints.contains(&frame));
         if ok {
             self.single_edit();
@@ -243,6 +275,9 @@ impl UtlApp {
     }
 
     pub fn split_selected(&mut self) {
+        if self.selected_locked() {
+            return;
+        }
         let Some(id) = self.selected else { return };
         let frame = self.frame;
         if self.project.get(id).is_some_and(|o| frame > o.start && frame <= o.end) {
@@ -381,10 +416,23 @@ impl UtlApp {
         self.audio_library.retain(|p| used.contains(p.to_string_lossy().as_ref()));
     }
 
+    /// 自動保存から復元する(元のファイルがあればそのパスで、未保存の状態として開く)
+    pub fn restore(&mut self, orphan: &autosave::Orphan) {
+        match native::load(&orphan.file) {
+            Ok(loaded) => {
+                self.replace_project(loaded.project, orphan.original.clone());
+                self.dirty = true;
+                orphan.discard();
+                self.status = "自動保存から復元しました(保存すると元のファイルに上書きします)".into();
+            }
+            Err(e) => self.dialogs.show_message("復元できませんでした", vec![e.to_string()]),
+        }
+    }
+
     pub fn open_path(&mut self, path: &Path) {
         let is_exo = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(exo::EXTENSION));
         let result = if is_exo {
-            exo::import(path, &ExoOptions { path_map: self.path_map.clone() })
+            exo::import(path, &ExoOptions { path_map: self.settings.path_map.clone() })
         } else {
             native::load(path)
         };
@@ -397,6 +445,7 @@ impl UtlApp {
                     self.dirty = true;
                 }
                 self.status = format!("読み込みました: {}", path.display());
+                self.settings.push_recent(path);
                 if !loaded.warnings.is_empty() {
                     self.dialogs.show_message("読み込み時の警告", loaded.warnings);
                 }
@@ -432,6 +481,7 @@ impl UtlApp {
                 self.path = Some(path.to_path_buf());
                 self.dirty = false;
                 self.status = format!("保存しました: {}", path.display());
+                self.settings.push_recent(path);
                 true
             }
             Err(e) => {
@@ -457,7 +507,7 @@ impl UtlApp {
         if p.extension().is_none() {
             p.set_extension(exo::EXTENSION);
         }
-        match exo::export(&self.project, &p, &ExoOptions { path_map: self.path_map.clone() }) {
+        match exo::export(&self.project, &p, &ExoOptions { path_map: self.settings.path_map.clone() }) {
             Ok(warnings) => {
                 self.status = format!(".exo をエクスポートしました: {}", p.display());
                 if !warnings.is_empty() {
@@ -553,6 +603,28 @@ impl UtlApp {
                     self.request(Pending::Open, None);
                     ui.close();
                 }
+                let recent = self.settings.recent.clone();
+                ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                    ui.menu_button("最近使ったファイル", |ui| {
+                        for p in recent {
+                            let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                            if ui.button(name).on_hover_text(p.display().to_string()).clicked() {
+                                if p.exists() {
+                                    self.request(Pending::Open, Some(p.clone()));
+                                } else {
+                                    self.settings.recent.retain(|r| *r != p);
+                                    self.status = format!("ファイルが見つかりません: {}", p.display());
+                                }
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("履歴を消去").clicked() {
+                            self.settings.recent.clear();
+                            ui.close();
+                        }
+                    });
+                });
                 ui.separator();
                 if ui.add(egui::Button::new("上書き保存").shortcut_text("Ctrl+S")).clicked() {
                     self.save();
@@ -665,6 +737,20 @@ impl UtlApp {
             ui.separator();
             let s = &self.project.settings;
             ui.label(format!("{}x{}  {:.3}fps  {}Hz", s.width, s.height, rate.fps(), s.audio_rate));
+            ui.separator();
+            ui.label("プレビュー");
+            let current = self.gpu.as_ref().map_or(1.0, |g| g.current_scale);
+            let text = match self.settings.preview_quality {
+                crate::settings::PreviewQuality::Auto => format!("自動 ({:.0}%)", current * 100.0),
+                q => q.label().to_string(),
+            };
+            egui::ComboBox::from_id_salt("preview_quality").selected_text(text).show_ui(ui, |ui| {
+                for q in crate::settings::PreviewQuality::ALL {
+                    ui.selectable_value(&mut self.settings.preview_quality, q, q.label());
+                }
+            })
+            .response
+            .on_hover_text("プレビューの合成解像度。自動は表示サイズに合わせ、再生中にコマ落ちするとさらに下げます(出力には影響しません)");
         });
     }
 }
@@ -733,5 +819,30 @@ impl eframe::App for UtlApp {
             self.in_edit = false;
         }
         self.update_title(ctx);
+
+        // 自動保存(未保存の変更があるときだけ)。保存・破棄されたら消す
+        if self.dirty {
+            match self.autosave.tick(&self.project, self.path.as_deref(), true) {
+                Ok(true) => self.status = "自動保存しました".into(),
+                Ok(false) => {}
+                Err(e) => self.status = format!("自動保存できませんでした: {e}"),
+            }
+            ctx.request_repaint_after(autosave::INTERVAL);
+        } else {
+            self.autosave.clear();
+        }
+        // 設定が変わったら保存
+        if self.settings != self.settings_saved {
+            if let Err(e) = self.settings.save() {
+                self.status = format!("設定を保存できませんでした: {e}");
+            }
+            self.settings_saved = self.settings.clone();
+        }
+    }
+
+    /// 正常終了: 自動保存を消し、設定を保存する
+    fn on_exit(&mut self) {
+        self.autosave.clear();
+        let _ = self.settings.save();
     }
 }

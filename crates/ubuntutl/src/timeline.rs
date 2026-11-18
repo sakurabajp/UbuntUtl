@@ -5,7 +5,7 @@ use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense,
 use utl_core::{Frame, ObjectId, ObjectKind, MAX_LAYERS};
 
 const LAYER_H: f32 = 22.0;
-const HEADER_W: f32 = 70.0;
+const HEADER_W: f32 = 100.0;
 const RULER_H: f32 = 22.0;
 /// オブジェクト端のリサイズ判定幅(px)
 const EDGE: f32 = 6.0;
@@ -145,7 +145,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         }
         let layer = geo.layer_at(pos.y);
         app.project.objects().iter().find_map(|o| {
-            if o.layer as i64 != layer {
+            if o.layer as i64 != layer || app.project.is_locked(o.layer) {
                 return None;
             }
             let r = geo.obj_rect(o.layer, o.start, o.end);
@@ -221,7 +221,8 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                     let layer = (geo.layer_at(p.y) - grab_layer).clamp(0, MAX_LAYERS as i64 - 1) as u32;
                     // 目的の位置に置けなければ、レイヤーだけ / フレームだけの移動を試す
                     let candidates = [(layer, start), (o.layer, start), (layer, o.start)];
-                    if let Some(&(l, s)) = candidates.iter().find(|(l, s)| app.project.can_place(*l, *s, *s + len, Some(id))) {
+                    let ok = |l: u32, s: Frame| !app.project.is_locked(l) && app.project.can_place(l, s, s + len, Some(id));
+                    if let Some(&(l, s)) = candidates.iter().find(|(l, s)| ok(*l, *s)) {
                         let o = app.project.get_mut(id).unwrap();
                         o.layer = l;
                         o.move_to(s);
@@ -320,13 +321,48 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         }
         let head = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(content.left(), y + LAYER_H));
         layer_painter.rect_filled(head, 0.0, visuals.panel_fill);
-        layer_painter.text(
-            head.left_center() + Vec2::new(6.0, 0.0),
-            Align2::LEFT_CENTER,
-            format!("Layer {}", l + 1),
-            FontId::proportional(12.0),
-            visuals.text_color(),
-        );
+        let state = app.project.layers.get(&l).cloned().unwrap_or_default();
+        if state.hidden {
+            layer_painter.rect_filled(row, 0.0, Color32::from_black_alpha(90));
+        }
+        let name = if state.name.is_empty() { format!("Layer {}", l + 1) } else { state.name.lines().next().unwrap_or("").to_string() };
+        let text_color = if state.hidden { visuals.weak_text_color() } else { visuals.text_color() };
+        layer_painter.with_clip_rect(head.intersect(Rect::from_min_max(head.min, Pos2::new(head.right() - 36.0, head.bottom()))))
+            .text(head.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.0), text_color);
+
+        // 表示切替(●/○)とロック(鍵)のボタン
+        let eye = Rect::from_center_size(Pos2::new(head.right() - 26.0, head.center().y), Vec2::splat(14.0));
+        let lock = Rect::from_center_size(Pos2::new(head.right() - 9.0, head.center().y), Vec2::splat(14.0));
+        if head.top() >= content.top() - 1.0 {
+            let eye_resp = ui.interact(eye, ui.id().with(("layer_eye", l)), Sense::click()).on_hover_text(if state.hidden { "表示する" } else { "非表示にする(プレビュー・音声・出力から除外)" });
+            let lock_resp = ui.interact(lock, ui.id().with(("layer_lock", l)), Sense::click()).on_hover_text(if state.locked { "ロックを解除" } else { "ロックする(選択・編集できなくする)" });
+            if eye_resp.clicked() {
+                app.single_edit_pub();
+                app.project.update_layer(l, |st| st.hidden = !st.hidden);
+            }
+            if lock_resp.clicked() {
+                app.single_edit_pub();
+                app.project.update_layer(l, |st| st.locked = !st.locked);
+                if app.selected.and_then(|id| app.project.get(id)).is_some_and(|o| o.layer == l) {
+                    app.selected = None;
+                }
+            }
+            let fg = visuals.text_color();
+            if state.hidden {
+                layer_painter.circle_stroke(eye.center(), 4.5, Stroke::new(1.2, visuals.weak_text_color()));
+            } else {
+                layer_painter.circle_filled(eye.center(), 4.5, fg);
+            }
+            // 鍵: 本体の四角と、上のつる
+            let body = Rect::from_center_size(lock.center() + Vec2::new(0.0, 2.0), Vec2::new(9.0, 6.0));
+            let lock_color = if state.locked { Color32::from_rgb(255, 180, 60) } else { visuals.weak_text_color() };
+            if state.locked {
+                layer_painter.rect_filled(body, 1.0, lock_color);
+            } else {
+                layer_painter.rect_stroke(body, 1.0, Stroke::new(1.2, lock_color), StrokeKind::Inside);
+            }
+            layer_painter.circle_stroke(body.center_top() + Vec2::new(0.0, -1.0), 2.8, Stroke::new(1.2, lock_color));
+        }
         layer_painter.hline(rect.x_range(), y + LAYER_H, Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color));
     }
 
@@ -339,13 +375,23 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         }
         let r = geo.obj_rect(o.layer, o.start, o.end);
         let selected = app.selected == Some(o.id);
-        obj_painter.rect_filled(r, 3.0, kind_color(o.kind()));
+        let mut fill = kind_color(o.kind());
+        if app.project.is_hidden(o.layer) {
+            fill = fill.gamma_multiply(0.35);
+        } else if app.project.is_locked(o.layer) {
+            fill = fill.gamma_multiply(0.7);
+        }
+        obj_painter.rect_filled(r, 3.0, fill);
         let stroke = if selected {
             Stroke::new(2.0, Color32::from_rgb(255, 220, 80))
         } else {
             Stroke::new(1.0, Color32::from_black_alpha(120))
         };
         obj_painter.rect_stroke(r, 3.0, stroke, StrokeKind::Inside);
+        // 音声の波形
+        if o.audio {
+            draw_waveform(app, o, &geo, &obj_painter, r.intersect(content));
+        }
         // 中間点
         for &m in &o.midpoints {
             let x = geo.x_of(m as f64);
@@ -494,5 +540,57 @@ impl Snap {
             .map(|&t| (t, (t - frame).abs()))
             .filter(|&(_, d)| d as f32 <= self.range)
             .min_by_key(|&(_, d)| d)
+    }
+}
+
+/// 音声オブジェクトに波形を描く(1 ピクセル列ごとに、その範囲のピークの最大を縦線で)
+fn draw_waveform(app: &UtlApp, o: &utl_core::TimelineObject, geo: &Geo, painter: &egui::Painter, visible: Rect) {
+    use utl_core::Value;
+    let Some(src) = o.source() else { return };
+    let Some(path) = src.get("file").and_then(Value::as_str).filter(|p| !p.is_empty()) else { return };
+    let clip = app.audio_library.clip(std::path::Path::new(path));
+    let Some(peaks) = clip.peaks() else {
+        // デコード中: 終わったら描けるように少し後で再描画する
+        if clip.error().is_none() {
+            painter.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        return;
+    };
+    if peaks.is_empty() || visible.width() < 1.0 {
+        return;
+    }
+    let num = |key: &str, d: f64| match src.get(key) {
+        Some(Value::Track(t)) => t.start,
+        Some(v) => v.as_f64().unwrap_or(d),
+        None => d,
+    };
+    let offset = num("再生位置", 0.0);
+    let speed = num("再生速度", 100.0) / 100.0;
+    let looped = matches!(src.get("ループ再生"), Some(Value::Bool(true)));
+    let fps = app.project.settings.rate.fps();
+    let block_secs = utl_audio::PEAK_BLOCK as f64 / clip.rate as f64;
+    let dur = peaks.len() as f64 * block_secs;
+    // タイムライン上の位置 → 素材内のピーク番号
+    let index_at = |x: f32| -> Option<f64> {
+        let local = (geo.frame_at(x) - o.start as f64) / fps;
+        let mut t = offset + local * speed;
+        if looped && dur > 0.0 {
+            t = t.rem_euclid(dur);
+        }
+        (t >= 0.0).then_some(t / block_secs)
+    };
+    let (cy, half) = (visible.center().y, visible.height() / 2.0 - 2.0);
+    let color = Color32::from_white_alpha(110);
+    let mut x = visible.left().floor();
+    while x < visible.right() {
+        if let (Some(a), Some(b)) = (index_at(x), index_at(x + 1.0)) {
+            let (i0, i1) = (a.min(b) as usize, (a.max(b).ceil() as usize).max(a.min(b) as usize + 1));
+            let peak = peaks.get(i0..i1.min(peaks.len())).map_or(0.0, |s| s.iter().fold(0.0f32, |m, v| m.max(*v)));
+            if peak > 0.0 {
+                let h = (peak.min(1.0) * half).max(0.5);
+                painter.vline(x + 0.5, (cy - h)..=(cy + h), Stroke::new(1.0, color));
+            }
+        }
+        x += 1.0;
     }
 }

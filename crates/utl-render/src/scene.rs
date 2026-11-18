@@ -158,7 +158,8 @@ fn video_secs(v: &VisibleObject, local_frame: Frame, project: &Project, fps: f64
     secs.max(0.0)
 }
 
-pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, media: &FrameServer) -> (Vec<DrawItem>, RenderReport) {
+/// `ps` はプレビュー用の縮小率(1.0 = プロジェクトの解像度)。報告する四隅はプロジェクト座標
+pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, media: &FrameServer, ps: f32) -> (Vec<DrawItem>, RenderReport) {
     let mut report = RenderReport::default();
     let mut items = Vec::new();
     let (cw, ch) = (comp.size.0 as f32, comp.size.1 as f32);
@@ -265,9 +266,9 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
             let (sin, cos) = (t.rotation as f32).to_radians().sin_cos();
             DrawUniform {
                 canvas: [cw, ch],
-                pos: [cw / 2.0 + t.x as f32, ch / 2.0 + t.y as f32],
-                size: [img_w * scale, img_h * scale],
-                pivot: [pivot[0] * scale, pivot[1] * scale],
+                pos: [cw / 2.0 + t.x as f32 * ps, ch / 2.0 + t.y as f32 * ps],
+                size: [img_w * scale * ps, img_h * scale * ps],
+                pivot: [pivot[0] * scale * ps, pivot[1] * scale * ps],
                 rot: [cos, sin],
                 opacity: t.opacity as f32,
                 _pad: 0.0,
@@ -278,7 +279,9 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
         let corner = |ux: f32, uy: f32| {
             let lx = ux * uniform.size[0] - uniform.pivot[0];
             let ly = uy * uniform.size[1] - uniform.pivot[1];
-            [uniform.pos[0] + lx * uniform.rot[0] - ly * uniform.rot[1], uniform.pos[1] + lx * uniform.rot[1] + ly * uniform.rot[0]]
+            let x = uniform.pos[0] + lx * uniform.rot[0] - ly * uniform.rot[1];
+            let y = uniform.pos[1] + lx * uniform.rot[1] + ly * uniform.rot[0];
+            [x / ps, y / ps]
         };
         report.bounds.push((v.object.id, [corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0), corner(0.0, 1.0)]));
         items.push(DrawItem { slot, blend, premul, uniform });

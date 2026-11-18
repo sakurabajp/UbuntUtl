@@ -61,7 +61,7 @@ pub fn visible_objects(project: &Project, frame: Frame) -> Vec<VisibleObject<'_>
     let mut v: Vec<_> = project
         .objects()
         .iter()
-        .filter(|o| !o.audio && o.contains(frame))
+        .filter(|o| !o.audio && o.contains(frame) && !project.is_hidden(o.layer))
         .map(|o| VisibleObject {
             object: o,
             frame,

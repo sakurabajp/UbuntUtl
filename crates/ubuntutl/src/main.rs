@@ -5,12 +5,14 @@
 //! - `ubuntutl --export <project> <out.mp4> [...]` … 画面を開かずに動画を書き出す
 
 mod app;
+mod autosave;
 mod cli;
 mod dialogs;
 mod export_ui;
 mod fonts;
 mod preview;
 mod properties;
+mod settings;
 mod timeline;
 
 use std::path::PathBuf;

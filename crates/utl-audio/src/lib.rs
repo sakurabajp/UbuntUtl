@@ -11,5 +11,5 @@ mod library;
 mod mixer;
 
 pub use engine::AudioEngine;
-pub use library::{AudioClip, AudioLibrary};
+pub use library::{AudioClip, AudioLibrary, PEAK_BLOCK};
 pub use mixer::mix;

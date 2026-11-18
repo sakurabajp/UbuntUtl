@@ -109,6 +109,30 @@ pub(crate) fn project_to_doc(project: &Project, flavor: &Flavor, warnings: &mut 
     let mut objs: Vec<&TimelineObject> = project.objects().iter().collect();
     objs.sort_by_key(|o| (o.start, o.layer));
 
+    // レイヤーの状態(.exo には保存する場所が無い)
+    match flavor {
+        Flavor::Native => {
+            for (l, st) in &project.layers {
+                let mut sec = Section::new(format!("layer.{}", l + 1));
+                if st.hidden {
+                    sec.push("hidden", "1");
+                }
+                if st.locked {
+                    sec.push("locked", "1");
+                }
+                if !st.name.is_empty() {
+                    sec.push("name", escape_text(&st.name));
+                }
+                doc.sections.push(sec);
+            }
+        }
+        Flavor::Exo(_) => {
+            if project.layers.values().any(|l| l.hidden) {
+                warnings.push("非表示のレイヤーがあります。.exo にはレイヤーの表示状態を保存できないため、AviUtl では表示されます".into());
+            }
+        }
+    }
+
     // 中間点のあるオブジェクトは、区間ごとの [N] に分けて chain=1 で繋ぐ(AviUtl と同じ表現)
     let mut i = 0usize;
     for o in objs {
@@ -195,6 +219,17 @@ pub(crate) fn doc_to_project(doc: &Document, flavor: &Flavor, warnings: &mut Vec
         audio_ch: parse_u(ex, "audio_ch").unwrap_or(2),
     };
     let mut project = Project::new(settings);
+
+    if let Flavor::Native = flavor {
+        for sec in &doc.sections {
+            let Some(n) = sec.name.strip_prefix("layer.").and_then(|n| n.parse::<u32>().ok()).filter(|n| *n >= 1) else { continue };
+            project.update_layer(n - 1, |st| {
+                st.hidden = sec.get("hidden").is_some_and(|v| v.trim() == "1");
+                st.locked = sec.get("locked").is_some_and(|v| v.trim() == "1");
+                st.name = sec.get("name").map(unescape_text).unwrap_or_default();
+            });
+        }
+    }
 
     // まず全オブジェクトを読み、chain=1 の区間を直前のオブジェクトに中間点として統合してから配置する
     let mut parsed: Vec<(String, TimelineObject, bool)> = Vec::new();

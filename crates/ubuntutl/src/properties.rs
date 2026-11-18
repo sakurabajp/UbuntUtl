@@ -24,7 +24,12 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     let seg = if obj.contains(app.frame) { obj.segment_at(app.frame as f64).0 } else { 0 };
     let seg_count = obj.midpoints.len() + 1;
 
+    let locked = app.project.is_locked(orig.layer);
+    if locked {
+        ui.colored_label(egui::Color32::from_rgb(255, 180, 60), "ロックされたレイヤーです(編集するにはロックを解除)");
+    }
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ui.add_enabled_ui(!locked, |ui| {
         ui.heading(obj.display_name());
         ui.weak(obj.kind().label());
         ui.add_space(4.0);
@@ -88,6 +93,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+        });
     });
 
     if let Some(i) = remove_filter {

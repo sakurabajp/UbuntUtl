@@ -20,7 +20,7 @@ pub mod value;
 pub use filter::Filter;
 pub use history::History;
 pub use object::{ObjectId, ObjectKind, TimelineObject};
-pub use project::{Project, ProjectSettings, MAX_LAYERS};
+pub use project::{LayerState, Project, ProjectSettings, MAX_LAYERS};
 pub use registry::{FilterDef, FilterRole, ParamDef, ParamKind};
 pub use time::{Frame, FrameRate};
 pub use value::{Color, Motion, Track, Value};

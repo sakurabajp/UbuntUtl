@@ -24,6 +24,12 @@ fn sample_project() -> Project {
     }
     p.add(shape);
 
+    p.update_layer(3, |l| {
+        l.hidden = true;
+        l.name = "背景\nレイヤー".into();
+    });
+    p.update_layer(1, |l| l.locked = true);
+
     let mut video = TimelineObject::new(ObjectKind::Video, 1, 30, 119);
     video.source_mut().unwrap().set("file", Value::Path("/home/user/動画/素材.mp4".into()));
     video.group = Some(1);
@@ -56,6 +62,7 @@ fn native_roundtrip() {
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     assert_eq!(normalized(&loaded.project), normalized(&p));
     assert_eq!(loaded.project.settings, p.settings);
+    assert_eq!(loaded.project.layers, p.layers);
 }
 
 #[test]
@@ -63,7 +70,9 @@ fn exo_roundtrip() {
     let p = sample_project();
     let opts = ExoOptions::default();
     let (bytes, warnings) = exo::to_bytes(&p, &opts);
-    assert!(warnings.is_empty(), "{warnings:?}");
+    // 非表示レイヤーは .exo に保存できない旨の警告だけが出る
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("非表示"));
 
     let text = encoding_rs::SHIFT_JIS.decode(&bytes).0;
     assert!(text.starts_with("[exedit]\r\nwidth=1920\r\n"));

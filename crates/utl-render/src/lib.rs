@@ -533,9 +533,20 @@ impl Compositor {
 
     /// `frame` を合成して出力テクスチャに書き込む。
     pub fn render(&mut self, project: &Project, frame: Frame, media: &FrameServer) -> RenderReport {
+        self.render_scaled(project, frame, media, 1.0)
+    }
+
+    /// プレビュー用: プロジェクトの解像度の `scale` 倍(0.25 など)で合成する。
+    /// 出力テクスチャもその大きさになる。報告する座標はプロジェクト座標のまま
+    pub fn render_scaled(&mut self, project: &Project, frame: Frame, media: &FrameServer, scale: f32) -> RenderReport {
         self.generation += 1;
-        self.resize((project.settings.width, project.settings.height));
-        let (items, report) = scene::build(self, project, frame, media);
+        let scale = scale.clamp(0.05, 1.0);
+        let s = &project.settings;
+        let size = (((s.width as f32 * scale).round() as u32).max(1), ((s.height as f32 * scale).round() as u32).max(1));
+        self.resize(size);
+        // 実際のキャンバス寸法に合わせた縮小率(丸め誤差を吸収)
+        let ps = size.0 as f32 / s.width.max(1) as f32;
+        let (items, report) = scene::build(self, project, frame, media, ps);
 
         // 長く使われていないテクスチャを解放
         let generation = self.generation;
