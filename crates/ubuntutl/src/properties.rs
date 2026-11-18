@@ -216,7 +216,10 @@ fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, seg: usize, value: &
             }
         }
         (_, Value::Text(s)) => {
-            ui.add(egui::TextEdit::multiline(s).desired_rows(3).desired_width(f32::INFINITY));
+            ui.vertical(|ui| {
+                ui.add(egui::TextEdit::multiline(s).desired_rows(3).desired_width(f32::INFINITY));
+                ui.weak("制御文字: <#ff0000> 色 / <#ff0000,000000> 色と装飾色 / <#> 戻す / <s80> 大きさ / <s80,フォント,B> / <s> 戻す");
+            });
         }
         (_, Value::Path(p)) => {
             ui.horizontal(|ui| {

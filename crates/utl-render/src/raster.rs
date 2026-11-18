@@ -88,10 +88,12 @@ impl TextRasterizer {
     }
 
     pub fn render(&mut self, s: &TextStyle) -> Option<RasterImage> {
-        if s.text.trim().is_empty() || s.size < 1.0 {
+        let spans = parse_spans(s);
+        if spans.iter().all(|sp| sp.text.trim().is_empty()) || s.size < 1.0 {
             return None;
         }
-        let size = s.size.min(1000.0);
+        // 装飾の幅は、いちばん大きい文字に合わせる
+        let size = spans.iter().map(|sp| sp.size).fold(s.size, f32::max).min(1000.0);
         let pad = match s.decoration {
             1 | 2 => (size / 16.0).ceil().max(1.0),
             3 => (size / 12.0).ceil().max(1.0),
@@ -100,21 +102,27 @@ impl TextRasterizer {
         } as i32
             + 1;
         let vertical = s.align >= 9;
-        let (mask, w, h) = if vertical { self.vertical_mask(s, size, pad)? } else { self.horizontal_mask(s, size, pad)? };
-
+        let (front, w, h) = self.layout_rgba(s, &spans, pad, vertical, false)?;
+        // 装飾(影・縁)は、同じ配置で装飾色(color2)で描いた絵から作る
         let back = match s.decoration {
-            1 | 2 => {
-                let off = pad - 1;
-                let mut shadow = shift(&mask, w, h, off, off);
-                if s.decoration == 2 {
-                    shadow.iter_mut().for_each(|a| *a /= 2);
-                }
-                Some(shadow)
+            1..=4 => {
+                let (src, _, _) = self.layout_rgba(s, &spans, pad, vertical, true)?;
+                Some(match s.decoration {
+                    1 | 2 => {
+                        let off = pad - 1;
+                        let mut shadow = shift_rgba(&src, w, h, off, off);
+                        if s.decoration == 2 {
+                            shadow.chunks_mut(4).for_each(|p| p[3] /= 2);
+                        }
+                        shadow
+                    }
+                    _ => dilate_rgba(&src, w, h, pad - 1),
+                })
             }
-            3 | 4 => Some(dilate(&mask, w, h, pad - 1)),
             _ => None,
         };
-        let mut img = RasterImage::from_masks(w, h, &mask, s.color, back.as_deref().map(|m| (m, s.color2)));
+        let rgba = compose(&front, back.as_deref(), s.color);
+        let mut img = RasterImage { width: w, height: h, rgba, pivot: [0.0; 2] };
         img.pivot = if vertical {
             // 縦書き: 9 + 横の基準(右・中・左)× 3 + 列内の揃え(上・中央・下)
             let k = (s.align - 9).clamp(0, 8);
@@ -127,21 +135,28 @@ impl TextRasterizer {
         Some(img)
     }
 
-    fn attrs<'a>(&self, s: &'a TextStyle, size: f32, letter_spacing: f32) -> Attrs<'a> {
+    /// 範囲 `sp` の書式。`decoration_color` なら文字色の代わりに装飾色で塗る
+    fn span_attrs<'a>(&self, sp: &'a Span, metrics: Metrics, letter_spacing: f32, decoration_color: bool) -> Attrs<'a> {
         // Windows のフォント名(MS UI Gothic 等)が無い場合はシステムの既定サンセリフ
-        let family = if self.has_family(&s.font) { Family::Name(&s.font) } else { Family::SansSerif };
-        let mut attrs = Attrs::new().family(family).letter_spacing(letter_spacing / size);
-        if s.bold {
+        let family = if self.has_family(&sp.font) { Family::Name(&sp.font) } else { Family::SansSerif };
+        let c = if decoration_color { sp.color2 } else { sp.color };
+        let mut attrs =
+            Attrs::new().family(family).metrics(metrics).letter_spacing(letter_spacing / sp.size).color(CtColor::rgb(c.r, c.g, c.b));
+        if sp.bold {
             attrs = attrs.weight(Weight::BOLD);
         }
-        if s.italic {
+        if sp.italic {
             attrs = attrs.style(Style::Italic);
         }
         attrs
     }
 
-    /// バッファの文字を、マスク(幅 w)の (ox, oy) の位置に描く
-    fn draw_buffer(&mut self, buffer: &mut Buffer, mask: &mut [u8], w: u32, h: u32, ox: i32, oy: i32) {
+    fn layout_rgba(&mut self, s: &TextStyle, spans: &[Span], pad: i32, vertical: bool, deco: bool) -> Option<(Vec<u8>, u32, u32)> {
+        if vertical { self.vertical_rgba(s, spans, pad, deco) } else { self.horizontal_rgba(s, spans, pad, deco) }
+    }
+
+    /// バッファの文字を、RGBA(幅 w)の (ox, oy) の位置に、文字ごとの色で描く
+    fn draw_rgba(&mut self, buffer: &mut Buffer, img: &mut [u8], w: u32, h: u32, ox: i32, oy: i32) {
         buffer.draw(&mut self.fonts, &mut self.cache, CtColor::rgb(255, 255, 255), |x, y, gw, gh, c| {
             let a = c.a();
             if a == 0 {
@@ -151,26 +166,30 @@ impl TextRasterizer {
                 for xx in 0..gw as i32 {
                     let (px, py) = (x + xx + ox, y + yy + oy);
                     if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                        let m = &mut mask[(py as u32 * w + px as u32) as usize];
-                        *m = (*m).max(a);
+                        let i = ((py as u32 * w + px as u32) * 4) as usize;
+                        if a > img[i + 3] {
+                            img[i..i + 4].copy_from_slice(&[c.r(), c.g(), c.b(), a]);
+                        }
                     }
                 }
             }
         });
     }
 
-    /// 横書きの文字のマスク(余白 `pad` 付き)
-    fn horizontal_mask(&mut self, s: &TextStyle, size: f32, pad: i32) -> Option<(Vec<u8>, u32, u32)> {
-        let line_height = (size * 1.2 + s.spacing_y).max(1.0);
-        let attrs = self.attrs(s, size, s.spacing_x);
+    /// 横書き(余白 `pad` 付き)
+    fn horizontal_rgba(&mut self, s: &TextStyle, spans: &[Span], pad: i32, deco: bool) -> Option<(Vec<u8>, u32, u32)> {
+        let metrics = |size: f32| Metrics::new(size, (size * 1.2 + s.spacing_y).max(1.0));
+        let rich: Vec<(&str, Attrs)> =
+            spans.iter().map(|sp| (sp.text.as_str(), self.span_attrs(sp, metrics(sp.size), s.spacing_x, deco))).collect();
+        let base = self.span_attrs(&spans[0], metrics(s.size), s.spacing_x, deco);
         let align = match s.align.rem_euclid(3) {
             0 => Align::Left,
             1 => Align::Center,
             _ => Align::Right,
         };
-        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, line_height));
+        let mut buffer = Buffer::new(&mut self.fonts, metrics(s.size));
         buffer.set_size(None, None);
-        buffer.set_text(&s.text, &attrs, Shaping::Advanced, Some(align));
+        buffer.set_rich_text(rich.iter().map(|(t, a)| (*t, a.clone())), &base, Shaping::Advanced, Some(align));
         buffer.shape_until_scroll(&mut self.fonts, false);
         // 行揃えのため、最も長い行の幅をバッファ幅にして再レイアウトする
         let text_w = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max).ceil();
@@ -183,46 +202,197 @@ impl TextRasterizer {
 
         let w = (text_w as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
         let h = (text_h as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
-        let mut mask = vec![0u8; (w * h) as usize];
-        self.draw_buffer(&mut buffer, &mut mask, w, h, pad, pad);
-        Some((mask, w, h))
+        let mut img = vec![0u8; (w * h * 4) as usize];
+        self.draw_rgba(&mut buffer, &mut img, w, h, pad, pad);
+        Some((img, w, h))
     }
 
-    /// 縦書きの文字のマスク。各行を 1 列とし、右の列から左へ並べる。
-    /// 字間は spacing_x、列の間は spacing_y を使う
-    fn vertical_mask(&mut self, s: &TextStyle, size: f32, pad: i32) -> Option<(Vec<u8>, u32, u32)> {
+    /// 縦書き。各行を 1 列とし、右の列から左へ並べる。字間は spacing_x、列の間は spacing_y を使う
+    fn vertical_rgba(&mut self, s: &TextStyle, spans: &[Span], pad: i32, deco: bool) -> Option<(Vec<u8>, u32, u32)> {
         let k = (s.align - 9).clamp(0, 8);
         let vjust = (k % 3) as f32;
-        let char_h = (size * 1.1 + s.spacing_x).max(1.0);
-        let col_w = (size * 1.2 + s.spacing_y).max(1.0).ceil();
-        let attrs = self.attrs(s, size, 0.0);
+        let metrics = |size: f32| Metrics::new(size, (size * 1.1 + s.spacing_x).max(1.0));
+        // 行(= 列)ごとに、(文字, 範囲) の並びに分ける
+        let mut cols: Vec<Vec<(String, &Span)>> = vec![Vec::new()];
+        for sp in spans {
+            for c in sp.text.chars() {
+                if c == '\n' {
+                    cols.push(Vec::new());
+                } else if c != '\r' {
+                    cols.last_mut().unwrap().push((vertical_form(c).to_string(), sp));
+                }
+            }
+        }
         // 1 文字ずつ改行して中央揃えにすると、縦に並んだ 1 列になる
         let mut columns = Vec::new();
-        for line in s.text.lines() {
-            let text: String = line.chars().map(vertical_form).map(String::from).collect::<Vec<_>>().join("\n");
-            let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, char_h));
+        for col in &cols {
+            let col_size = col.iter().map(|(_, sp)| sp.size).fold(0.0f32, f32::max);
+            let col_w = ((if col_size > 0.0 { col_size } else { s.size }) * 1.2 + s.spacing_y).max(1.0).ceil();
+            let mut rich: Vec<(&str, Attrs)> = Vec::new();
+            for (i, (ch, sp)) in col.iter().enumerate() {
+                let a = self.span_attrs(sp, metrics(sp.size), 0.0, deco);
+                if i > 0 {
+                    rich.push(("\n", a.clone()));
+                }
+                rich.push((ch.as_str(), a));
+            }
+            let base = self.span_attrs(&spans[0], metrics(s.size), 0.0, deco);
+            let mut buffer = Buffer::new(&mut self.fonts, metrics(s.size));
             buffer.set_size(Some(col_w), None);
-            buffer.set_text(&text, &attrs, Shaping::Advanced, Some(Align::Center));
+            buffer.set_rich_text(rich.iter().map(|(t, a)| (*t, a.clone())), &base, Shaping::Advanced, Some(Align::Center));
             buffer.shape_until_scroll(&mut self.fonts, false);
-            let col_h = if line.is_empty() { 0.0 } else { (line.chars().count() as f32 * char_h).ceil() };
-            columns.push((buffer, col_h));
+            let col_h = if col.is_empty() {
+                0.0
+            } else {
+                buffer.layout_runs().map(|r| r.line_top + r.line_height).fold(0.0f32, f32::max).ceil()
+            };
+            columns.push((buffer, col_w, col_h));
         }
-        let text_h = columns.iter().map(|(_, h)| *h).fold(0.0f32, f32::max);
-        if columns.is_empty() || text_h <= 0.0 {
+        let text_h = columns.iter().map(|c| c.2).fold(0.0f32, f32::max);
+        let text_w: f32 = columns.iter().map(|c| c.1).sum();
+        if text_h <= 0.0 {
             return None;
         }
-        let text_w = col_w * columns.len() as f32;
         let w = (text_w as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
         let h = (text_h as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
-        let mut mask = vec![0u8; (w * h) as usize];
-        for (i, (buffer, col_h)) in columns.iter_mut().enumerate() {
-            let x = pad + (text_w - col_w * (i as f32 + 1.0)) as i32;
+        let mut img = vec![0u8; (w * h * 4) as usize];
+        let mut right = text_w;
+        for (buffer, col_w, col_h) in columns.iter_mut() {
+            right -= *col_w;
             // 列の中の揃え(上寄・中央・下寄)
             let y = pad + ((text_h - *col_h) * vjust / 2.0) as i32;
-            self.draw_buffer(buffer, &mut mask, w, h, x, y);
+            self.draw_rgba(buffer, &mut img, w, h, pad + right as i32, y);
         }
-        Some((mask, w, h))
+        Some((img, w, h))
     }
+}
+
+/// テキスト制御文字で区切った範囲(この範囲の書式)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub size: f32,
+    pub font: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub color: Color,
+    pub color2: Color,
+}
+
+/// AviUtl のテキスト制御文字を解釈して、書式ごとの範囲に分ける。
+/// - `<#RRGGBB>` 文字色、`<#RRGGBB,RRGGBB>` 文字色と装飾色、`<#>` 元の色に戻す
+/// - `<sN>` 大きさ、`<sN,フォント>`、`<sN,フォント,B|I|BI>`(大きさは省略可)、`<s>` 元に戻す
+/// - `<rN>`(表示速度)・`<wN>`(待機)・`<cN>`(消去)・`<pX,Y>`(位置)は未対応で、表示もしない
+/// - それ以外の `<…>` はそのまま文字として表示する
+pub fn parse_spans(s: &TextStyle) -> Vec<Span> {
+    let base = Span { text: String::new(), size: s.size, font: s.font.clone(), bold: s.bold, italic: s.italic, color: s.color, color2: s.color2 };
+    let mut cur = base.clone();
+    let mut out: Vec<Span> = Vec::new();
+    let mut text = String::new();
+    let flush = |out: &mut Vec<Span>, text: &mut String, cur: &Span| {
+        if !text.is_empty() {
+            out.push(Span { text: std::mem::take(text), ..cur.clone() });
+        }
+    };
+    let mut rest = s.text.as_str();
+    while let Some(i) = rest.find('<') {
+        text.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('>').and_then(|j| apply_tag(&after[..j], &base, &cur).map(|next| (j, next))) {
+            Some((j, next)) => {
+                if next != cur {
+                    flush(&mut out, &mut text, &cur);
+                    cur = next;
+                }
+                rest = &after[j + 1..];
+            }
+            None => {
+                text.push('<');
+                rest = after;
+            }
+        }
+    }
+    text.push_str(rest);
+    flush(&mut out, &mut text, &cur);
+    if out.is_empty() {
+        out.push(base);
+    }
+    out
+}
+
+/// 制御文字 1 つ(`<` `>` の中身)を適用した書式。制御文字でなければ None
+fn apply_tag(tag: &str, base: &Span, cur: &Span) -> Option<Span> {
+    let mut next = cur.clone();
+    if let Some(v) = tag.strip_prefix('#') {
+        if v.is_empty() {
+            next.color = base.color;
+            next.color2 = base.color2;
+            return Some(next);
+        }
+        let mut it = v.split(',');
+        next.color = Color::parse_hex(it.next()?)?;
+        if let Some(c2) = it.next() {
+            next.color2 = Color::parse_hex(c2)?;
+        }
+        return it.next().is_none().then_some(next);
+    }
+    if let Some(v) = tag.strip_prefix('s') {
+        if v.is_empty() {
+            (next.size, next.bold, next.italic) = (base.size, base.bold, base.italic);
+            next.font = base.font.clone();
+            return Some(next);
+        }
+        let parts: Vec<&str> = v.splitn(3, ',').collect();
+        let size = parts[0].trim();
+        if !size.is_empty() {
+            next.size = size.parse::<f32>().ok()?.clamp(1.0, 1000.0);
+        }
+        if let Some(f) = parts.get(1).map(|f| f.trim()).filter(|f| !f.is_empty()) {
+            next.font = f.to_string();
+        }
+        if let Some(st) = parts.get(2).map(|s| s.trim()) {
+            if !st.chars().all(|c| matches!(c, 'B' | 'I')) {
+                return None;
+            }
+            next.bold = st.contains('B');
+            next.italic = st.contains('I');
+        }
+        return Some(next);
+    }
+    // 表示速度・待機・消去・位置: 書式は変えず、文字としても出さない
+    let mut chars = tag.chars();
+    let first = chars.next()?;
+    let args = chars.as_str();
+    let numeric = !args.is_empty() || first == 'c';
+    if matches!(first, 'r' | 'w' | 'c' | 'p') && numeric && args.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '+' | '-' | '*')) {
+        return Some(next);
+    }
+    None
+}
+
+/// 文字色の絵の下に装飾の絵を重ねる(ストレートアルファ)。透明部分の色は `fill` で埋めて、縁の黒ずみを防ぐ
+fn compose(front: &[u8], back: Option<&[u8]>, fill: Color) -> Vec<u8> {
+    let mut out = Vec::with_capacity(front.len());
+    for (i, f) in front.chunks(4).enumerate() {
+        let a1 = f[3] as f32 / 255.0;
+        let (rgb, a) = match back {
+            Some(b) => {
+                let b = &b[i * 4..i * 4 + 4];
+                let a2 = b[3] as f32 / 255.0 * (1.0 - a1);
+                let a = a1 + a2;
+                if a <= 0.0 {
+                    ([fill.r, fill.g, fill.b], 0.0)
+                } else {
+                    let mix = |k: usize| ((f[k] as f32 * a1 + b[k] as f32 * a2) / a).round() as u8;
+                    ([mix(0), mix(1), mix(2)], a)
+                }
+            }
+            None if a1 > 0.0 => ([f[0], f[1], f[2]], a1),
+            None => ([fill.r, fill.g, fill.b], 0.0),
+        };
+        out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], (a * 255.0).round() as u8]);
+    }
+    out
 }
 
 /// 縦書きで向きの変わる記号を、縦書き用の文字(Unicode の縦書き形)に置き換える
@@ -261,39 +431,46 @@ fn vertical_form(c: char) -> char {
     }
 }
 
-fn shift(mask: &[u8], w: u32, h: u32, dx: i32, dy: i32) -> Vec<u8> {
-    let mut out = vec![0u8; mask.len()];
+fn shift_rgba(img: &[u8], w: u32, h: u32, dx: i32, dy: i32) -> Vec<u8> {
+    let mut out = vec![0u8; img.len()];
     for y in 0..h as i32 {
         for x in 0..w as i32 {
             let (sx, sy) = (x - dx, y - dy);
             if sx >= 0 && sy >= 0 && sx < w as i32 && sy < h as i32 {
-                out[(y as u32 * w + x as u32) as usize] = mask[(sy as u32 * w + sx as u32) as usize];
+                let (d, s) = (((y as u32 * w + x as u32) * 4) as usize, ((sy as u32 * w + sx as u32) * 4) as usize);
+                out[d..d + 4].copy_from_slice(&img[s..s + 4]);
             }
         }
     }
     out
 }
 
-/// 円形の範囲で最大値を取る(縁取り用)
-fn dilate(mask: &[u8], w: u32, h: u32, r: i32) -> Vec<u8> {
+/// 円形の範囲で、最も不透明な画素の色とアルファを取る(縁取り用)
+fn dilate_rgba(img: &[u8], w: u32, h: u32, r: i32) -> Vec<u8> {
     let offsets: Vec<(i32, i32)> = (-r..=r)
         .flat_map(|dy| (-r..=r).map(move |dx| (dx, dy)))
         .filter(|(dx, dy)| dx * dx + dy * dy <= r * r + r)
         .collect();
-    let mut out = vec![0u8; mask.len()];
+    let mut out = vec![0u8; img.len()];
     for y in 0..h as i32 {
         for x in 0..w as i32 {
-            let mut m = 0u8;
+            let mut best: Option<usize> = None;
             for &(dx, dy) in &offsets {
                 let (sx, sy) = (x + dx, y + dy);
                 if sx >= 0 && sy >= 0 && sx < w as i32 && sy < h as i32 {
-                    m = m.max(mask[(sy as u32 * w + sx as u32) as usize]);
-                    if m == 255 {
-                        break;
+                    let s = ((sy as u32 * w + sx as u32) * 4) as usize;
+                    if img[s + 3] > best.map_or(0, |b| img[b + 3]) {
+                        best = Some(s);
+                        if img[s + 3] == 255 {
+                            break;
+                        }
                     }
                 }
             }
-            out[(y as u32 * w + x as u32) as usize] = m;
+            if let Some(s) = best {
+                let d = ((y as u32 * w + x as u32) * 4) as usize;
+                out[d..d + 4].copy_from_slice(&img[s..s + 4]);
+            }
         }
     }
     out
@@ -451,6 +628,63 @@ mod tests {
         }
         // 縦書きにも装飾がかかる
         assert!(red(&r.render(&style(9, 3, "あい")).unwrap()));
+    }
+
+    fn plain(text: &str) -> TextStyle {
+        TextStyle {
+            text: text.into(),
+            size: 40.0,
+            font: "F".into(),
+            color: Color::WHITE,
+            color2: Color::default(),
+            decoration: 0,
+            bold: false,
+            italic: false,
+            align: 0,
+            spacing_x: 0.0,
+            spacing_y: 0.0,
+        }
+    }
+
+    #[test]
+    fn control_tags() {
+        let red = Color { r: 255, g: 0, b: 0 };
+        let blue = Color { r: 0, g: 0, b: 255 };
+        let sp = parse_spans(&plain("あ<#ff0000>い<s120>う<#>え<s>お"));
+        let summary: Vec<(&str, f32, Color)> = sp.iter().map(|s| (s.text.as_str(), s.size, s.color)).collect();
+        assert_eq!(
+            summary,
+            vec![("あ", 40.0, Color::WHITE), ("い", 40.0, red), ("う", 120.0, red), ("え", 120.0, Color::WHITE), ("お", 40.0, Color::WHITE)]
+        );
+        // 装飾色・フォント・太字斜体
+        let sp = parse_spans(&plain("<#ff0000,0000ff><s,Noto Sans,BI>x<s60,G>y"));
+        assert_eq!((sp[0].color, sp[0].color2, sp[0].size, sp[0].font.as_str(), sp[0].bold, sp[0].italic), (red, blue, 40.0, "Noto Sans", true, true));
+        assert_eq!((sp[1].size, sp[1].font.as_str(), sp[1].bold), (60.0, "G", true));
+        // 未対応の制御文字は消え、制御文字でないものはそのまま
+        let text: String = parse_spans(&plain("a<r10>b<w5>c<c>d<p+10,-5>e <b>f<#zz>g<s1x>h<")).iter().map(|s| s.text.clone()).collect();
+        assert_eq!(text, "abcde <b>f<#zz>g<s1x>h<");
+        // 制御文字だけのテキストは描かない
+        let mut r = TextRasterizer::new();
+        assert!(r.render(&plain("<#ff0000><s80>")).is_none());
+
+        // 描画: 赤い部分と白い部分があり、大きい文字の分だけ背が高くなる
+        let small = r.render(&plain("あい")).unwrap();
+        let img = r.render(&plain("あ<#ff0000>い")).unwrap();
+        let has = |img: &RasterImage, c: [u8; 3]| img.rgba.chunks(4).any(|p| p[3] > 200 && p[..3] == c);
+        assert!(has(&img, [255, 255, 255]) && has(&img, [255, 0, 0]));
+        let big = r.render(&plain("あ<s120>い")).unwrap();
+        assert!(big.height as f32 > small.height as f32 * 2.0, "{} vs {}", big.height, small.height);
+        // 縁取りの色も範囲ごとに変わる
+        let mut st = plain("あ<#ffffff,0000ff>い");
+        st.decoration = 3;
+        st.color2 = red;
+        let img = r.render(&st).unwrap();
+        assert!(has(&img, [255, 0, 0]) && has(&img, [0, 0, 255]));
+        // 縦書きでも効く
+        let mut st = plain("あ<#ff0000>い<s100>う");
+        st.align = 9;
+        let img = r.render(&st).unwrap();
+        assert!(has(&img, [255, 0, 0]) && img.height > img.width);
     }
 
     #[test]
