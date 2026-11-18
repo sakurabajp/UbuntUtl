@@ -15,6 +15,14 @@ pub enum Effect {
     Blur { radius: f32, aspect: f32, glow: f32, fixed_size: bool },
     /// `color` はリニア RGB
     Outline { size: f32, soft: f32, color: [f32; 3] },
+    /// `color` はリニア RGB、`density` は 0〜1
+    Shadow { dx: f32, dy: f32, density: f32, spread: f32, color: [f32; 3] },
+    /// `threshold` は輝度 0〜1、`strength` は加える明るさの倍率
+    Glow { strength: f32, spread: f32, threshold: f32 },
+    Mosaic { size: f32 },
+    /// `color` はガンマ空間の RGB、`strength` は 0〜1
+    Mono { strength: f32, color: [f32; 3], keep_luma: bool },
+    Invert { vertical: bool, horizontal: bool, luma: bool, hue: bool, alpha: bool },
 }
 
 impl Effect {
@@ -40,6 +48,15 @@ impl Effect {
                 let p = (size.max(0.0) + soft.max(0.0)).ceil() as u32 + 1;
                 (p, p)
             }
+            Effect::Shadow { dx, dy, spread, .. } => {
+                let s = spread.max(0.0);
+                ((dx.abs() + s).ceil() as u32, (dy.abs() + s).ceil() as u32)
+            }
+            Effect::Glow { spread, .. } => {
+                let s = spread.max(0.0).ceil() as u32;
+                (s, s)
+            }
+            Effect::Mosaic { .. } | Effect::Mono { .. } | Effect::Invert { .. } => (0, 0),
         }
     }
 }
@@ -56,6 +73,12 @@ pub(crate) enum FxKind {
     Seed,
     Jfa,
     Outline,
+    Shadow,
+    Threshold,
+    AddGlow,
+    Mosaic,
+    Mono,
+    Invert,
 }
 
 pub(crate) struct FxPass {
@@ -183,6 +206,12 @@ impl FxPipelines {
             (FxKind::Seed, make("fs_seed", SEED_FORMAT)),
             (FxKind::Jfa, make("fs_jfa", SEED_FORMAT)),
             (FxKind::Outline, make("fs_outline", WORK_FORMAT)),
+            (FxKind::Shadow, make("fs_shadow", WORK_FORMAT)),
+            (FxKind::Threshold, make("fs_threshold", WORK_FORMAT)),
+            (FxKind::AddGlow, make("fs_add_glow", WORK_FORMAT)),
+            (FxKind::Mosaic, make("fs_mosaic", WORK_FORMAT)),
+            (FxKind::Mono, make("fs_mono", WORK_FORMAT)),
+            (FxKind::Invert, make("fs_invert", WORK_FORMAT)),
         ];
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("utl-fx"),
@@ -264,6 +293,40 @@ impl FxPipelines {
                         std::mem::swap(&mut cur, &mut next);
                     }
                 }
+                Effect::Shadow { dx, dy, density, spread, color } => {
+                    // 元画像を残したまま、ぼかした写しを作って影にする
+                    let (a, b) = (Self::target(device, w, h, WORK_FORMAT), Self::target(device, w, h, WORK_FORMAT));
+                    Self::blur2(plan, &cur, &a, &b, spread, 0.0);
+                    let u = plan.uniform(vec16([dx, dy, density, 0.0], [color[0], color[1], color[2], 1.0]));
+                    plan.passes.push(FxPass { kind: FxKind::Shadow, t0: view(&b), t1: view(&cur), target: view(&next), uniform: u });
+                    std::mem::swap(&mut cur, &mut next);
+                }
+                Effect::Glow { strength, spread, threshold } => {
+                    let (a, b) = (Self::target(device, w, h, WORK_FORMAT), Self::target(device, w, h, WORK_FORMAT));
+                    let u = plan.uniform(vec16([threshold, 0.0, 0.0, 0.0], [0.0; 4]));
+                    plan.passes.push(FxPass { kind: FxKind::Threshold, t0: view(&cur), t1: view(&cur), target: view(&a), uniform: u });
+                    let c = Self::target(device, w, h, WORK_FORMAT);
+                    Self::blur2(plan, &a, &b, &c, spread, 0.0);
+                    let u = plan.uniform(vec16([strength, 0.0, 0.0, 0.0], [0.0; 4]));
+                    plan.passes.push(FxPass { kind: FxKind::AddGlow, t0: view(&c), t1: view(&cur), target: view(&next), uniform: u });
+                    std::mem::swap(&mut cur, &mut next);
+                }
+                Effect::Mosaic { size } => {
+                    let u = plan.uniform(vec16([size, 0.0, 0.0, 0.0], [0.0; 4]));
+                    plan.passes.push(FxPass { kind: FxKind::Mosaic, t0: view(&cur), t1: view(&cur), target: view(&next), uniform: u });
+                    std::mem::swap(&mut cur, &mut next);
+                }
+                Effect::Mono { strength, color, keep_luma } => {
+                    let u = plan.uniform(vec16([strength, f32::from(u8::from(keep_luma)), 0.0, 0.0], [color[0], color[1], color[2], 1.0]));
+                    plan.passes.push(FxPass { kind: FxKind::Mono, t0: view(&cur), t1: view(&cur), target: view(&next), uniform: u });
+                    std::mem::swap(&mut cur, &mut next);
+                }
+                Effect::Invert { vertical, horizontal, luma, hue, alpha } => {
+                    let f = |b: bool| f32::from(u8::from(b));
+                    let u = plan.uniform(vec16([f(vertical), f(horizontal), f(luma), f(hue)], [f(alpha), 0.0, 0.0, 0.0]));
+                    plan.passes.push(FxPass { kind: FxKind::Invert, t0: view(&cur), t1: view(&cur), target: view(&next), uniform: u });
+                    std::mem::swap(&mut cur, &mut next);
+                }
                 Effect::Outline { size, soft, color } => {
                     let a = Self::target(device, w, h, SEED_FORMAT);
                     let b = Self::target(device, w, h, SEED_FORMAT);
@@ -286,6 +349,16 @@ impl FxPipelines {
             }
         }
         FxOutput { texture: cur, width: w, height: h, pad: (px, py) }
+    }
+
+    /// `src` を縦横にぼかして `dst` に書く(`tmp` は作業用)
+    fn blur2(plan: &mut FxPlan, src: &wgpu::Texture, tmp: &wgpu::Texture, dst: &wgpu::Texture, radius: f32, glow: f32) {
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let step = (radius / 32.0).max(1.0);
+        let u = plan.uniform(vec16([1.0, 0.0, radius, step], [0.0; 4]));
+        plan.passes.push(FxPass { kind: FxKind::Blur, t0: view(src), t1: view(src), target: view(tmp), uniform: u });
+        let u = plan.uniform(vec16([0.0, 1.0, radius, step], [glow, 0.0, 0.0, 0.0]));
+        plan.passes.push(FxPass { kind: FxKind::Blur, t0: view(tmp), t1: view(tmp), target: view(dst), uniform: u });
     }
 
     /// 予定したパスを GPU に転送・記録する

@@ -94,6 +94,61 @@ fn effects_of(v: &VisibleObject) -> Vec<Effect> {
                     });
                 }
             }
+            "シャドー" => {
+                let c = match f.get("color") {
+                    Some(Value::Color(c)) => *c,
+                    _ => Color::default(),
+                };
+                let density = n("濃さ", 40.0).clamp(0.0, 100.0) / 100.0;
+                if density > 0.0 {
+                    out.push(Effect::Shadow {
+                        dx: n("X", -40.0),
+                        dy: n("Y", 24.0),
+                        density,
+                        spread: n("拡散", 10.0).max(0.0),
+                        color: [srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b)],
+                    });
+                }
+            }
+            "発光" => {
+                let strength = n("強さ", 40.0).max(0.0) / 100.0;
+                if strength > 0.0 {
+                    // 拡散は大きいので半径に換算する(見た目の近似)
+                    out.push(Effect::Glow { strength, spread: n("拡散", 250.0).max(0.0) / 5.0, threshold: n("しきい値", 80.0).clamp(0.0, 100.0) / 100.0 });
+                }
+            }
+            "モザイク" => {
+                let size = n("サイズ", 12.0);
+                if size > 1.0 {
+                    out.push(Effect::Mosaic { size });
+                }
+            }
+            "単色化" => {
+                let c = match f.get("color") {
+                    Some(Value::Color(c)) => *c,
+                    _ => Color::WHITE,
+                };
+                let strength = n("強さ", 100.0).clamp(0.0, 100.0) / 100.0;
+                if strength > 0.0 {
+                    out.push(Effect::Mono {
+                        strength,
+                        color: [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
+                        keep_luma: flag("輝度を保持する"),
+                    });
+                }
+            }
+            "反転" => {
+                let e = Effect::Invert {
+                    vertical: flag("上下反転"),
+                    horizontal: flag("左右反転"),
+                    luma: flag("輝度反転"),
+                    hue: flag("色相反転"),
+                    alpha: flag("透明度反転"),
+                };
+                if e != (Effect::Invert { vertical: false, horizontal: false, luma: false, hue: false, alpha: false }) {
+                    out.push(e);
+                }
+            }
             _ => {}
         }
     }

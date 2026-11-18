@@ -55,6 +55,39 @@ pub fn transform_at(obj: &TimelineObject, frame: Frame) -> Transform {
     }
 }
 
+/// 0〜1 の決定的な擬似乱数(同じ入力なら同じ値。再生・出力で揺れ方が変わらない)
+fn hash01(a: u64, b: u64, c: u64) -> f64 {
+    let mut x = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ c.wrapping_mul(0x1656_67B1_9E37_79F9);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// 「振動」フィルタによる位置のずれ(周期ごとに変わる)
+pub fn vibration_offset(obj: &TimelineObject, frame: Frame) -> (f64, f64, f64) {
+    let mut off = (0.0, 0.0, 0.0);
+    for (fi, f) in obj.filters.iter().enumerate() {
+        if f.name != "振動" {
+            continue;
+        }
+        let n = |key: &str, d: f64| obj.number(f, key, frame as f64).unwrap_or(d);
+        let period = n("周期", 1.0).max(1.0) as u64;
+        let random_strength = !matches!(f.get("ランダムに強さを変える"), Some(crate::Value::Bool(false)));
+        // オブジェクトの位置と何番目のフィルタかを種にする(ID は保存されないので使わない)
+        let seed = obj.start.wrapping_mul(131) ^ (u64::from(obj.layer) << 32) ^ fi as u64;
+        let step = frame.saturating_sub(obj.start) / period;
+        let amount = |axis: u64, amp: f64| {
+            let r = hash01(seed, step, axis) * 2.0 - 1.0;
+            if random_strength { r * amp } else { r.signum() * amp }
+        };
+        off.0 += amount(0, n("X", 10.0));
+        off.1 += amount(1, n("Y", 10.0));
+        off.2 += amount(2, n("Z", 0.0));
+    }
+    off
+}
+
 /// グループ制御の変換を `t` に適用する(位置・拡大率は回転してから平行移動。Z 軸回転のみ 2D で反映)
 fn apply_group(gc: &TimelineObject, frame: Frame, t: Transform) -> Transform {
     let Some(src) = gc.source() else { return t };
@@ -117,6 +150,10 @@ pub fn visible_objects(project: &Project, frame: Frame) -> Vec<VisibleObject<'_>
         .map(|o| {
             // 内側(下のレイヤー)のグループ制御から順に適用する
             let mut transform = transform_at(o, frame);
+            let (vx, vy, vz) = vibration_offset(o, frame);
+            transform.x += vx;
+            transform.y += vy;
+            transform.z += vz;
             for g in groups_for(&controls, o).iter().rev() {
                 transform = apply_group(g, frame, transform);
             }
@@ -164,5 +201,22 @@ mod tests {
         obj(&mut p, ObjectKind::Shape, 3, &[("X", t(10.0))]);
         let t3 = visible_objects(&p, 0)[0].transform;
         assert_eq!((t3.x, t3.scale), (105.0, 0.5));
+    }
+
+    #[test]
+    fn vibration() {
+        let mut p = Project::new(ProjectSettings::default());
+        let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 99);
+        let mut f = crate::Filter::new("振動").unwrap();
+        f.set("周期", Value::Track(Track::fixed(5.0)));
+        o.add_effect(f);
+        p.add(o);
+        let o = &p.objects()[0];
+        // 範囲内に収まり、周期の間は同じ、周期が変わると変わる(決定的)
+        let a = vibration_offset(o, 0);
+        assert!(a.0.abs() <= 10.0 && a.1.abs() <= 10.0 && a.2 == 0.0);
+        assert_eq!(vibration_offset(o, 4), a);
+        assert_ne!(vibration_offset(o, 5), a);
+        assert_eq!(vibration_offset(o, 5), vibration_offset(o, 5));
     }
 }

@@ -12,6 +12,7 @@ Ubuntu で動く、AviUtl 拡張編集風のレイヤー型動画編集ソフト
 cargo run --release                       # 起動
 cargo run --release -- examples/sample.utl  # サンプルを開く
 cargo run --release -- examples/midpoints.utl  # 中間点・縁取り・ぼかしのサンプル
+cargo run --release -- examples/features.utl   # フィルタ効果・クリッピング・合成モード・グループ制御
 cargo test                                # テスト
 ```
 

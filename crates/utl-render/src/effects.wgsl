@@ -164,3 +164,113 @@ fn fs_outline(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let edge = vec4<f32>(p.b.rgb * a, a);
     return orig + edge * (1.0 - orig.a);
 }
+
+// ---- ガンマ空間での色計算の補助 ----
+fn unpremul_gamma(c: vec4<f32>) -> vec3<f32> {
+    if c.a <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    return pow(max(c.rgb / c.a, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+}
+
+fn premul_linear(g: vec3<f32>, a: f32) -> vec4<f32> {
+    return vec4<f32>(pow(clamp(g, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)) * a, a);
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+// ---- シャドー: t0 = ぼかした画像(アルファを使う)、t1 = 元画像 ----
+// p.a = (ずらす x, ずらす y, 濃さ 0〜1)  p.b = 影の色(リニア)
+@fragment
+fn fs_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(t0));
+    let orig = textureLoad(t1, vec2<i32>(pos.xy), 0);
+    let sa = textureSampleLevel(t0, s0, (pos.xy - p.a.xy) / dims, 0.0).a * p.a.z;
+    let shadow = vec4<f32>(p.b.rgb * sa, sa);
+    return orig + shadow * (1.0 - orig.a);
+}
+
+// ---- 発光: 明るい部分だけを取り出す ----
+// p.a.x = しきい値(輝度 0〜1)
+@fragment
+fn fs_threshold(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(t0, vec2<i32>(pos.xy), 0);
+    let l = luma(unpremul_gamma(c));
+    return c * smoothstep(p.a.x, p.a.x + 0.05, l);
+}
+
+// 発光の合成: t1 = 元画像に、t0 = ぼかした光を強さ倍して加える
+// p.a.x = 強さ
+@fragment
+fn fs_add_glow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let q = vec2<i32>(pos.xy);
+    let orig = textureLoad(t1, q, 0);
+    let g = textureLoad(t0, q, 0) * p.a.x;
+    return vec4<f32>(orig.rgb + g.rgb, max(orig.a, min(g.a, 1.0)));
+}
+
+// ---- モザイク: ブロック内を 4x4 点の平均で塗る ----
+// p.a.x = ブロックの大きさ(px)
+@fragment
+fn fs_mosaic(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(t0));
+    let size = max(p.a.x, 1.0);
+    let origin = floor(pos.xy / size) * size;
+    var sum = vec4<f32>(0.0);
+    for (var y = 0; y < 4; y = y + 1) {
+        for (var x = 0; x < 4; x = x + 1) {
+            let o = origin + (vec2<f32>(f32(x), f32(y)) + 0.5) * size / 4.0;
+            sum = sum + textureSampleLevel(t0, s0, o / dims, 0.0);
+        }
+    }
+    return sum / 16.0;
+}
+
+// ---- 単色化 ----
+// p.a = (強さ 0〜1, 輝度を保持する 1/0)  p.b = 色(ガンマ空間)
+@fragment
+fn fs_mono(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(t0, vec2<i32>(pos.xy), 0);
+    if c.a <= 0.0 {
+        return c;
+    }
+    let g = unpremul_gamma(c);
+    var mono = p.b.rgb;
+    if p.a.y > 0.5 {
+        // 色の明るさを元の輝度に合わせる
+        mono = p.b.rgb * (luma(g) / max(luma(p.b.rgb), 1e-3));
+    }
+    return premul_linear(mix(g, mono, p.a.x), c.a);
+}
+
+// ---- 反転 ----
+// p.a = (上下, 左右, 輝度, 色相)  p.b.x = 透明度  (各 1/0)
+@fragment
+fn fs_invert(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(t0));
+    var q = vec2<i32>(pos.xy);
+    if p.a.x > 0.5 {
+        q.y = dims.y - 1 - q.y;
+    }
+    if p.a.y > 0.5 {
+        q.x = dims.x - 1 - q.x;
+    }
+    let c = textureLoad(t0, q, 0);
+    var a = c.a;
+    var g = unpremul_gamma(c);
+    if p.a.z > 0.5 {
+        // 色相を保ったまま明るさを反転
+        g = g + vec3<f32>(1.0 - 2.0 * luma(g));
+    }
+    if p.a.w > 0.5 {
+        // 色相を 180° 回す(灰色軸に対して点対称)
+        let m = (max(g.r, max(g.g, g.b)) + min(g.r, min(g.g, g.b)));
+        g = vec3<f32>(m) - g;
+    }
+    if p.b.x > 0.5 {
+        a = 1.0 - a;
+    }
+    return premul_linear(g, a);
+}

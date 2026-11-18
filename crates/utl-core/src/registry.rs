@@ -273,6 +273,59 @@ static FILTERS: &[FilterDef] = &[
             path("file"),
         ],
     },
+    // 以下のフィルタのパラメータ名・既定値は AviUtl の記憶に基づく(未検証。docs/DESIGN.md 参照)
+    FilterDef {
+        name: "シャドー",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[
+            tr("X", 0, -500.0, 500.0, "-40"),
+            tr("Y", 0, -500.0, 500.0, "24"),
+            tr("濃さ", 1, 0.0, 100.0, "40.0"),
+            tr("拡散", 0, 0.0, 200.0, "10"),
+            flag("影を別オブジェクトで描画", "0"),
+            color("color", "000000"),
+            path("file"),
+        ],
+    },
+    FilterDef {
+        name: "発光",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[
+            tr("強さ", 1, 0.0, 500.0, "40.0"),
+            tr("拡散", 0, 0.0, 500.0, "250"),
+            tr("しきい値", 1, 0.0, 100.0, "80.0"),
+            tr("拡散速度", 0, 0.0, 60.0, "0"),
+            flag("サイズ固定", "0"),
+        ],
+    },
+    FilterDef { name: "モザイク", role: FilterRole::Effect, audio: false, params: &[tr("サイズ", 0, 1.0, 1000.0, "12"), flag("タイル風", "0")] },
+    FilterDef {
+        name: "単色化",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[tr("強さ", 1, 0.0, 100.0, "100.0"), flag("輝度を保持する", "1"), color("color", "ffffff")],
+    },
+    FilterDef {
+        name: "反転",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[flag("上下反転", "0"), flag("左右反転", "0"), flag("輝度反転", "0"), flag("色相反転", "0"), flag("透明度反転", "0")],
+    },
+    FilterDef {
+        name: "振動",
+        role: FilterRole::Effect,
+        audio: false,
+        params: &[
+            tr("X", 0, 0.0, 1000.0, "10"),
+            tr("Y", 0, 0.0, 1000.0, "10"),
+            tr("Z", 0, 0.0, 1000.0, "0"),
+            tr("周期", 0, 1.0, 100.0, "1"),
+            flag("ランダムに強さを変える", "1"),
+            flag("複雑に振動", "0"),
+        ],
+    },
 ];
 
 /// 全組み込みフィルタ定義。

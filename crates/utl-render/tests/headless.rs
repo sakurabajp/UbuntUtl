@@ -272,3 +272,38 @@ fn backdrop_blend_modes() {
     let px = render_pixels(&p).unwrap();
     assert_eq!(&px[0..3], &[255, 255, 255]);
 }
+
+#[test]
+fn more_effects() {
+    let _gpu = serial();
+    let t = |v: f64| Value::Track(utl_core::Track::fixed(v));
+    let b = Value::Bool;
+    let col = |h: &str| Value::Color(Color::parse_hex(h).unwrap());
+
+    // シャドー: 四角(x=60..100)の右 20px に赤い影
+    let Some(img) = render_effect(2, "ffffff", "シャドー", &[("X", t(20.0)), ("Y", t(0.0)), ("濃さ", t(100.0)), ("拡散", t(0.0)), ("color", col("ff0000"))]) else { return };
+    assert_eq!(px(&img, 85, 80), [255, 255, 255], "本体は影の上");
+    assert!(px(&img, 110, 80)[0] > 240 && px(&img, 110, 80)[1] < 10, "影 {:?}", px(&img, 110, 80));
+    assert!(px(&img, 55, 80)[0] < 5, "左側に影は無い");
+
+    // モザイク: 円の外接四角の角も、ブロック平均で色が付く
+    let img = render_effect(1, "ff0000", "モザイク", &[("サイズ", t(20.0))]).unwrap();
+    assert!(px(&img, 61, 61)[0] > 20, "角のブロック {:?}", px(&img, 61, 61));
+    let plain = render_effect(1, "ff0000", "反転", &[]).unwrap();
+    assert!(px(&plain, 61, 61)[0] < 5, "モザイク無しなら角は黒");
+
+    // 単色化: 赤 → 緑
+    let img = render_effect(2, "ff0000", "単色化", &[("強さ", t(100.0)), ("輝度を保持する", b(false)), ("color", col("00ff00"))]).unwrap();
+    assert_eq!(px(&img, 80, 80), [0, 255, 0]);
+
+    // 反転: 輝度反転で赤が明るいピンクに、透明度反転で四角が消える
+    let img = render_effect(2, "ff0000", "反転", &[("輝度反転", b(true))]).unwrap();
+    let c = px(&img, 80, 80);
+    assert!(c[0] > 240 && c[1] > 60 && c[1] < 140 && c[1] == c[2], "輝度反転 {c:?}");
+    let img = render_effect(2, "ff0000", "反転", &[("透明度反転", b(true))]).unwrap();
+    assert!(px(&img, 80, 80).iter().all(|&v| v < 5));
+
+    // 発光: 円の外側にも光がにじむ
+    let img = render_effect(1, "ffffff", "発光", &[("強さ", t(100.0)), ("拡散", t(50.0)), ("しきい値", t(50.0))]).unwrap();
+    assert!(px(&img, 105, 80)[0] > 10, "発光 {:?}", px(&img, 105, 80));
+}
