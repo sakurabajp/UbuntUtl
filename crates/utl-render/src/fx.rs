@@ -26,6 +26,23 @@ pub enum Effect {
 }
 
 impl Effect {
+    /// ピクセル単位の大きさ(ぼかし半径・縁の太さ・影のずれなど)を `k` 倍した効果
+    pub(crate) fn scaled(self, k: f32) -> Effect {
+        if k == 1.0 {
+            return self;
+        }
+        match self {
+            Effect::Blur { radius, aspect, glow, fixed_size } => Effect::Blur { radius: radius * k, aspect, glow, fixed_size },
+            Effect::Outline { size, soft, color } => Effect::Outline { size: size * k, soft: soft * k, color },
+            Effect::Shadow { dx, dy, density, spread, color } => {
+                Effect::Shadow { dx: dx * k, dy: dy * k, density, spread: spread * k, color }
+            }
+            Effect::Glow { strength, spread, threshold } => Effect::Glow { strength, spread: spread * k, threshold },
+            Effect::Mosaic { size } => Effect::Mosaic { size: (size * k).max(1.0) },
+            e @ (Effect::Color { .. } | Effect::Mono { .. } | Effect::Invert { .. }) => e,
+        }
+    }
+
     /// 横・縦の半径(ぼかし)。縦横比が正なら横、負なら縦を縮める
     fn blur_radii(radius: f32, aspect: f32) -> (f32, f32) {
         let a = (aspect / 100.0).clamp(-1.0, 1.0);

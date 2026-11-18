@@ -307,3 +307,51 @@ fn more_effects() {
     let img = render_effect(1, "ffffff", "発光", &[("強さ", t(100.0)), ("拡散", t(50.0)), ("しきい値", t(50.0))]).unwrap();
     assert!(px(&img, 105, 80)[0] > 10, "発光 {:?}", px(&img, 105, 80));
 }
+
+/// プロキシ(縮小版)から読んだフレームも、元の大きさで描かれること
+#[test]
+fn proxy_drawn_at_original_size() {
+    let _gpu = serial();
+    let Some((device, queue)) = gpu() else { return };
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let clip = dir.join("utl_render_proxy_src.mp4");
+    // 左半分が赤、右半分が青の 128x72
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i",
+            "color=c=black:s=128x72:r=30:d=1,format=rgb24,geq=r='if(lt(X,64),255,0)':g=0:b='if(lt(X,64),0,255)'",
+            "-c:v", "libx264", "-pix_fmt", "yuv444p", "-qp", "0"])
+        .arg(&clip)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return;
+    }
+    let proxy = dir.join("utl_render_proxy.mp4");
+    utl_media::proxy::create_proxy(&clip, &proxy, 36, &mut |_| true).unwrap();
+
+    let mut p = Project::new(ProjectSettings { width: 128, height: 72, ..Default::default() });
+    let mut o = TimelineObject::new(ObjectKind::Video, 0, 0, 20);
+    o.source_mut().unwrap().set("file", Value::Path(clip.to_string_lossy().into_owned()));
+    p.add(o);
+
+    let media = FrameServer::new(utl_media::default_backend());
+    media.set_proxy(&clip, Some(proxy));
+    let mut comp = Compositor::new(device, queue);
+    for _ in 0..300 {
+        let report = comp.render(&p, 5, &media);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        if !report.waiting && media.is_idle() {
+            let img = comp.read_output();
+            let left = px(&img, 4, 36);
+            let right = px(&img, 123, 36);
+            assert!(left[0] > 200 && left[2] < 60, "左端 {left:?}");
+            assert!(right[2] > 200 && right[0] < 60, "右端 {right:?}");
+            // 選択枠も元の大きさ
+            let b = report.bounds[0].1;
+            assert!((b[0][0] - 0.0).abs() < 0.5 && (b[2][0] - 128.0).abs() < 0.5, "{b:?}");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("デコードが完了しませんでした");
+}

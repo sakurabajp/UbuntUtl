@@ -274,6 +274,8 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
                         } else {
                             let pivot = [f.width as f32 / 2.0, f.height as f32 / 2.0];
                             comp.upload_image(slot, f.id, f.width, f.height, &f.rgba, pivot);
+                            // プロキシなど、縮小されたフレームは元の大きさで描く
+                            comp.textures.get_mut(&slot).unwrap().scale = f.display.0 as f32 / f.width.max(1) as f32;
                         }
                         true
                     }
@@ -291,14 +293,19 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
         let Some(tex) = comp.textures.get(&slot) else { continue };
 
         // フィルタ効果(背景には適用しない)
-        let effects = if background { Vec::new() } else { effects_of(&v) };
+        // 縮小されたテクスチャでは、ピクセル単位の効果の大きさも同じ比率で縮める
+        let k = tex.scale;
+        let effects: Vec<Effect> =
+            if background { Vec::new() } else { effects_of(&v).into_iter().map(|e| e.scaled(1.0 / k)).collect() };
         let (img_w, img_h, pivot, premul) = if effects.is_empty() {
-            (tex.width as f32, tex.height as f32, tex.pivot, false)
+            (tex.width as f32 * k, tex.height as f32 * k, [tex.pivot[0] * k, tex.pivot[1] * k], false)
         } else {
             let key = hash_of((tex.content, format!("{effects:?}")));
             let pivot = tex.pivot;
             match comp.ensure_fx(slot, key, &effects) {
-                Some((w, h, (px, py))) => (w as f32, h as f32, [pivot[0] + px as f32, pivot[1] + py as f32], true),
+                Some((w, h, (px, py))) => {
+                    (w as f32 * k, h as f32 * k, [(pivot[0] + px as f32) * k, (pivot[1] + py as f32) * k], true)
+                }
                 None => continue,
             }
         };

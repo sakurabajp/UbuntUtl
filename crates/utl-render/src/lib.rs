@@ -123,6 +123,8 @@ struct CachedTexture {
     width: u32,
     height: u32,
     pivot: [f32; 2],
+    /// テクスチャ 1 ピクセルが表す大きさ(通常 1。プロキシなど縮小した画像では 1 より大きい)
+    scale: f32,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     last_used: u64,
@@ -510,13 +512,14 @@ impl Compositor {
             });
             self.textures.insert(
                 slot,
-                CachedTexture { content, width, height, pivot, texture, bind_group, last_used: self.generation, fx: None },
+                CachedTexture { content, width, height, pivot, scale: 1.0, texture, bind_group, last_used: self.generation, fx: None },
             );
         }
         let t = self.textures.get_mut(&slot).unwrap();
         t.content = content;
         t.fx = None;
         t.pivot = pivot;
+        t.scale = 1.0;
         t.last_used = self.generation;
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {

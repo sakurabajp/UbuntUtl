@@ -176,22 +176,24 @@ struct Decoded {
 }
 
 pub struct FfmpegVideo {
-    ictx: ff::format::context::Input,
+    pub(crate) ictx: ff::format::context::Input,
     stream_index: usize,
     decoder: ff::decoder::Video,
-    time_base: f64,
+    pub(crate) time_base: f64,
+    /// ストリームのタイムベース(time_base の元の分数)
+    pub(crate) stream_tb: ff::Rational,
     /// 1 フレームの長さ(秒)
-    frame_dur: f64,
+    pub(crate) frame_dur: f64,
     scaler: Option<Scaler>,
     /// 最後に返したフレーム
     last: Option<Decoded>,
     /// デコーダが最後に出力したフレームの時刻(返していないものも含む)
-    cursor: Option<f64>,
+    pub(crate) cursor: Option<f64>,
     eof: bool,
 }
 
 impl FfmpegVideo {
-    fn open(path: &Path) -> Result<Self, MediaError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, MediaError> {
         let ictx = open_input(path)?;
         let stream = ictx
             .streams()
@@ -214,6 +216,7 @@ impl FfmpegVideo {
             stream_index,
             decoder,
             time_base,
+            stream_tb: tb,
             frame_dur,
             scaler: None,
             last: None,
@@ -233,7 +236,7 @@ impl FfmpegVideo {
     }
 
     /// 次のフレームをデコードする(変換はしない)。終端なら None
-    fn next_raw(&mut self) -> Result<Option<ff::frame::Video>, MediaError> {
+    pub(crate) fn next_raw(&mut self) -> Result<Option<ff::frame::Video>, MediaError> {
         let mut frame = ff::frame::Video::empty();
         loop {
             if self.decoder.receive_frame(&mut frame).is_ok() {
@@ -300,7 +303,7 @@ impl FfmpegVideo {
 
 /// YUV フレームの色空間(swscale の係数番号)と、リミテッドレンジかどうか。
 /// 指定が無い場合は、HD 以上なら BT.709、それ未満なら BT.601 とみなす(一般的な慣習)
-fn yuv_colorspace(frame: &ff::frame::Video) -> (i32, bool) {
+pub(crate) fn yuv_colorspace(frame: &ff::frame::Video) -> (i32, bool) {
     use ff::color::{Range, Space};
     let coef = match frame.color_space() {
         Space::BT709 => ff::ffi::SWS_CS_ITU709,

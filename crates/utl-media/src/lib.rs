@@ -10,6 +10,8 @@
 mod encode;
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg;
+#[cfg(feature = "ffmpeg")]
+pub mod proxy;
 mod server;
 
 #[cfg(feature = "ffmpeg")]
@@ -72,13 +74,15 @@ pub struct VideoFrame {
     pub height: u32,
     /// フレームの表示時刻(秒)
     pub time: f64,
+    /// 描画するときの大きさ(元素材のピクセル数)。プロキシから読んだフレームでは width/height より大きい
+    pub display: (u32, u32),
     pub rgba: Arc<[u8]>,
 }
 
 impl VideoFrame {
     pub fn new(width: u32, height: u32, time: f64, rgba: Vec<u8>) -> Self {
         debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
-        Self { id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed), width, height, time, rgba: rgba.into() }
+        Self { id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed), width, height, time, display: (width, height), rgba: rgba.into() }
     }
 
     pub fn byte_size(&self) -> usize {
