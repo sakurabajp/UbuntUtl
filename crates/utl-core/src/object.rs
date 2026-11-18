@@ -3,7 +3,7 @@
 use crate::filter::Filter;
 use crate::registry::{self, FilterRole};
 use crate::time::Frame;
-use crate::value::{Motion, Track, Value};
+use crate::value::{Motion, Track, TrackPos, Value};
 
 /// プロジェクト内で一意なオブジェクト ID(保存はされない。読込時に振り直す)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -254,20 +254,39 @@ impl TimelineObject {
         segment_of(&self.boundaries(), frame)
     }
 
+    /// フレーム `frame`(タイムライン上)でトラックを評価する位置。`salt` はランダム移動の種
+    pub fn track_pos(&self, frame: f64, salt: u64) -> TrackPos {
+        let bounds = self.boundaries();
+        let (seg, t) = segment_of(&bounds, frame);
+        let len = (self.end - self.start) as f64;
+        TrackPos {
+            seg,
+            t,
+            whole: if len > 0.0 { ((frame - self.start as f64) / len).clamp(0.0, 1.0) } else { 0.0 },
+            frame: frame - self.start as f64,
+            seg_frame: (bounds[seg] - self.start) as f64,
+            salt,
+        }
+    }
+
     /// 値をフレーム `frame` で評価する(トラックは区間に応じて補間)
     pub fn eval(&self, value: &Value, frame: f64) -> Option<f64> {
+        self.eval_salted(value, frame, 0)
+    }
+
+    fn eval_salted(&self, value: &Value, frame: f64, salt: u64) -> Option<f64> {
         match value {
-            Value::Track(t) => {
-                let (seg, u) = self.segment_at(frame);
-                Some(t.value_in_segment(seg, u))
-            }
+            Value::Track(t) => Some(t.value(&self.track_pos(frame, salt))),
             other => other.as_f64(),
         }
     }
 
     /// フィルタ `filter` のパラメータ `key` をフレーム `frame` で評価する
     pub fn number(&self, filter: &Filter, key: &str, frame: f64) -> Option<f64> {
-        self.eval(filter.get(key)?, frame)
+        // ランダム移動が X・Y などで同じ動きにならないよう、パラメータ名とオブジェクトの位置を種にする
+        let salt = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+            ^ self.start.wrapping_mul(0x9E37_79B9) ^ u64::from(self.layer);
+        self.eval_salted(filter.get(key)?, frame, salt)
     }
 
     fn tracks_mut(&mut self) -> impl Iterator<Item = &mut Track> {

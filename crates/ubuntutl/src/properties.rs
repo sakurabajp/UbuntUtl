@@ -202,7 +202,7 @@ fn track_widget(ui: &mut egui::Ui, t: &mut Track, seg: usize, decimals: u8, min:
             .width(90.0)
             .selected_text(t.motion.label())
             .show_ui(ui, |ui| {
-                for m in [Motion::Fixed, Motion::Linear, Motion::Curve, Motion::Instant] {
+                for m in Motion::SELECTABLE {
                     let label = m.label().to_string();
                     ui.selectable_value(&mut t.motion, m, label);
                 }
@@ -217,9 +217,36 @@ fn track_widget(ui: &mut egui::Ui, t: &mut Track, seg: usize, decimals: u8, min:
             ui.label("→");
             ui.add(DragValue::new(t.point_mut(seg + 1)).range(min..=max).fixed_decimals(decimals as usize).speed(speed));
         } else {
+            t.accel = false;
+            t.decel = false;
+            t.setting = None;
             let v = t.start;
             t.end = v;
             t.mids.iter_mut().for_each(|m| *m = v);
         }
     });
+    // 移動方法ごとの追加の指定
+    if t.motion.supports_ease() || t.motion.uses_setting() {
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            if t.motion.supports_ease() {
+                ui.checkbox(&mut t.accel, "加速").on_hover_text("ゆっくり動き出す");
+                ui.checkbox(&mut t.decel, "減速").on_hover_text("ゆっくり止まる");
+            }
+            if t.motion.uses_setting() {
+                let (label, default, hint) = match t.motion {
+                    Motion::Random => ("間隔", 1, "値が変わる間隔(フレーム)"),
+                    _ => ("周期", 30, "往復にかかるフレーム数"),
+                };
+                let mut v = t.setting.unwrap_or(default);
+                ui.label(label);
+                ui.add(DragValue::new(&mut v).range(1..=100_000).suffix(" F")).on_hover_text(hint);
+                t.setting = Some(v);
+            }
+        });
+    } else if !t.motion.uses_setting() && !matches!(t.motion, Motion::Script(_) | Motion::Other(_)) {
+        t.accel = false;
+        t.decel = false;
+        t.setting = None;
+    }
 }
