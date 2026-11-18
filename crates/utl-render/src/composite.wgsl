@@ -1,17 +1,11 @@
 // オブジェクトをキャンバス(Rgba16Float, リニア, 乗算済みアルファ)へ描き込むシェーダ。
 
 struct Draw {
-    canvas: vec2<f32>,  // キャンバスサイズ(px)
-    pos: vec2<f32>,     // 基準点のキャンバス座標(左上原点, px)
-    size: vec2<f32>,    // 拡大後の画像サイズ(px)
-    pivot: vec2<f32>,   // 拡大後の画像内の基準点(px)
-    rot: vec2<f32>,     // (cos, sin)
+    matrix: mat4x4<f32>, // 画像の (u, v, 0, 1) → クリップ座標(遠近を含む)
     opacity: f32,
-    clip: f32,          // 1 = マスク(上のオブジェクト)の形で切り抜く
-    mode: f32,          // 下地を読む合成モード(.exo の blend 値)
+    clip: f32,           // 1 = マスク(上のオブジェクト)の形で切り抜く
+    mode: f32,           // 下地を読む合成モード(.exo の blend 値)
     _p0: f32,
-    _p1: f32,
-    _p2: f32,
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
@@ -36,11 +30,9 @@ struct VOut {
 @vertex
 fn vs_main(@builtin(vertex_index) i: u32) -> VOut {
     let uv = vec2<f32>(f32(i & 1u), f32(i >> 1u));
-    let local = uv * d.size - d.pivot;
-    let r = vec2<f32>(local.x * d.rot.x - local.y * d.rot.y, local.x * d.rot.y + local.y * d.rot.x);
-    let p = d.pos + r;
     var o: VOut;
-    o.pos = vec4<f32>(p.x / d.canvas.x * 2.0 - 1.0, 1.0 - p.y / d.canvas.y * 2.0, 0.0, 1.0);
+    // w に奥行きが入るので、テクスチャは遠近に合わせて補間される
+    o.pos = d.matrix * vec4<f32>(uv, 0.0, 1.0);
     o.uv = uv;
     return o;
 }

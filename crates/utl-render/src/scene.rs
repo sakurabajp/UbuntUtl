@@ -6,7 +6,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use utl_core::eval::{visible_objects, VisibleObject};
 use utl_core::registry::FilterRole;
-use utl_core::{Color, Frame, ObjectId, ObjectKind, Project, Value};
+use utl_core::geom::clip_to_screen;
+use utl_core::{Color, Frame, Mat4, ObjectId, ObjectKind, Project, Value};
 use utl_media::FrameServer;
 
 /// 合成結果の付帯情報(プレビューの表示用)
@@ -212,12 +213,12 @@ fn video_secs(v: &VisibleObject, local_frame: Frame, project: &Project, fps: f64
 }
 
 /// `ps` はプレビュー用の縮小率(1.0 = プロジェクトの解像度)。報告する四隅はプロジェクト座標
-pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, media: &FrameServer, ps: f32) -> (Vec<DrawItem>, RenderReport) {
+pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, media: &FrameServer, _ps: f32) -> (Vec<DrawItem>, RenderReport) {
     let mut report = RenderReport::default();
     let mut items = Vec::new();
     // items と同じ順の、各項目のレイヤー
     let mut layers: Vec<u32> = Vec::new();
-    let (cw, ch) = (comp.size.0 as f32, comp.size.1 as f32);
+    let (pw, ph) = (f64::from(project.settings.width.max(1)), f64::from(project.settings.height.max(1)));
 
     for v in visible_objects(project, frame) {
         let slot = v.object.id.0;
@@ -285,7 +286,7 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
                     }
                 }
             }
-            ObjectKind::Audio | ObjectKind::GroupControl | ObjectKind::Other => continue,
+            ObjectKind::Audio | ObjectKind::GroupControl | ObjectKind::Camera | ObjectKind::Other => continue,
         };
         if !ready {
             continue;
@@ -323,43 +324,29 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
             None
         };
         let clip = if mask.is_some() { 1.0 } else { 0.0 };
-        let uniform = if background {
-            DrawUniform {
-                canvas: [cw, ch],
-                pos: [cw / 2.0, ch / 2.0],
-                size: [cw, ch],
-                pivot: [cw / 2.0, ch / 2.0],
-                rot: [1.0, 0.0],
-                opacity: t.opacity as f32,
-                clip,
-                mode,
-                _pad: [0.0; 3],
-            }
+        // 画像の (u, v) ∈ [0,1]² → クリップ座標。座標はシーン(プロジェクト)の単位で計算する
+        // (クリップ座標は解像度に依らないので、プレビューの縮小率は関係ない)
+        let matrix = if background {
+            Mat4([[2.0, 0.0, 0.0, -1.0], [0.0, -2.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0]])
         } else {
-            let scale = t.scale as f32;
-            let (sin, cos) = (t.rotation as f32).to_radians().sin_cos();
-            DrawUniform {
-                canvas: [cw, ch],
-                pos: [cw / 2.0 + t.x as f32 * ps, ch / 2.0 + t.y as f32 * ps],
-                size: [img_w * scale * ps, img_h * scale * ps],
-                pivot: [pivot[0] * scale * ps, pivot[1] * scale * ps],
-                rot: [cos, sin],
-                opacity: t.opacity as f32,
-                clip,
-                mode,
-                _pad: [0.0; 3],
+            let local = Mat4::translate(-f64::from(pivot[0]), -f64::from(pivot[1]), 0.0) * Mat4::scale(f64::from(img_w), f64::from(img_h), 1.0);
+            v.camera.clip(pw, ph) * v.world * local
+        };
+        // 四隅(選択枠用、シーンの座標)。視点の後ろにかかる場合は出さない
+        let corners: Option<Vec<[f64; 2]>> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .iter()
+            .map(|&(u, w)| clip_to_screen(matrix.apply([u, w, 0.0, 1.0]), pw, ph))
+            .collect();
+        if let Some(c) = &corners {
+            // 裏面を表示しない: 画面上で四隅の並びが反転していたら描かない
+            let area: f64 = (0..4).map(|i| c[i][0] * c[(i + 1) % 4][1] - c[(i + 1) % 4][0] * c[i][1]).sum();
+            if t.cull_back && area < 0.0 {
+                continue;
             }
-        };
-
-        // 四隅(選択枠用)
-        let corner = |ux: f32, uy: f32| {
-            let lx = ux * uniform.size[0] - uniform.pivot[0];
-            let ly = uy * uniform.size[1] - uniform.pivot[1];
-            let x = uniform.pos[0] + lx * uniform.rot[0] - ly * uniform.rot[1];
-            let y = uniform.pos[1] + lx * uniform.rot[1] + ly * uniform.rot[0];
-            [x / ps, y / ps]
-        };
-        report.bounds.push((v.object.id, [corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0), corner(0.0, 1.0)]));
+            let p = |i: usize| [c[i][0] as f32, c[i][1] as f32];
+            report.bounds.push((v.object.id, [p(0), p(1), p(2), p(3)]));
+        }
+        let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: t.opacity as f32, clip, mode, _pad: 0.0 };
         items.push(DrawItem { slot, blend, mask, premul, uniform });
         layers.push(v.object.layer);
     }

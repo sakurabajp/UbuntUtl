@@ -355,3 +355,77 @@ fn proxy_drawn_at_original_size() {
     }
     panic!("デコードが完了しませんでした");
 }
+
+/// 白い四角(サイズ 100)を 1 つ置き、描画オプションを `f` で設定して、横一列の白い範囲 (左端, 右端) を返す
+fn white_span(setup: impl FnOnce(&mut Project, &mut TimelineObject)) -> Option<(Option<u32>, Option<u32>, Vec<u8>)> {
+    let mut p = Project::new(ProjectSettings { width: 400, height: 200, ..Default::default() });
+    let mut o = TimelineObject::new(ObjectKind::Shape, 2, 0, 9);
+    let src = o.source_mut().unwrap();
+    src.set("type", Value::Int(2));
+    src.set("サイズ", Value::Track(utl_core::Track::fixed(100.0)));
+    src.set("color", Value::Color(Color::parse_hex("ffffff").unwrap()));
+    setup(&mut p, &mut o);
+    p.add(o);
+    let img = render_pixels(&p)?;
+    let white = |x: u32| px400(&img, x, 100)[0] > 128;
+    Some(((0..400).find(|&x| white(x)), (0..400).rev().find(|&x| white(x)), img))
+}
+
+fn px400(img: &[u8], x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * 400 + x) * 4) as usize;
+    [img[i], img[i + 1], img[i + 2]]
+}
+
+fn track(v: f64) -> Value {
+    Value::Track(utl_core::Track::fixed(v))
+}
+
+#[test]
+fn depth_camera_and_3d_rotation() {
+    let _gpu = serial();
+    // 基準: 中央に幅 100(x = 150〜249)
+    let Some((l, r, _)) = white_span(|_, _| {}) else { return };
+    assert_eq!((l, r), (Some(150), Some(249)));
+
+    // Z = 1024 は既定のカメラから 2 倍遠いので半分の大きさ(x = 175〜224)
+    let (l, r, _) = white_span(|_, o| o.filters.last_mut().unwrap().set("Z", track(1024.0))).unwrap();
+    assert!(l.unwrap().abs_diff(175) <= 1 && r.unwrap().abs_diff(224) <= 1, "{l:?} {r:?}");
+
+    // カメラ制御: 右へ 100 動いたカメラでは、カメラ制御の対象のオブジェクトが左へ 100 ずれる
+    let camera = |p: &mut Project| {
+        let mut c = TimelineObject::new(ObjectKind::Camera, 0, 0, 9);
+        let s = c.source_mut().unwrap();
+        s.set("X", track(100.0));
+        s.set("目標X", track(100.0));
+        p.add(c);
+    };
+    let (l, r, _) = white_span(|p, o| {
+        camera(p);
+        o.camera = true;
+    })
+    .unwrap();
+    assert_eq!((l, r), (Some(50), Some(149)));
+    // 対象でなければ動かない
+    let (l, _, _) = white_span(|p, _| camera(p)).unwrap();
+    assert_eq!(l, Some(150));
+
+    // 拡張描画の Y 軸回転 60 度: 横幅がおよそ半分になり、遠近で左右非対称になる
+    let ext = |o: &mut TimelineObject, ry: f64, cull: bool| {
+        let mut f = utl_core::Filter::new(utl_core::registry::EXTENDED_DRAW).unwrap();
+        f.set("Y軸回転", track(ry));
+        f.set("裏面を表示しない", Value::Bool(cull));
+        *o.filters.last_mut().unwrap() = f;
+    };
+    let (l, r, img) = white_span(|_, o| ext(o, 60.0, false)).unwrap();
+    let w = r.unwrap() - l.unwrap() + 1;
+    assert!((45..=56).contains(&w), "幅 {w}");
+    // 手前に来た辺(背が高い)と奥の辺(背が低い)
+    let height = |x: u32| (0..200).filter(|&y| px400(&img, x, y)[0] > 128).count();
+    assert_ne!(height(l.unwrap() + 1), height(r.unwrap() - 1));
+
+    // 180 度回して裏を向けると、「裏面を表示しない」なら描かれない
+    let (l, _, _) = white_span(|_, o| ext(o, 180.0, false)).unwrap();
+    assert!(l.is_some());
+    let (l, _, _) = white_span(|_, o| ext(o, 180.0, true)).unwrap();
+    assert_eq!(l, None);
+}

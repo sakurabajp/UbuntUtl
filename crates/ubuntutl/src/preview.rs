@@ -217,7 +217,11 @@ fn inside(quad: &[[f32; 2]; 4], p: [f32; 2]) -> bool {
 }
 
 fn draw_track_mut<'a>(o: &'a mut utl_core::TimelineObject, key: &str) -> Option<&'a mut utl_core::Track> {
-    let f = o.filters.iter_mut().rev().find(|f| f.name == utl_core::registry::STANDARD_DRAW)?;
+    let f = o
+        .filters
+        .iter_mut()
+        .rev()
+        .find(|f| f.name == utl_core::registry::STANDARD_DRAW || f.name == utl_core::registry::EXTENDED_DRAW)?;
     match f.get_mut(key)? {
         utl_core::Value::Track(t) => Some(t),
         _ => None,

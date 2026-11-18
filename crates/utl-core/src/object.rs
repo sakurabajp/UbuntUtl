@@ -18,13 +18,22 @@ pub enum ObjectKind {
     Audio,
     /// グループ制御(下のレイヤーのオブジェクトをまとめて動かす。自身は描画しない)
     GroupControl,
+    /// カメラ制御(下のレイヤーの「カメラ制御の対象」のオブジェクトを 3D で写す。自身は描画しない)
+    Camera,
     /// 未対応のオブジェクト(読込データを保持するだけ)
     Other,
 }
 
 impl ObjectKind {
-    pub const CREATABLE: [ObjectKind; 6] =
-        [ObjectKind::Text, ObjectKind::Shape, ObjectKind::Image, ObjectKind::Video, ObjectKind::Audio, ObjectKind::GroupControl];
+    pub const CREATABLE: [ObjectKind; 7] = [
+        ObjectKind::Text,
+        ObjectKind::Shape,
+        ObjectKind::Image,
+        ObjectKind::Video,
+        ObjectKind::Audio,
+        ObjectKind::GroupControl,
+        ObjectKind::Camera,
+    ];
 
     pub fn source_filter(self) -> Option<&'static str> {
         Some(match self {
@@ -34,6 +43,7 @@ impl ObjectKind {
             ObjectKind::Shape => registry::SHAPE,
             ObjectKind::Audio => registry::AUDIO_FILE,
             ObjectKind::GroupControl => registry::GROUP_CONTROL,
+            ObjectKind::Camera => registry::CAMERA_CONTROL,
             ObjectKind::Other => return None,
         })
     }
@@ -46,6 +56,7 @@ impl ObjectKind {
             registry::SHAPE => ObjectKind::Shape,
             registry::AUDIO_FILE => ObjectKind::Audio,
             registry::GROUP_CONTROL => ObjectKind::GroupControl,
+            registry::CAMERA_CONTROL => ObjectKind::Camera,
             _ => ObjectKind::Other,
         }
     }
@@ -56,6 +67,11 @@ impl ObjectKind {
 
     pub fn is_audio(self) -> bool {
         self == ObjectKind::Audio
+    }
+
+    /// 自身は描画せず、他のオブジェクトの写り方を変える制御オブジェクト
+    pub fn is_control(self) -> bool {
+        matches!(self, ObjectKind::GroupControl | ObjectKind::Camera)
     }
 
     pub fn uses_file(self) -> bool {
@@ -98,7 +114,7 @@ impl TimelineObject {
             filters.push(src);
         }
         // 制御オブジェクトは自身を描画しないので標準描画を持たない
-        if kind != ObjectKind::GroupControl {
+        if !kind.is_control() {
             let output = if kind.is_audio() { registry::STANDARD_PLAY } else { registry::STANDARD_DRAW };
             filters.push(Filter::new(output).expect("組み込みフィルタ"));
         }
@@ -128,6 +144,27 @@ impl TimelineObject {
 
     pub fn source_mut(&mut self) -> Option<&mut Filter> {
         self.filters.first_mut()
+    }
+
+    /// 標準描画 ⇔ 拡張描画 を切り替える(共通の値は引き継ぐ。「回転」⇔「Z軸回転」)。
+    /// 切り替えたら true
+    pub fn toggle_extended_draw(&mut self) -> bool {
+        let Some(last) = self.filters.last() else { return false };
+        let (to, rename): (&str, &[(&str, &str)]) = match last.name.as_str() {
+            registry::STANDARD_DRAW => (registry::EXTENDED_DRAW, &[("回転", "Z軸回転")]),
+            registry::EXTENDED_DRAW => (registry::STANDARD_DRAW, &[("Z軸回転", "回転")]),
+            _ => return false,
+        };
+        let Some(mut next) = Filter::new(to) else { return false };
+        for (key, value) in &last.params {
+            let key = rename.iter().find(|(a, _)| a == key).map_or(key.as_str(), |(_, b)| b);
+            if next.get(key).is_some() {
+                next.set(key, value.clone());
+            }
+        }
+        *self.filters.last_mut().unwrap() = next;
+        self.normalize_tracks();
+        true
     }
 
     /// 標準描画 / 標準再生
@@ -351,6 +388,26 @@ pub fn segment_of(bounds: &[Frame], f: f64) -> (usize, f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn toggle_extended_draw_keeps_values() {
+        let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 29);
+        o.add_midpoint(10);
+        let mut t = crate::Track::new(5.0, 50.0, crate::Motion::Linear);
+        t.mids = vec![20.0];
+        o.filters.last_mut().unwrap().set("回転", Value::Track(t.clone()));
+        o.filters.last_mut().unwrap().set("X", Value::Track(crate::Track::fixed(12.0)));
+        assert!(o.toggle_extended_draw());
+        let d = o.filters.last().unwrap();
+        assert_eq!(d.name, registry::EXTENDED_DRAW);
+        assert_eq!(d.get("Z軸回転"), Some(&Value::Track(t.clone())));
+        // 中間点の数に合わせて正規化されている
+        assert!(matches!(d.get("X"), Some(Value::Track(x)) if x.start == 12.0 && x.mids == [12.0]));
+        assert!(o.toggle_extended_draw());
+        assert_eq!(o.filters.last().unwrap().get("回転"), Some(&Value::Track(t)));
+        let mut a = TimelineObject::new(ObjectKind::Audio, 0, 0, 9);
+        assert!(!a.toggle_extended_draw());
+    }
+
     use super::*;
 
     fn x_track(o: &TimelineObject) -> Track {

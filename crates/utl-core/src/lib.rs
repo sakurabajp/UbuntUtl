@@ -10,6 +10,7 @@
 
 pub mod eval;
 pub mod filter;
+pub mod geom;
 pub mod history;
 pub mod object;
 pub mod project;
@@ -18,6 +19,7 @@ pub mod time;
 pub mod value;
 
 pub use filter::Filter;
+pub use geom::{Camera, Mat4};
 pub use history::History;
 pub use object::{ObjectId, ObjectKind, TimelineObject};
 pub use project::{LayerState, Project, ProjectSettings, MAX_LAYERS};

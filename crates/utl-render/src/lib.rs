@@ -30,17 +30,14 @@ pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSr
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct DrawUniform {
-    canvas: [f32; 2],
-    pos: [f32; 2],
-    size: [f32; 2],
-    pivot: [f32; 2],
-    rot: [f32; 2],
+    /// 画像の (u, v, 0, 1) → クリップ座標(列優先)
+    matrix: [[f32; 4]; 4],
     opacity: f32,
     /// 1.0 = マスクで切り抜く
     clip: f32,
     /// 下地を読む合成モード(.exo の blend 値)
     mode: f32,
-    _pad: [f32; 3],
+    _pad: f32,
 }
 
 /// 合成方法: 固定機能のブレンドで済むものと、下地を読んでシェーダで計算するもの

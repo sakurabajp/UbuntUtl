@@ -1,12 +1,13 @@
 //! 指定フレームにおける各オブジェクトの状態を評価する。
 //! 描画エンジン(現状は GUI の簡易プレビュー、将来は wgpu コンポジタ)はこの結果だけを使う。
 
+use crate::geom::{Camera, Mat4};
 use crate::object::{ObjectKind, TimelineObject};
 use crate::project::Project;
 use crate::registry;
 use crate::time::Frame;
 
-/// 標準描画の評価結果
+/// 標準描画 / 拡張描画の評価結果
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
     pub x: f64,
@@ -16,14 +17,49 @@ pub struct Transform {
     pub scale: f64,
     /// 不透明度(1.0 = 不透明)。`.exo` の「透明度」の逆
     pub opacity: f64,
-    /// 回転(度)
+    /// Z 軸回転(度。標準描画の「回転」)
     pub rotation: f64,
+    /// X 軸・Y 軸回転(度。拡張描画のみ)
+    pub rx: f64,
+    pub ry: f64,
+    /// 縦横比(-1〜1。正なら横、負なら縦を縮める。拡張描画のみ)
+    pub aspect: f64,
+    /// 回転の中心(拡張描画のみ)
+    pub center: [f64; 3],
+    /// 裏面を表示しない(拡張描画のみ)
+    pub cull_back: bool,
     pub blend: i64,
 }
 
 impl Default for Transform {
     fn default() -> Self {
-        Self { x: 0.0, y: 0.0, z: 0.0, scale: 1.0, opacity: 1.0, rotation: 0.0, blend: 0 }
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
+            rotation: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            aspect: 0.0,
+            center: [0.0; 3],
+            cull_back: false,
+            blend: 0,
+        }
+    }
+}
+
+impl Transform {
+    /// オブジェクトの座標(画像の基準点が原点)→ シーンの座標
+    pub fn matrix(&self) -> Mat4 {
+        let a = self.aspect.clamp(-1.0, 1.0);
+        let (sx, sy) = (self.scale * (1.0 - a.max(0.0)), self.scale * (1.0 + a.min(0.0)));
+        let [cx, cy, cz] = self.center;
+        Mat4::translate(self.x, self.y, self.z)
+            * Mat4::rotate(self.rx, self.ry, self.rotation)
+            * Mat4::scale(sx, sy, self.scale)
+            * Mat4::translate(-cx, -cy, -cz)
     }
 }
 
@@ -37,14 +73,20 @@ pub struct VisibleObject<'a> {
     /// 進行度(0.0〜1.0)
     pub progress: f64,
     pub transform: Transform,
+    /// オブジェクトの座標 → シーンの座標(グループ制御を含む)
+    pub world: Mat4,
+    /// このオブジェクトを写すカメラ(カメラ制御の対象でなければ既定のカメラ)
+    pub camera: Camera,
 }
 
 pub fn transform_at(obj: &TimelineObject, frame: Frame) -> Transform {
-    let Some(draw) = obj.filters.iter().rev().find(|f| f.name == registry::STANDARD_DRAW) else {
+    let Some(draw) =
+        obj.filters.iter().rev().find(|f| f.name == registry::STANDARD_DRAW || f.name == registry::EXTENDED_DRAW)
+    else {
         return Transform::default();
     };
     let n = |key: &str, default: f64| obj.number(draw, key, frame as f64).unwrap_or(default);
-    Transform {
+    let mut t = Transform {
         x: n("X", 0.0),
         y: n("Y", 0.0),
         z: n("Z", 0.0),
@@ -52,6 +94,45 @@ pub fn transform_at(obj: &TimelineObject, frame: Frame) -> Transform {
         opacity: (1.0 - n("透明度", 0.0) / 100.0).clamp(0.0, 1.0),
         rotation: n("回転", 0.0),
         blend: n("blend", 0.0) as i64,
+        ..Transform::default()
+    };
+    if draw.name == registry::EXTENDED_DRAW {
+        t.rotation = n("Z軸回転", 0.0);
+        t.rx = n("X軸回転", 0.0);
+        t.ry = n("Y軸回転", 0.0);
+        t.aspect = n("縦横比", 0.0) / 100.0;
+        t.center = [n("中心X", 0.0), n("中心Y", 0.0), n("中心Z", 0.0)];
+        t.cull_back = matches!(draw.get("裏面を表示しない"), Some(crate::Value::Bool(true)));
+    }
+    t
+}
+
+/// グループ制御の座標変換(グループの座標 → 外側の座標)
+fn group_matrix(gc: &TimelineObject, frame: Frame) -> Mat4 {
+    let Some(src) = gc.source() else { return Mat4::IDENTITY };
+    let n = |key: &str, d: f64| gc.number(src, key, frame as f64).unwrap_or(d);
+    let s = n("拡大率", 100.0) / 100.0;
+    Mat4::translate(n("X", 0.0), n("Y", 0.0), n("Z", 0.0))
+        * Mat4::rotate(n("X軸回転", 0.0), n("Y軸回転", 0.0), n("Z軸回転", 0.0))
+        * Mat4::scale(s, s, s)
+}
+
+/// カメラ制御のカメラ。`target_of(レイヤー)` は目標レイヤーのオブジェクトの位置
+fn camera_of(cam: &TimelineObject, frame: Frame, height: f64, target_of: impl Fn(u32) -> Option<[f64; 3]>) -> Camera {
+    let Some(src) = cam.source() else { return Camera::default() };
+    let n = |key: &str, d: f64| cam.number(src, key, frame as f64).unwrap_or(d);
+    let mut target = [n("目標X", 0.0), n("目標Y", 0.0), n("目標Z", 0.0)];
+    let layer = src.get("目標ﾚｲﾔ").and_then(crate::Value::as_f64).unwrap_or(0.0) as u32;
+    if layer > 0
+        && let Some(p) = target_of(layer - 1)
+    {
+        target = [p[0] + target[0], p[1] + target[1], p[2] + target[2]];
+    }
+    Camera {
+        eye: [n("X", 0.0), n("Y", 0.0), n("Z", crate::geom::DEFAULT_CAMERA_Z)],
+        target,
+        roll: n("傾き", 0.0),
+        focal: Camera::focal_for_fov(n("視野角", 0.0), height),
     }
 }
 
@@ -137,7 +218,8 @@ fn groups_for<'a>(controls: &[&'a TimelineObject], o: &TimelineObject) -> Vec<&'
 }
 
 /// `frame` に存在する映像オブジェクトを、描画順(下のレイヤーが先)で返す。
-/// AviUtl と同様、レイヤー番号が大きいほど手前に描画される。グループ制御は描画せず、変換に反映する
+/// AviUtl と同様、レイヤー番号が大きいほど手前に描画される。
+/// グループ制御・カメラ制御は描画せず、座標変換とカメラに反映する
 pub fn visible_objects(project: &Project, frame: Frame) -> Vec<VisibleObject<'_>> {
     let active = |o: &&TimelineObject| o.contains(frame) && !project.is_hidden(o.layer);
     let controls: Vec<&TimelineObject> =
@@ -146,21 +228,45 @@ pub fn visible_objects(project: &Project, frame: Frame) -> Vec<VisibleObject<'_>
         .objects()
         .iter()
         .filter(active)
-        .filter(|o| !o.audio && o.kind() != ObjectKind::GroupControl)
+        .filter(|o| !o.audio && !o.kind().is_control())
         .map(|o| {
-            // 内側(下のレイヤー)のグループ制御から順に適用する
-            let mut transform = transform_at(o, frame);
+            let mut own = transform_at(o, frame);
             let (vx, vy, vz) = vibration_offset(o, frame);
-            transform.x += vx;
-            transform.y += vy;
-            transform.z += vz;
-            for g in groups_for(&controls, o).iter().rev() {
+            own.x += vx;
+            own.y += vy;
+            own.z += vz;
+            let groups = groups_for(&controls, o);
+            // 外側(上のレイヤー)のグループ制御から順に掛ける
+            let world = groups.iter().fold(Mat4::IDENTITY, |m, g| m * group_matrix(g, frame)) * own.matrix();
+            // 平面上の値(位置・拡大率・回転)は内側から順に適用する
+            let mut transform = own;
+            for g in groups.iter().rev() {
                 transform = apply_group(g, frame, transform);
             }
-            VisibleObject { object: o, frame, local_frame: frame - o.start, progress: o.progress(frame), transform }
+            VisibleObject {
+                object: o,
+                frame,
+                local_frame: frame - o.start,
+                progress: o.progress(frame),
+                transform,
+                world,
+                camera: Camera::default(),
+            }
         })
         .collect();
     v.sort_by_key(|vo| vo.object.layer);
+
+    // カメラ制御: いちばん上のものが、それより下の「カメラ制御の対象」のオブジェクトを写す
+    let camera_obj = project.objects().iter().filter(active).filter(|o| o.kind() == ObjectKind::Camera).min_by_key(|o| o.layer);
+    if let Some(cam) = camera_obj {
+        let height = f64::from(project.settings.height);
+        let camera = camera_of(cam, frame, height, |layer| {
+            v.iter().find(|x| x.object.layer == layer).map(|x| x.world.point([0.0; 3]))
+        });
+        for x in v.iter_mut().filter(|x| x.object.camera && x.object.layer > cam.layer) {
+            x.camera = camera;
+        }
+    }
     v
 }
 
@@ -201,6 +307,52 @@ mod tests {
         obj(&mut p, ObjectKind::Shape, 3, &[("X", t(10.0))]);
         let t3 = visible_objects(&p, 0)[0].transform;
         assert_eq!((t3.x, t3.scale), (105.0, 0.5));
+    }
+
+    #[test]
+    fn world_matrix_and_camera() {
+        let t = |v: f64| Value::Track(Track::fixed(v));
+        let mut p = Project::new(ProjectSettings { width: 640, height: 480, ..Default::default() });
+        // グループ制御の Y 軸回転 90 度で、X=100 の位置は奥行き方向へ回る
+        obj(&mut p, ObjectKind::GroupControl, 0, &[("Y軸回転", t(90.0))]);
+        obj(&mut p, ObjectKind::Shape, 1, &[("X", t(100.0))]);
+        let v = visible_objects(&p, 0);
+        let c = v[0].world.point([0.0; 3]);
+        assert!(c[0].abs() < 1e-9 && (c[2] + 100.0).abs() < 1e-9, "{c:?}");
+        assert_eq!(v[0].camera, Camera::default());
+
+        // 拡張描画: 拡大率・縦横比・中心
+        let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 9);
+        *o.filters.last_mut().unwrap() = crate::Filter::new(registry::EXTENDED_DRAW).unwrap();
+        let d = o.filters.last_mut().unwrap();
+        d.set("拡大率", t(200.0));
+        d.set("縦横比", t(50.0));
+        d.set("中心X", t(10.0));
+        let tr = transform_at(&o, 0);
+        assert_eq!(tr.matrix().point([10.0, 10.0, 0.0]), [0.0, 20.0, 0.0]);
+        assert_eq!(tr.matrix().point([20.0, 0.0, 0.0]), [10.0, 0.0, 0.0]);
+
+        // カメラ制御: 対象のオブジェクトだけ、カメラより下のレイヤーだけに効く
+        let mut p = Project::new(ProjectSettings::default());
+        obj(&mut p, ObjectKind::Shape, 0, &[]);
+        obj(&mut p, ObjectKind::Camera, 1, &[("Z", t(-2048.0)), ("目標ﾚｲﾔ", Value::Int(4))]);
+        let mut a = TimelineObject::new(ObjectKind::Shape, 2, 0, 9);
+        a.camera = true;
+        let a = p.add(a);
+        obj(&mut p, ObjectKind::Shape, 3, &[]);
+        let mut b = TimelineObject::new(ObjectKind::Shape, 3, 20, 29);
+        b.camera = true;
+        p.add(b);
+        let mut top = TimelineObject::new(ObjectKind::Shape, 0, 20, 29);
+        top.camera = true;
+        p.add(top);
+        let v = visible_objects(&p, 0);
+        assert_eq!(v.len(), 3, "カメラ制御自体は描画しない");
+        let cam = v.iter().find(|x| x.object.id == a).unwrap().camera;
+        assert_eq!(cam.eye[2], -2048.0);
+        // 目標レイヤー 4(レイヤー 3 のオブジェクト)の位置 = 原点
+        assert_eq!(cam.target, [0.0; 3]);
+        assert!(v.iter().filter(|x| x.object.id != a).all(|x| x.camera == Camera::default()));
     }
 
     #[test]

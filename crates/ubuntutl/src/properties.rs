@@ -19,6 +19,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     // 選択オブジェクトのコピーを編集し、差分があれば Undo を記録して書き戻す
     let mut obj = orig.clone();
     let mut remove_filter = None;
+    let mut toggle_draw = false;
     let mut add_effect: Option<&'static str> = None;
     // 中間点がある場合は、現在フレームを含む区間の値を編集する
     let seg = if obj.contains(app.frame) { obj.segment_at(app.frame as f64).0 } else { 0 };
@@ -84,6 +85,12 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                     if role.is_none() {
                         ui.weak("未対応のフィルタです(値はそのまま保存・出力されます)");
                     }
+                    if fi + 1 == n && (f.name == registry::STANDARD_DRAW || f.name == registry::EXTENDED_DRAW) {
+                        let label = if f.name == registry::STANDARD_DRAW { "拡張描画に切り替え(X/Y 軸回転など)" } else { "標準描画に戻す" };
+                        if ui.small_button(label).clicked() {
+                            toggle_draw = true;
+                        }
+                    }
                 });
         }
 
@@ -100,6 +107,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         });
     });
 
+    if toggle_draw {
+        obj.toggle_extended_draw();
+    }
     if let Some(i) = remove_filter {
         obj.filters.remove(i);
     }
