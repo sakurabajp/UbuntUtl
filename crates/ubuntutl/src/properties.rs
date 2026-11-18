@@ -152,19 +152,19 @@ fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, seg: usize, f: &mut
                 ui.end_row();
                 continue;
             }
-            // シーンチェンジの種類は名前で選ぶ
-            if f.name == registry::SCENE_CHANGE
-                && key == "type"
+            // 番号で持つ値(揃え位置・図形の種類など)は名前で選ぶ
+            if let Some(names) = registry::choices(&f.name, key)
                 && let Value::Int(i) = value
             {
-                let names = registry::SCENE_CHANGE_TYPES;
-                egui::ComboBox::from_id_salt(("scene_change", id.0))
-                    .selected_text(names.get(*i as usize).copied().unwrap_or("?"))
-                    .show_ui(ui, |ui| {
-                        for (k, name) in names.iter().enumerate() {
-                            ui.selectable_value(i, k as i64, *name);
-                        }
-                    });
+                let selected = names.get(*i as usize).map_or_else(|| i.to_string(), |n| n.to_string());
+                let combo = egui::ComboBox::from_id_salt(("choice", id.0, fi, pi)).selected_text(selected).show_ui(ui, |ui| {
+                    for (k, name) in names.iter().enumerate() {
+                        ui.selectable_value(i, k as i64, *name);
+                    }
+                });
+                if f.name == registry::TEXT && key == "align" {
+                    combo.response.on_hover_text("座標(X, Y)をテキストのどこに合わせるか。縦書き(9 以降)は未対応で、横書きで表示します");
+                }
                 ui.end_row();
                 continue;
             }

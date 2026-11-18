@@ -135,6 +135,49 @@ pub const SCENE: &str = "シーン";
 pub const SCENE_AUDIO: &str = "シーン(音声)";
 pub const SCENE_CHANGE: &str = "シーンチェンジ";
 
+/// テキストの揃え位置(`align` の値の順。AviUtl の表記)。9 以降は縦書き
+pub const TEXT_ALIGNS: [&str; 18] = [
+    "左寄せ[上]",
+    "中央揃え[上]",
+    "右寄せ[上]",
+    "左寄せ[中]",
+    "中央揃え[中]",
+    "右寄せ[中]",
+    "左寄せ[下]",
+    "中央揃え[下]",
+    "右寄せ[下]",
+    "縦書 上寄[右]",
+    "縦書 中央[右]",
+    "縦書 下寄[右]",
+    "縦書 上寄[中]",
+    "縦書 中央[中]",
+    "縦書 下寄[中]",
+    "縦書 上寄[左]",
+    "縦書 中央[左]",
+    "縦書 下寄[左]",
+];
+
+/// テキストの文字装飾(`type`)
+pub const TEXT_DECORATIONS: [&str; 5] = ["標準文字", "影付き文字", "影付き文字(薄)", "縁取り文字", "縁取り文字(細)"];
+
+/// 図形の種類(`type`)
+pub const SHAPE_TYPES: [&str; 7] = ["背景", "円", "四角形", "三角形", "五角形", "六角形", "星型"];
+
+/// グラデーションの形状(`type`)
+pub const GRADIENT_SHAPES: [&str; 4] = ["線", "円", "四角形", "凸形"];
+
+/// 番号で持つパラメータの選択肢の名前(値 = 添字)。名前で選べるものだけ
+pub fn choices(filter: &str, key: &str) -> Option<&'static [&'static str]> {
+    Some(match (filter, key) {
+        (TEXT, "align") => &TEXT_ALIGNS,
+        (TEXT, "type") => &TEXT_DECORATIONS,
+        (SHAPE, "type") => &SHAPE_TYPES,
+        (SCENE_CHANGE, "type") => &SCENE_CHANGE_TYPES,
+        ("グラデーション", "type") => &GRADIENT_SHAPES,
+        _ => return None,
+    })
+}
+
 /// シーンチェンジの種類(`type` の値の順)
 pub const SCENE_CHANGE_TYPES: [&str; 5] = ["クロスフェード", "フェードアウトイン", "スライド(左へ)", "スライド(上へ)", "ズーム"];
 
@@ -181,7 +224,7 @@ static FILTERS: &[FilterDef] = &[
             flag("autoadjust", "0"),
             flag("soft", "1"),
             flag("monospace", "0"),
-            int("align", 0, 8, "0"),
+            int("align", 0, 17, "0"),
             int("spacing_x", -100, 100, "0"),
             int("spacing_y", -100, 100, "0"),
             flag("precision", "1"),
