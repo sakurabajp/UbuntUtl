@@ -5,7 +5,8 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stro
 use crate::settings::PreviewQuality;
 use eframe::egui_wgpu;
 use std::time::Instant;
-use utl_render::{wgpu, Compositor};
+use utl_core::{Frame, Project};
+use utl_render::{wgpu, Compositor, RenderReport};
 
 const LEVELS: [f32; 3] = [1.0, 0.5, 0.25];
 
@@ -20,6 +21,27 @@ pub struct GpuPreview {
     drop_level: usize,
     /// 実際に使った縮小率(ツールバー表示用)
     pub current_scale: f32,
+    /// 前回の合成の入力と結果。入力が同じなら合成し直さない
+    last: Option<LastRender>,
+}
+
+struct LastRender {
+    project: Project,
+    frame: Frame,
+    scale: f32,
+    media_generation: u64,
+    report: RenderReport,
+}
+
+impl LastRender {
+    /// 前回と同じ絵になるか(デコード待ちがあった場合は、届いたか確かめるため合成し直す)
+    fn still_valid(&self, project: &Project, frame: Frame, scale: f32, media_generation: u64) -> bool {
+        !self.report.waiting
+            && self.frame == frame
+            && self.scale == scale
+            && self.media_generation == media_generation
+            && self.project == *project
+    }
 }
 
 impl GpuPreview {
@@ -33,6 +55,7 @@ impl GpuPreview {
             slow_frames: 0,
             drop_level: 0,
             current_scale: 1.0,
+            last: None,
         }
     }
 
@@ -122,7 +145,22 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     gpu.compositor.prefetch_frames = if playing { 15 } else { 0 };
     let scale = gpu.choose_scale(quality, display_ratio, playing, fps);
     gpu.current_scale = scale;
-    let report = gpu.compositor.render_scaled(&app.project, app.frame, &app.media, scale);
+    // 何も変わっていなければ(マウス移動などによる再描画)合成を省く
+    let media_generation = app.media.generation();
+    let report = match &gpu.last {
+        Some(last) if last.still_valid(&app.project, app.frame, scale, media_generation) => last.report.clone(),
+        _ => {
+            let report = gpu.compositor.render_scaled(&app.project, app.frame, &app.media, scale);
+            gpu.last = Some(LastRender {
+                project: app.project.clone(),
+                frame: app.frame,
+                scale,
+                media_generation,
+                report: report.clone(),
+            });
+            report
+        }
+    };
     let tex = gpu.texture_id();
     painter.image(tex, screen, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 
@@ -280,7 +318,22 @@ fn handle_input(app: &mut UtlApp, ui: &egui::Ui, resp: &egui::Response, screen: 
 
 #[cfg(test)]
 mod tests {
-    use super::inside;
+    use super::{inside, LastRender, Project, RenderReport};
+
+    #[test]
+    fn reuse_last_render() {
+        let p = Project::new(utl_core::ProjectSettings::default());
+        let mut last = LastRender { project: p.clone(), frame: 3, scale: 0.5, media_generation: 7, report: RenderReport::default() };
+        assert!(last.still_valid(&p, 3, 0.5, 7));
+        assert!(!last.still_valid(&p, 4, 0.5, 7));
+        assert!(!last.still_valid(&p, 3, 1.0, 7));
+        assert!(!last.still_valid(&p, 3, 0.5, 8));
+        let mut edited = p.clone();
+        edited.settings.width += 2;
+        assert!(!last.still_valid(&edited, 3, 0.5, 7));
+        last.report.waiting = true;
+        assert!(!last.still_valid(&p, 3, 0.5, 7));
+    }
 
     #[test]
     fn quad_hit() {

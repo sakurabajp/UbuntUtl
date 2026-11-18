@@ -10,7 +10,7 @@ use utl_core::{Color, Frame, ObjectId, ObjectKind, Project, Value};
 use utl_media::FrameServer;
 
 /// 合成結果の付帯情報(プレビューの表示用)
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RenderReport {
     /// 描いたオブジェクトの四隅(キャンバス座標)。選択枠の表示に使う
     pub bounds: Vec<(ObjectId, [[f32; 2]; 4])>,
