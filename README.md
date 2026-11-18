@@ -30,6 +30,10 @@ FFmpeg が無い環境では、`crates/utl-media/Cargo.toml` の `default = ["ff
 
 ## 操作
 
+> **Wayland について**: 使っている GUI ライブラリ(winit 0.30)は、Wayland ではファイルのドラッグ&ドロップに対応していません。
+> そのため Ubuntu の Wayland セッションでも、XWayland が使えるときは X11 として起動します。
+> Wayland のまま起動するには `UTL_WAYLAND=1 ubuntutl`(この場合ドラッグ&ドロップは使えないので、「オブジェクト追加」から素材を選んでください)。
+
 | 操作 | キー / マウス |
 |---|---|
 | 再生 / 停止 | Space |

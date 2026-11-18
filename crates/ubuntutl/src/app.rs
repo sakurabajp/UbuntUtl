@@ -1322,6 +1322,20 @@ impl eframe::App for UtlApp {
         for p in dropped {
             self.add_file(&p, drop_layer);
         }
+        // ドラッグ中のファイルがウィンドウの上にあれば、受け付けていることを表示する
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_overlay")));
+            let rect = ctx.content_rect();
+            painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(140));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "ドロップして素材を追加(タイムライン上ならそのレイヤーへ)",
+                egui::FontId::proportional(24.0),
+                egui::Color32::WHITE,
+            );
+        }
 
         // これから開くデコーダに効く(開いているものはそのまま)
         utl_media::set_hw_decode(if self.settings.hw_decode { utl_media::HwDecode::Auto } else { utl_media::HwDecode::Off });

@@ -14,3 +14,5 @@ utl-audio.workspace = true
 utl-export.workspace = true
 eframe.workspace = true
 rfd.workspace = true
+# Wayland ではファイルのドラッグ&ドロップが届かないため、X11(XWayland)で起動するのに使う
+winit = { version = "0.30", default-features = false, features = ["x11"] }

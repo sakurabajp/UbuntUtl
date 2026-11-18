@@ -19,6 +19,13 @@ mod timeline;
 
 use std::path::PathBuf;
 
+/// X11 で起動するか。winit 0.30 の Wayland 実装はファイルのドラッグ&ドロップに対応していないため、
+/// XWayland が使えるときは X11 を使う。`UTL_WAYLAND=1` で Wayland のまま起動する
+fn prefer_x11() -> bool {
+    let wayland_requested = std::env::var("UTL_WAYLAND").is_ok_and(|v| v != "0");
+    !wayland_requested && std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(code) = cli::run(&args) {
@@ -32,6 +39,12 @@ fn main() -> eframe::Result {
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([800.0, 500.0])
             .with_drag_and_drop(true),
+        event_loop_builder: Some(Box::new(|builder| {
+            if prefer_x11() {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                builder.with_x11();
+            }
+        })),
         ..Default::default()
     };
     eframe::run_native(
