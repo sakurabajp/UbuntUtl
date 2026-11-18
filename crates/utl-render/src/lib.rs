@@ -132,6 +132,8 @@ pub struct Compositor {
     textures: HashMap<u64, CachedTexture>,
     generation: u64,
     text: TextRasterizer,
+    /// 再生中に先読みさせる動画フレーム数(停止中は 0 にする)
+    pub prefetch_frames: usize,
 }
 
 fn make_target(device: &wgpu::Device, label: &str, (w, h): (u32, u32), format: wgpu::TextureFormat, extra: wgpu::TextureUsages) -> wgpu::Texture {
@@ -303,6 +305,7 @@ impl Compositor {
             textures: HashMap::new(),
             generation: 0,
             text: TextRasterizer::new(),
+            prefetch_frames: 0,
         }
     }
 

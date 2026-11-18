@@ -20,7 +20,7 @@ cargo test                                # テスト
 - Vulkan(または OpenGL)が使える GPU
 
 ```sh
-sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev pkg-config clang fonts-noto-cjk
+sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libasound2-dev pkg-config clang fonts-noto-cjk
 ```
 
 FFmpeg が無い環境では、`crates/utl-media/Cargo.toml` の `default = ["ffmpeg"]` を `default = []` にするとビルドできます
@@ -55,6 +55,7 @@ crates/
 ├─ utl-format  .utl 保存・読込、.exo 入出力(Shift_JIS・パス変換)
 ├─ utl-media   FFmpeg による動画・画像のデコード(バックグラウンドスレッド + フレームキャッシュ)
 ├─ utl-render  wgpu による GPU 合成、テキスト(cosmic-text)・図形(tiny-skia)のラスタライズ
+├─ utl-audio   音声クリップ管理・ミキサー・cpal による再生(再生時の基準クロック)
 └─ ubuntutl    GUI アプリ(egui / eframe の wgpu バックエンド)
 ```
 

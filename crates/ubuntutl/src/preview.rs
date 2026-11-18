@@ -48,6 +48,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     let k = ((avail.width() - 16.0) / w).min((avail.height() - 16.0) / h).max(0.01);
     let screen = Rect::from_center_size(avail.center(), Vec2::new(w * k, h * k));
     let painter = ui.painter_at(avail);
+    let playing = app.is_playing();
 
     let Some(gpu) = app.gpu.as_mut() else {
         painter.rect_filled(screen, 0.0, Color32::BLACK);
@@ -55,6 +56,8 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         return;
     };
 
+    // 再生中は次の 0.5 秒ほどの動画フレームを先読みさせる
+    gpu.compositor.prefetch_frames = if playing { 15 } else { 0 };
     let report = gpu.compositor.render(&app.project, app.frame, &app.media);
     let tex = gpu.texture_id();
     painter.image(tex, screen, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);

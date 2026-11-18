@@ -4,7 +4,7 @@
 //! - [`FrameServer`]: バックグラウンドスレッドでデコードし、フレームをキャッシュする。UI スレッドを止めない
 //!
 //! FFmpeg のビルドに必要なパッケージ:
-//! `sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev pkg-config clang`
+//! `sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config clang`
 
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg;
@@ -100,6 +100,9 @@ pub trait VideoSource: Send {
 pub trait MediaBackend: Send + Sync {
     fn probe(&self, path: &Path) -> Result<MediaInfo, MediaError>;
     fn open_video(&self, path: &Path) -> Result<Box<dyn VideoSource>, MediaError>;
+    /// 音声ストリームを先頭から最後までデコードし、`rate` Hz・ステレオ・f32(LRLR…)に変換して
+    /// 少しずつ `sink` に渡す。`sink` が false を返したら中断する。
+    fn decode_audio(&self, path: &Path, rate: u32, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<(), MediaError>;
 }
 
 /// 何もしないバックエンド(`ffmpeg` feature 無効時)
@@ -110,6 +113,9 @@ impl MediaBackend for NullBackend {
         Err(MediaError::Unsupported)
     }
     fn open_video(&self, _path: &Path) -> Result<Box<dyn VideoSource>, MediaError> {
+        Err(MediaError::Unsupported)
+    }
+    fn decode_audio(&self, _path: &Path, _rate: u32, _sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<(), MediaError> {
         Err(MediaError::Unsupported)
     }
 }

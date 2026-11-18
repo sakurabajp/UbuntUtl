@@ -1,0 +1,11 @@
+[package]
+name = "utl-audio"
+description = "音声のデコード済みクリップ管理・ミキサー・cpal による再生(再生時の基準クロック)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+utl-core.workspace = true
+utl-media.workspace = true
+cpal = "0.18"

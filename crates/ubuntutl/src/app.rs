@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use utl_core::{Frame, History, ObjectId, ObjectKind, Project, ProjectSettings, TimelineObject, Value};
 use utl_format::{exo, native, ExoOptions, PathMap};
+use utl_audio::{AudioEngine, AudioLibrary};
 use utl_media::FrameServer;
 
 const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
@@ -24,9 +25,15 @@ pub enum Pending {
     Quit,
 }
 
+/// 音声クリップを保持するサンプルレート(出力時はデバイスのレートへ補間する)
+const AUDIO_CLIP_RATE: u32 = 48000;
+
 struct Playback {
+    /// 音声デバイスが無いときの代替クロック
     started: Instant,
     start_frame: Frame,
+    /// 音声エンジンに渡しているプロジェクト(編集されたら差し替える)
+    snapshot: Arc<Project>,
 }
 
 pub struct UtlApp {
@@ -45,6 +52,9 @@ pub struct UtlApp {
     pub media: Arc<FrameServer>,
     /// GPU 合成プレビュー(wgpu が使えない場合は None)
     pub gpu: Option<preview::GpuPreview>,
+    audio_library: Arc<AudioLibrary>,
+    /// 音声出力(デバイスが無い場合は None。そのときは無音で実時間クロックを使う)
+    audio: Option<AudioEngine>,
     pub path_map: PathMap,
     pub dialogs: dialogs::DialogState,
     pub status: String,
@@ -59,6 +69,11 @@ impl UtlApp {
         let ctx = cc.egui_ctx.clone();
         media.set_notify(Arc::new(move || ctx.request_repaint()));
         let gpu = cc.wgpu_render_state.as_ref().map(preview::GpuPreview::new);
+        let audio_library = Arc::new(AudioLibrary::new(utl_media::default_backend(), AUDIO_CLIP_RATE));
+        let (audio, status) = match AudioEngine::new(audio_library.clone()) {
+            Ok(engine) => (Some(engine), "準備完了".to_string()),
+            Err(e) => (None, format!("音声出力を開けません(無音で再生します): {e}")),
+        };
         let mut app = Self {
             project: Project::new(ProjectSettings::default()),
             path: None,
@@ -71,9 +86,11 @@ impl UtlApp {
             timeline: timeline::TimelineState::default(),
             media,
             gpu,
+            audio_library,
+            audio,
             path_map: PathMap::default(),
             dialogs: dialogs::DialogState::default(),
-            status: "準備完了".into(),
+            status,
             allow_close: false,
             title: String::new(),
         };
@@ -219,30 +236,70 @@ impl UtlApp {
     }
 
     pub fn toggle_play(&mut self) {
-        if self.playback.take().is_none() {
-            let len = self.project.length();
-            if self.frame + 1 >= len {
-                self.frame = 0;
-            }
-            self.playback = Some(Playback { started: Instant::now(), start_frame: self.frame });
+        if self.playback.is_some() {
+            self.stop_playback();
+            return;
+        }
+        if self.frame + 1 >= self.project.length() {
+            self.frame = 0;
+        }
+        self.start_playback(self.frame);
+    }
+
+    fn start_playback(&mut self, from: Frame) {
+        let snapshot = Arc::new(self.project.clone());
+        if let Some(audio) = &self.audio {
+            audio.play(snapshot.clone(), self.project.settings.rate.frame_to_secs(from));
+        }
+        self.playback = Some(Playback { started: Instant::now(), start_frame: from, snapshot });
+    }
+
+    fn stop_playback(&mut self) {
+        self.playback = None;
+        if let Some(audio) = &self.audio {
+            audio.stop();
         }
     }
 
     pub fn seek(&mut self, frame: Frame) {
         self.frame = frame;
-        if let Some(pb) = &mut self.playback {
-            pb.started = Instant::now();
-            pb.start_frame = frame;
+        if self.playback.is_some() {
+            self.start_playback(frame);
+        }
+    }
+
+    /// 使われている音声ファイルのデコードを先に始めておく(再生開始時に無音にならないように)
+    fn warm_audio_clips(&self) {
+        for o in self.project.objects() {
+            if o.audio
+                && let Some(Value::Path(p)) = o.source().and_then(|f| f.get("file"))
+                && !p.is_empty()
+            {
+                self.audio_library.clip(Path::new(p));
+            }
         }
     }
 
     fn tick_playback(&mut self, ctx: &egui::Context) {
-        let Some(pb) = &self.playback else { return };
+        let Some(pb) = &mut self.playback else { return };
+        // 再生中の編集を音声にも反映する
+        if *pb.snapshot != self.project {
+            pb.snapshot = Arc::new(self.project.clone());
+            if let Some(audio) = &self.audio {
+                audio.set_project(pb.snapshot.clone());
+            }
+        }
+        let rate = self.project.settings.rate;
+        // 音声の再生位置を基準クロックにする(音声デバイスが無ければ実時間)
+        let secs = match &self.audio {
+            Some(audio) => audio.position_secs(),
+            None => rate.frame_to_secs(pb.start_frame) + pb.started.elapsed().as_secs_f64(),
+        };
+        let f = rate.secs_to_frame(secs + 1e-6);
         let len = self.project.length();
-        let f = pb.start_frame + self.project.settings.rate.secs_to_frame(pb.started.elapsed().as_secs_f64());
         if f + 1 >= len {
             self.frame = len.saturating_sub(1);
-            self.playback = None;
+            self.stop_playback();
         } else {
             self.frame = f;
             ctx.request_repaint();
@@ -287,8 +344,16 @@ impl UtlApp {
         self.history.clear();
         self.in_edit = false;
         self.selected = None;
-        self.playback = None;
+        self.stop_playback();
         self.frame = 0;
+        // 新しいプロジェクトで使わない音声クリップを解放する
+        let used: std::collections::HashSet<String> = self
+            .project
+            .objects()
+            .iter()
+            .filter_map(|o| o.source().and_then(|f| f.get("file")).and_then(Value::as_str).map(str::to_string))
+            .collect();
+        self.audio_library.retain(|p| used.contains(p.to_string_lossy().as_ref()));
     }
 
     pub fn open_path(&mut self, path: &Path) {
@@ -598,6 +663,7 @@ impl eframe::App for UtlApp {
         }
 
         self.handle_shortcuts(ctx);
+        self.warm_audio_clips();
         self.tick_playback(ctx);
 
         egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));

@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 utl-core.workspace = true
-ffmpeg-next = { version = "8.1", default-features = false, features = ["codec", "format", "software-scaling"], optional = true }
+ffmpeg-next = { version = "8.1", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"], optional = true }
 
 [features]
 default = ["ffmpeg"]

@@ -89,11 +89,11 @@ fn shape_style(v: &VisibleObject) -> ShapeStyle {
     }
 }
 
-/// 動画オブジェクトの、現在フレームに対応する素材内の時刻(秒)
-fn video_secs(v: &VisibleObject, project: &Project, fps: f64, duration: Option<f64>) -> f64 {
+/// 動画オブジェクトの、オブジェクト先頭から `local_frame` フレーム目に対応する素材内の時刻(秒)
+fn video_secs(v: &VisibleObject, local_frame: Frame, project: &Project, fps: f64, duration: Option<f64>) -> f64 {
     let start_frame = num(v, "再生位置", 1.0);
     let speed = num(v, "再生速度", 100.0) / 100.0;
-    let mut secs = (start_frame - 1.0) / fps + project.settings.rate.frame_to_secs(v.local_frame) * speed;
+    let mut secs = (start_frame - 1.0) / fps + project.settings.rate.frame_to_secs(local_frame) * speed;
     if flag(v, "ループ再生")
         && let Some(d) = duration.filter(|d| *d > 0.0)
     {
@@ -133,14 +133,24 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
                     continue;
                 }
                 // 要求時刻と、それを表示しているとみなせる誤差(素材の 1 フレーム分)
+                let mut upcoming = Vec::new();
                 let (secs, tolerance) = if v.object.kind() == ObjectKind::Video {
                     let info = media.probe(path).ok();
                     let fps = info.as_ref().map_or(30.0, |i| i.fps()).max(1.0);
-                    (video_secs(&v, project, fps, info.and_then(|i| i.duration_secs)), 1.01 / fps)
+                    let duration = info.and_then(|i| i.duration_secs);
+                    // 再生中は、このオブジェクトの終わりまでの次の数フレームを先読みさせる
+                    let last_local = v.object.end - v.object.start;
+                    upcoming.extend(
+                        (1..=comp.prefetch_frames as Frame)
+                            .map(|k| v.local_frame + k)
+                            .take_while(|&lf| lf <= last_local)
+                            .map(|lf| video_secs(&v, lf, project, fps, duration)),
+                    );
+                    (video_secs(&v, v.local_frame, project, fps, duration), 1.01 / fps)
                 } else {
                     (0.0, f64::INFINITY)
                 };
-                match media.get(slot, path, secs) {
+                match media.get_with_prefetch(slot, path, secs, &upcoming) {
                     Some(f) => {
                         // 要求した時刻のフレームでなければ(直前のフレームで代用中)、まだデコード中
                         if (f.time - secs).abs() > tolerance && !media.is_idle() {

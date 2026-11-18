@@ -10,5 +10,6 @@ utl-core.workspace = true
 utl-format.workspace = true
 utl-media.workspace = true
 utl-render.workspace = true
+utl-audio.workspace = true
 eframe.workspace = true
 rfd.workspace = true

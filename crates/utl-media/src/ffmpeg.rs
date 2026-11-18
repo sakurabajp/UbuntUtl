@@ -54,6 +54,114 @@ impl MediaBackend for FfmpegBackend {
     fn open_video(&self, path: &Path) -> Result<Box<dyn VideoSource>, MediaError> {
         Ok(Box::new(FfmpegVideo::open(path)?))
     }
+
+    fn decode_audio(&self, path: &Path, rate: u32, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<(), MediaError> {
+        let mut ictx = open_input(path)?;
+        let stream = ictx
+            .streams()
+            .best(ff::media::Type::Audio)
+            .ok_or_else(|| MediaError::Open(format!("{}: 音声ストリームがありません", path.display())))?;
+        let index = stream.index();
+        let ctx = ff::codec::context::Context::from_parameters(stream.parameters())
+            .map_err(|e| MediaError::Open(e.to_string()))?;
+        let mut decoder = ctx.decoder().audio().map_err(|e| MediaError::Open(e.to_string()))?;
+        let mut conv = AudioConverter { rate, ctx: None, buf: Vec::new() };
+        let mut frame = ff::frame::Audio::empty();
+
+        for (s, packet) in ictx.packets() {
+            if s.index() != index {
+                continue;
+            }
+            // 壊れたパケットは読み飛ばす
+            let _ = decoder.send_packet(&packet);
+            while decoder.receive_frame(&mut frame).is_ok() {
+                if !conv.push(&mut frame, sink)? {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = decoder.send_eof();
+        while decoder.receive_frame(&mut frame).is_ok() {
+            if !conv.push(&mut frame, sink)? {
+                return Ok(());
+            }
+        }
+        conv.flush(sink)
+    }
+}
+
+/// デコードした音声フレームを、ステレオ・f32 packed・指定サンプルレートに変換する
+struct AudioConverter {
+    rate: u32,
+    /// (リサンプラ, 入力フォーマット, 入力チャンネル数, 入力サンプルレート)
+    ctx: Option<(ff::software::resampling::Context, ff::format::Sample, i32, u32)>,
+    buf: Vec<f32>,
+}
+
+impl AudioConverter {
+    fn emit(&mut self, out: &ff::frame::Audio, sink: &mut dyn FnMut(&[f32]) -> bool) -> bool {
+        let n = out.samples() * 2;
+        if n == 0 {
+            return true;
+        }
+        self.buf.clear();
+        self.buf.extend(out.data(0)[..n * 4].chunks_exact(4).map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])));
+        sink(&self.buf)
+    }
+
+    fn push(&mut self, frame: &mut ff::frame::Audio, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<bool, MediaError> {
+        // チャンネル配置が不明・並び順未指定のフレーム(WAV など)は、チャンネル数から既定の配置を補う。
+        // そのままだと swresample が内部で既定配置に置き換え、"Input changed" で失敗する
+        let layout = frame.channel_layout();
+        if layout.channels() == 0 || layout.0.order == ff::ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC {
+            let n = if layout.channels() > 0 { layout.channels() } else { i32::from(frame.channels()) };
+            frame.set_channel_layout(ff::ChannelLayout::default(n));
+        }
+        let (fmt, ch, rate) = (frame.format(), frame.channel_layout().channels(), frame.rate());
+        let reuse = matches!(&self.ctx, Some((_, f, c, r)) if *f == fmt && *c == ch && *r == rate);
+        if !reuse {
+            let ctx = ff::software::resampling::Context::get(
+                fmt,
+                frame.channel_layout(),
+                rate,
+                ff::format::Sample::F32(ff::format::sample::Type::Packed),
+                ff::ChannelLayout::default(2),
+                self.rate,
+            )
+            .map_err(|e| MediaError::Decode(format!("リサンプラの初期化に失敗: {e}")))?;
+            self.ctx = Some((ctx, fmt, ch, rate));
+        }
+        // 出力フレームはリサンプラと同じ形式で、変換後のサンプル数が収まる大きさを確保しておく
+        let capacity = frame.samples() * self.rate as usize / rate.max(1) as usize + 256;
+        let mut out = self.output_frame(capacity);
+        let (ctx, ..) = self.ctx.as_mut().unwrap();
+        ctx.run(frame, &mut out).map_err(|e| MediaError::Decode(e.to_string()))?;
+        Ok(self.emit(&out, sink))
+    }
+
+    fn output_frame(&self, samples: usize) -> ff::frame::Audio {
+        let mut out = ff::frame::Audio::new(
+            ff::format::Sample::F32(ff::format::sample::Type::Packed),
+            samples,
+            ff::ChannelLayout::default(2),
+        );
+        out.set_rate(self.rate);
+        out
+    }
+
+    fn flush(&mut self, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<(), MediaError> {
+        loop {
+            if self.ctx.is_none() {
+                return Ok(());
+            }
+            let mut out = self.output_frame(4096);
+            let (ctx, ..) = self.ctx.as_mut().unwrap();
+            ctx.flush(&mut out).map_err(|e| MediaError::Decode(e.to_string()))?;
+            if out.samples() == 0 || !self.emit(&out, sink) {
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// SwsContext は Send でないが、1 スレッドからしか同時に触らないので移動は安全

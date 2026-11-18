@@ -12,6 +12,7 @@ utl-core = { path = "crates/utl-core" }
 utl-format = { path = "crates/utl-format" }
 utl-media = { path = "crates/utl-media" }
 utl-render = { path = "crates/utl-render" }
+utl-audio = { path = "crates/utl-audio" }
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11", "accesskit"] }
 rfd = "0.15"
 encoding_rs = "0.8"

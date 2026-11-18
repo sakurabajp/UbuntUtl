@@ -31,8 +31,11 @@ impl CacheKey {
 
 struct Request {
     slot: u64,
-    key: CacheKey,
-    secs: f64,
+    path: PathBuf,
+    /// 今すぐ表示したい時刻(キャッシュ済みなら None)
+    primary: Option<f64>,
+    /// 先読みする時刻(再生中の次のフレームなど)
+    prefetch: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -112,18 +115,35 @@ impl FrameServer {
     /// `slot`(オブジェクト ID など、デコーダを使い分ける単位)で `path` の `secs` 秒のフレームを取得する。
     /// 準備できていなければデコードを要求し、同じスロットの直前のフレーム(あれば)を返す。
     pub fn get(&self, slot: u64, path: &Path, secs: f64) -> Option<VideoFrame> {
-        let key = CacheKey::new(path, secs);
+        self.get_with_prefetch(slot, path, secs, &[])
+    }
+
+    /// [`Self::get`] に加えて、`upcoming` の時刻のフレームを空き時間に先読みさせる(再生中に使う)。
+    pub fn get_with_prefetch(&self, slot: u64, path: &Path, secs: f64, upcoming: &[f64]) -> Option<VideoFrame> {
         let mut st = self.shared.state.lock().unwrap();
-        if let Some(f) = st.cache.get(&key).cloned() {
-            st.latest.insert(slot, (path.to_path_buf(), f.clone()));
-            return Some(f);
-        }
         if st.errors.contains_key(path) {
             return None;
         }
-        st.pending.insert(slot, Request { slot, key, secs });
-        self.shared.wake.notify_one();
-        st.latest.get(&slot).filter(|(p, _)| p == path).map(|(_, f)| f.clone())
+        let prefetch: Vec<f64> =
+            upcoming.iter().copied().filter(|t| !st.cache.contains_key(&CacheKey::new(path, *t))).collect();
+        let hit = st.cache.get(&CacheKey::new(path, secs)).cloned();
+        if hit.is_none() || !prefetch.is_empty() {
+            let primary = if hit.is_some() { None } else { Some(secs) };
+            st.pending.insert(slot, Request { slot, path: path.to_path_buf(), primary, prefetch });
+            self.shared.wake.notify_one();
+        }
+        match hit {
+            Some(f) => {
+                st.latest.insert(slot, (path.to_path_buf(), f.clone()));
+                Some(f)
+            }
+            None => st.latest.get(&slot).filter(|(p, _)| p == path).map(|(_, f)| f.clone()),
+        }
+    }
+
+    /// キャッシュにあるフレームだけを返す(デコードは要求しない)
+    pub fn peek(&self, path: &Path, secs: f64) -> Option<VideoFrame> {
+        self.shared.state.lock().unwrap().cache.get(&CacheKey::new(path, secs)).cloned()
     }
 
     /// 読み込みに失敗したファイルのエラー
@@ -131,10 +151,10 @@ impl FrameServer {
         self.shared.state.lock().unwrap().errors.get(path).cloned()
     }
 
-    /// 未処理の要求が無いか
+    /// 表示待ちの要求が無いか(先読みだけの要求は数えない)
     pub fn is_idle(&self) -> bool {
         let st = self.shared.state.lock().unwrap();
-        st.pending.is_empty() && st.busy == 0
+        st.busy == 0 && st.pending.values().all(|r| r.primary.is_none())
     }
 
     /// エラー記録を消して再試行できるようにする(ファイルを差し替えたとき用)
@@ -155,9 +175,38 @@ impl Drop for FrameServer {
     }
 }
 
+/// (スロット, パス) ごとのデコーダ。使用順に並べ、上限を超えたら古いものから閉じる
+#[derive(Default)]
+struct Decoders(Vec<((u64, PathBuf), Box<dyn VideoSource>)>);
+
+impl Decoders {
+    fn get(&mut self, backend: &dyn MediaBackend, slot: u64, path: &Path) -> Result<&mut Box<dyn VideoSource>, MediaError> {
+        let id = (slot, path.to_path_buf());
+        match self.0.iter().position(|(k, _)| *k == id) {
+            Some(i) => {
+                let d = self.0.remove(i);
+                self.0.push(d);
+            }
+            None => {
+                let d = backend.open_video(path)?;
+                self.0.push((id, d));
+                if self.0.len() > MAX_DECODERS {
+                    self.0.remove(0);
+                }
+            }
+        }
+        Ok(&mut self.0.last_mut().unwrap().1)
+    }
+}
+
+fn notify(shared: &Shared) {
+    if let Some(n) = shared.notify.lock().unwrap().as_ref() {
+        n();
+    }
+}
+
 fn worker_loop(backend: &dyn MediaBackend, shared: &Shared) {
-    // (スロット, パス) ごとのデコーダ。使用順に並べて古いものから閉じる
-    let mut decoders: Vec<((u64, PathBuf), Box<dyn VideoSource>)> = Vec::new();
+    let mut decoders = Decoders::default();
     loop {
         let requests: Vec<Request> = {
             let mut st = shared.state.lock().unwrap();
@@ -168,43 +217,47 @@ fn worker_loop(backend: &dyn MediaBackend, shared: &Shared) {
                 return;
             }
             let reqs: Vec<_> = st.pending.drain().map(|(_, r)| r).collect();
-            st.busy = reqs.len();
+            st.busy = reqs.iter().filter(|r| r.primary.is_some()).count();
             reqs
         };
 
-        for req in requests {
-            let id = (req.slot, req.key.path.clone());
-            let result = match decoders.iter().position(|(k, _)| *k == id) {
-                Some(i) => {
-                    let d = decoders.remove(i);
-                    decoders.push(d);
-                    Ok(())
-                }
-                None => backend.open_video(&req.key.path).map(|d| {
-                    decoders.push((id, d));
-                    if decoders.len() > MAX_DECODERS {
-                        decoders.remove(0);
-                    }
-                }),
-            }
-            .and_then(|()| decoders.last_mut().unwrap().1.frame_at(req.secs));
-
+        // 1. 表示待ちのフレームを優先して処理する
+        for req in &requests {
+            let Some(secs) = req.primary else { continue };
+            let result = decoders.get(backend, req.slot, &req.path).and_then(|d| d.frame_at(secs));
             {
                 let mut st = shared.state.lock().unwrap();
                 st.busy = st.busy.saturating_sub(1);
                 match result {
                     Ok(frame) => {
-                        st.latest.insert(req.slot, (req.key.path.clone(), frame.clone()));
-                        st.insert(req.key, frame);
+                        st.latest.insert(req.slot, (req.path.clone(), frame.clone()));
+                        st.insert(CacheKey::new(&req.path, secs), frame);
                     }
                     Err(e) => {
-                        eprintln!("{}: {e}", req.key.path.display());
-                        st.errors.insert(req.key.path, e);
+                        eprintln!("{}: {e}", req.path.display());
+                        st.errors.insert(req.path.clone(), e);
                     }
                 }
             }
-            if let Some(n) = shared.notify.lock().unwrap().as_ref() {
-                n();
+            notify(shared);
+        }
+
+        // 2. 空き時間に先読みする。新しい要求が来たら中断して 1 に戻る
+        'prefetch: for req in &requests {
+            for &secs in &req.prefetch {
+                {
+                    let st = shared.state.lock().unwrap();
+                    if !st.pending.is_empty() || st.shutdown {
+                        break 'prefetch;
+                    }
+                    if st.cache.contains_key(&CacheKey::new(&req.path, secs)) || st.errors.contains_key(&req.path) {
+                        continue;
+                    }
+                }
+                match decoders.get(backend, req.slot, &req.path).and_then(|d| d.frame_at(secs)) {
+                    Ok(frame) => shared.state.lock().unwrap().insert(CacheKey::new(&req.path, secs), frame),
+                    Err(_) => break,
+                }
             }
         }
     }
