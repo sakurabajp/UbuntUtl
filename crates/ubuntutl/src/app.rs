@@ -927,6 +927,9 @@ impl UtlApp {
                     self.dialogs.exo_export = true;
                     ui.close();
                 }
+                ui.separator();
+                ui.checkbox(&mut self.settings.hw_decode, "ハードウェアデコード (VA-API)")
+                    .on_hover_text(format!("状態: {}\n切り替えは、これから開く動画に効きます", utl_media::hw_decode_status()));
             });
         });
     }
@@ -1068,6 +1071,8 @@ impl eframe::App for UtlApp {
             self.add_file(&p, drop_layer);
         }
 
+        // これから開くデコーダに効く(開いているものはそのまま)
+        utl_media::set_hw_decode(if self.settings.hw_decode { utl_media::HwDecode::Auto } else { utl_media::HwDecode::Off });
         self.handle_shortcuts(ctx);
         self.warm_audio_clips();
         self.tick_playback(ctx);

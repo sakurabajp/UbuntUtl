@@ -55,6 +55,8 @@ pub struct Settings {
     pub use_proxy: bool,
     /// 作成するプロキシの高さ
     pub proxy_height: u32,
+    /// ハードウェアデコード(VA-API)を使う
+    pub hw_decode: bool,
     /// 最近使ったファイル(新しい順)
     pub recent: Vec<PathBuf>,
 }
@@ -69,6 +71,7 @@ impl Default for Settings {
             preview_quality: PreviewQuality::Auto,
             use_proxy: true,
             proxy_height: utl_media::proxy::DEFAULT_HEIGHT,
+            hw_decode: true,
             recent: Vec::new(),
         }
     }
@@ -147,6 +150,7 @@ impl Settings {
         pv.push("quality", self.preview_quality.key());
         pv.push("use_proxy", if self.use_proxy { "1" } else { "0" });
         pv.push("proxy_height", self.proxy_height.to_string());
+        pv.push("hw_decode", if self.hw_decode { "1" } else { "0" });
         doc.sections.push(pv);
 
         let mut rc = Section::new("recent");
@@ -177,6 +181,7 @@ impl Settings {
         if let Some(pv) = doc.section("preview") {
             s.preview_quality = PreviewQuality::parse(pv.get("quality").unwrap_or(""));
             s.use_proxy = pv.get("use_proxy").is_none_or(|v| v.trim() != "0");
+            s.hw_decode = pv.get("hw_decode").is_none_or(|v| v.trim() != "0");
             s.proxy_height = pv.get("proxy_height").and_then(|v| v.trim().parse().ok()).unwrap_or(s.proxy_height).clamp(144, 2160);
         }
         if let Some(rc) = doc.section("recent") {
@@ -201,6 +206,7 @@ mod tests {
         s.preview_quality = PreviewQuality::Half;
         s.use_proxy = false;
         s.proxy_height = 360;
+        s.hw_decode = false;
         s.recent = vec!["/tmp/a.utl".into(), "/tmp/b c.exo".into()];
         assert_eq!(Settings::from_ini(&s.to_ini()), s);
         // 壊れた・空の設定ファイルでも既定値で起動できる

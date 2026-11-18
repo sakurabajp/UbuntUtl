@@ -1,5 +1,6 @@
 //! FFmpeg (libavformat / libavcodec / libswscale) バックエンド。
 
+use crate::hw;
 use crate::{MediaBackend, MediaError, MediaInfo, VideoFrame, VideoSource};
 use ffmpeg_next as ff;
 use std::path::Path;
@@ -190,10 +191,40 @@ pub struct FfmpegVideo {
     /// デコーダが最後に出力したフレームの時刻(返していないものも含む)
     pub(crate) cursor: Option<f64>,
     eof: bool,
+    /// 試しにデコードして戻したフレーム(次の next_raw で返す)と、その時刻
+    peeked: Option<(ff::frame::Video, f64)>,
+    /// ハードウェアデコードを設定したデバイス種別(実際に使われるかは形式による)
+    hw: Option<hw::Kind>,
+}
+
+/// ハードウェアでデコードしたフレームの累計(動作確認用)
+static HW_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn hw_decoded_frames() -> u64 {
+    HW_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl FfmpegVideo {
+    /// 動画を開く。ハードウェアデコードが有効なら試し、最初のフレームを取れなければソフトウェアで開き直す
     pub(crate) fn open(path: &Path) -> Result<Self, MediaError> {
+        if let Some(kind) = hw::Kind::of(crate::hw_decode()) {
+            match Self::open_with(path, Some(kind)) {
+                Ok(mut v) if v.hw.is_some() => match v.next_raw() {
+                    Ok(Some(frame)) => {
+                        v.peeked = Some((frame, v.cursor.unwrap_or(0.0)));
+                        return Ok(v);
+                    }
+                    Ok(None) => return Ok(v),
+                    Err(e) => eprintln!("{}: ハードウェアデコードに失敗したためソフトウェアで開き直します: {e}", path.display()),
+                },
+                Ok(v) => return Ok(v),
+                Err(e) => eprintln!("{}: ハードウェアデコードを使えません: {e}", path.display()),
+            }
+        }
+        Self::open_with(path, None)
+    }
+
+    fn open_with(path: &Path, hw_kind: Option<hw::Kind>) -> Result<Self, MediaError> {
         let ictx = open_input(path)?;
         let stream = ictx
             .streams()
@@ -210,6 +241,25 @@ impl FfmpegVideo {
             kind: ff::codec::threading::Type::Frame,
             count: 0,
         });
+        // ハードウェアデコード: デバイスと出力形式の選択を設定する(対応しないコーデックでは何もしない)
+        let mut hw_used = None;
+        if let Some(kind) = hw_kind
+            && let Some(codec) = ff::decoder::find(ctx.id())
+            // SAFETY: 見つかったコーデックへのポインタは静的に有効
+            && hw::codec_supports(unsafe { codec.as_ptr() }, kind)
+        {
+            // デバイスを作れない環境では黙ってソフトウェアにする(理由は設定画面に表示する)
+            if let Ok(dev) = hw::device_ref(kind) {
+                // SAFETY: 未オープンのコンテキストに、所有権ごとデバイス参照と選択関数を渡す
+                unsafe {
+                    let p = ctx.as_mut_ptr();
+                    (*p).hw_device_ctx = dev;
+                    (*p).opaque = kind.pix_fmt() as i32 as usize as *mut std::ffi::c_void;
+                    (*p).get_format = Some(hw::get_format);
+                }
+                hw_used = Some(kind);
+            }
+        }
         let decoder = ctx.decoder().video().map_err(|e| MediaError::Open(e.to_string()))?;
         Ok(Self {
             ictx,
@@ -222,6 +272,8 @@ impl FfmpegVideo {
             last: None,
             cursor: None,
             eof: false,
+            peeked: None,
+            hw: hw_used,
         })
     }
 
@@ -232,17 +284,26 @@ impl FfmpegVideo {
         self.decoder.flush();
         self.cursor = None;
         self.eof = false;
+        self.peeked = None;
         Ok(())
     }
 
     /// 次のフレームをデコードする(変換はしない)。終端なら None
     pub(crate) fn next_raw(&mut self) -> Result<Option<ff::frame::Video>, MediaError> {
+        if let Some((frame, cursor)) = self.peeked.take() {
+            self.cursor = Some(cursor);
+            return Ok(Some(frame));
+        }
         let mut frame = ff::frame::Video::empty();
         loop {
             if self.decoder.receive_frame(&mut frame).is_ok() {
                 let ts = frame.timestamp().or(frame.pts()).unwrap_or(0);
                 self.cursor = Some(ts as f64 * self.time_base);
-                return Ok(Some(frame));
+                if matches!(frame.format(), ff::format::Pixel::VAAPI | ff::format::Pixel::VULKAN) {
+                    HW_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                // GPU 上のフレームなら CPU へ写す
+                return hw::download(frame).map(Some).map_err(MediaError::Decode);
             }
             if self.eof {
                 return Ok(None);

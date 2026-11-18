@@ -11,6 +11,8 @@ mod encode;
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg;
 #[cfg(feature = "ffmpeg")]
+mod hw;
+#[cfg(feature = "ffmpeg")]
 pub mod proxy;
 mod server;
 
@@ -20,7 +22,7 @@ pub use encode::{EncodeSettings, Mp4Writer};
 pub use server::{FrameServer, Notify};
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use utl_core::{FrameRate, ObjectKind};
 
@@ -62,6 +64,84 @@ impl std::fmt::Display for MediaError {
 }
 
 impl std::error::Error for MediaError {}
+
+/// ハードウェアデコードの使い方
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HwDecode {
+    /// 常にソフトウェアでデコードする
+    Off,
+    /// VA-API が使えれば使う(使えない環境・形式ではソフトウェア)
+    Auto,
+    /// Vulkan Video を試す(実験用。環境変数 UTL_HWDEC=vulkan で選ぶ)
+    Vulkan,
+}
+
+impl HwDecode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => HwDecode::Off,
+            2 => HwDecode::Vulkan,
+            _ => HwDecode::Auto,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "no" | "sw" => Some(HwDecode::Off),
+            "1" | "auto" | "vaapi" | "on" => Some(HwDecode::Auto),
+            "vulkan" => Some(HwDecode::Vulkan),
+            _ => None,
+        }
+    }
+}
+
+static HW_DECODE: AtomicU8 = AtomicU8::new(1);
+
+/// これから開くデコーダのハードウェアデコード設定(開いているデコーダには影響しない)。
+/// 環境変数 `UTL_HWDEC`(off / auto / vulkan)があればそちらを優先する
+pub fn set_hw_decode(mode: HwDecode) {
+    HW_DECODE.store(mode as u8, Ordering::Relaxed);
+}
+
+pub fn hw_decode() -> HwDecode {
+    static ENV: std::sync::OnceLock<Option<HwDecode>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("UTL_HWDEC").ok().and_then(|v| HwDecode::parse(&v)))
+        .unwrap_or_else(|| HwDecode::from_u8(HW_DECODE.load(Ordering::Relaxed)))
+}
+
+/// これまでにハードウェアでデコードしたフレーム数(実際に使われているかの確認用)
+pub fn hw_decoded_frames() -> u64 {
+    #[cfg(feature = "ffmpeg")]
+    {
+        ffmpeg::hw_decoded_frames()
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        0
+    }
+}
+
+/// ハードウェアデコードの状態(設定画面などの表示用)
+pub fn hw_decode_status() -> String {
+    #[cfg(feature = "ffmpeg")]
+    {
+        match hw::Kind::of(hw_decode()) {
+            None => "オフ(ソフトウェアでデコード)".into(),
+            Some(k) => match hw::status(k) {
+                Ok(()) => format!(
+                    "{} デバイスを利用できます(対応していない形式はソフトウェア。これまで {} フレームをハードウェアでデコード)",
+                    k.label(),
+                    hw_decoded_frames()
+                ),
+                Err(e) => format!("使用できません: {e}"),
+            },
+        }
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        "使用できません".into()
+    }
+}
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
