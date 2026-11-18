@@ -1,9 +1,13 @@
 //! UbuntUtl — Ubuntu 向けレイヤー型動画編集ソフト。
 //!
-//! 使い方: `ubuntutl [project.utl | objects.exo]`
+//! 使い方:
+//! - `ubuntutl [project.utl | objects.exo]` … 編集画面を開く
+//! - `ubuntutl --export <project> <out.mp4> [...]` … 画面を開かずに動画を書き出す
 
 mod app;
+mod cli;
 mod dialogs;
+mod export_ui;
 mod fonts;
 mod preview;
 mod properties;
@@ -12,6 +16,10 @@ mod timeline;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some(code) = cli::run(&args) {
+        std::process::exit(code);
+    }
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

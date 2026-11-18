@@ -1,0 +1,13 @@
+[package]
+name = "utl-export"
+description = "プロジェクトを動画ファイル(mp4 / H.264 + AAC)に書き出す"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+utl-core.workspace = true
+utl-media.workspace = true
+utl-render.workspace = true
+utl-audio.workspace = true
+pollster = "0.4"

@@ -1,6 +1,6 @@
 //! アプリケーション状態・メニュー・ショートカット・ファイル操作。
 
-use crate::{dialogs, fonts, preview, properties, timeline};
+use crate::{dialogs, export_ui, fonts, preview, properties, timeline};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,6 +57,7 @@ pub struct UtlApp {
     audio: Option<AudioEngine>,
     pub path_map: PathMap,
     pub dialogs: dialogs::DialogState,
+    pub export: export_ui::ExportState,
     pub status: String,
     allow_close: bool,
     title: String,
@@ -90,6 +91,7 @@ impl UtlApp {
             audio,
             path_map: PathMap::default(),
             dialogs: dialogs::DialogState::default(),
+            export: export_ui::ExportState::default(),
             status,
             allow_close: false,
             title: String::new(),
@@ -570,6 +572,12 @@ impl UtlApp {
                     ui.close();
                 }
                 ui.separator();
+                let busy = self.export.is_running();
+                if ui.add_enabled(!busy, egui::Button::new("動画ファイルを出力…")).clicked() {
+                    self.export.open = true;
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("終了").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     ui.close();
@@ -718,6 +726,7 @@ impl eframe::App for UtlApp {
             .show(ctx, |ui| preview::show(self, ui));
 
         dialogs::show(self, ctx);
+        export_ui::show(self, ctx);
 
         // ポインタを離し、テキスト入力も終わったら編集のまとまりを区切る
         if self.in_edit && !ctx.input(|i| i.pointer.any_down()) && !ctx.wants_keyboard_input() {

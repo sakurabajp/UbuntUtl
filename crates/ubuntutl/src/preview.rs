@@ -18,6 +18,11 @@ impl GpuPreview {
         Self { render_state: render_state.clone(), compositor, texture: None }
     }
 
+    /// 動画出力など、別スレッドで GPU を使うためのデバイス
+    pub fn device_queue(&self) -> (wgpu::Device, wgpu::Queue) {
+        (self.render_state.device.clone(), self.render_state.queue.clone())
+    }
+
     /// 出力テクスチャを egui に登録する(サイズ変更で作り直されたら差し替える)
     fn texture_id(&mut self) -> egui::TextureId {
         let generation = self.compositor.output_generation();

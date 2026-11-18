@@ -1,0 +1,95 @@
+//! コマンドラインからの書き出し(画面を開かない)。
+//!
+//! `ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--no-audio] [--range START-END]`
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use utl_export::{ExportOptions, ExportProgress};
+use utl_format::{exo, native, ExoOptions};
+
+const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--no-audio] [--range 開始-終了(1 始まり)]";
+
+fn load(path: &Path) -> Result<utl_core::Project, String> {
+    let is_exo = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exo"));
+    let loaded = if is_exo { exo::import(path, &ExoOptions::default()) } else { native::load(path) }.map_err(|e| format!("{}: {e}", path.display()))?;
+    for w in &loaded.warnings {
+        eprintln!("警告: {w}");
+    }
+    Ok(loaded.project)
+}
+
+/// `--export` で始まる引数なら書き出しを行い、終了コードを返す。それ以外は None
+pub fn run(args: &[String]) -> Option<i32> {
+    if args.get(1).map(String::as_str) != Some("--export") {
+        return None;
+    }
+    Some(match export(&args[2..]) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("エラー: {e}");
+            1
+        }
+    })
+}
+
+fn export(args: &[String]) -> Result<(), String> {
+    let mut positional = Vec::new();
+    let (mut crf, mut preset, mut audio, mut range) = (20u8, "medium".to_string(), true, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--crf" => crf = it.next().and_then(|v| v.parse().ok()).ok_or(USAGE)?,
+            "--preset" => preset = it.next().cloned().ok_or(USAGE)?,
+            "--no-audio" => audio = false,
+            "--range" => {
+                let v = it.next().ok_or(USAGE)?;
+                let (s, e) = v.split_once('-').ok_or(USAGE)?;
+                let (s, e): (u64, u64) = (s.parse().map_err(|_| USAGE)?, e.parse().map_err(|_| USAGE)?);
+                range = Some((s.max(1) - 1, e.max(1) - 1));
+            }
+            _ => positional.push(PathBuf::from(a)),
+        }
+    }
+    let [input, output] = positional.as_slice() else { return Err(USAGE.into()) };
+
+    let project = load(input)?;
+    let mut opts = ExportOptions::whole(&project);
+    if let Some((s, e)) = range {
+        opts.start = s;
+        opts.end = e;
+    }
+    opts.crf = crf;
+    opts.preset = preset;
+    opts.audio = audio;
+
+    let (device, queue) = utl_export::headless_gpu()?;
+    let progress = Arc::new(ExportProgress::default());
+    let p = progress.clone();
+    let out = output.clone();
+    let worker = std::thread::spawn(move || utl_export::export(device, queue, &project, &out, &opts, &p));
+    while !worker.is_finished() {
+        std::thread::sleep(Duration::from_millis(500));
+        eprint!(
+            "\r{} {}/{} ({:.0}%)   ",
+            progress.phase(),
+            progress.done.load(Ordering::Relaxed),
+            progress.total.load(Ordering::Relaxed),
+            progress.ratio() * 100.0
+        );
+    }
+    eprintln!();
+    let report = worker.join().map_err(|_| "書き出し中に異常終了しました".to_string())??;
+    for w in &report.warnings {
+        eprintln!("警告: {w}");
+    }
+    eprintln!(
+        "{} に {} フレームを出力しました({:.1} 秒, {})",
+        output.display(),
+        report.frames,
+        report.elapsed.as_secs_f64(),
+        report.video_encoder
+    );
+    Ok(())
+}

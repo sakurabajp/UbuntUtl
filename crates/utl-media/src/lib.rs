@@ -7,8 +7,13 @@
 //! `sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config clang`
 
 #[cfg(feature = "ffmpeg")]
+mod encode;
+#[cfg(feature = "ffmpeg")]
 mod ffmpeg;
 mod server;
+
+#[cfg(feature = "ffmpeg")]
+pub use encode::{EncodeSettings, Mp4Writer};
 
 pub use server::{FrameServer, Notify};
 

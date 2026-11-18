@@ -1,0 +1,144 @@
+//! 実際に mp4 を書き出し、それをデコードして中身を確かめる。
+//! GPU アダプタや ffmpeg コマンドが無い環境ではスキップする。
+
+use std::path::PathBuf;
+use std::process::Command;
+use utl_core::{Color, FrameRate, ObjectKind, Project, ProjectSettings, TimelineObject, Track, Value};
+use utl_export::{export, headless_gpu, ExportOptions, ExportProgress};
+
+fn tmp(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+fn ffmpeg(args: &[&str], out: &PathBuf) -> bool {
+    Command::new("ffmpeg").args(["-y", "-loglevel", "error"]).args(args).arg(out).status().is_ok_and(|s| s.success())
+}
+
+fn background(p: &mut Project, start: u64, end: u64, color: &str) {
+    let mut o = TimelineObject::new(ObjectKind::Shape, 0, start, end);
+    let src = o.source_mut().unwrap();
+    src.set("type", Value::Int(0));
+    src.set("color", Value::Color(Color::parse_hex(color).unwrap()));
+    p.add(o);
+}
+
+fn center_rgb(f: &utl_media::VideoFrame) -> [i32; 3] {
+    let i = ((f.width * (f.height / 2) + f.width / 2) * 4) as usize;
+    [f.rgba[i] as i32, f.rgba[i + 1] as i32, f.rgba[i + 2] as i32]
+}
+
+fn near(a: [i32; 3], b: [i32; 3], tol: i32) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
+}
+
+#[test]
+fn export_shapes_and_audio() {
+    let Ok((device, queue)) = headless_gpu() else {
+        eprintln!("GPU が無いためスキップ");
+        return;
+    };
+    let sine = tmp("export_sine.wav");
+    if !ffmpeg(&["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2"], &sine) {
+        eprintln!("ffmpeg コマンドが無いためスキップ");
+        return;
+    }
+
+    // 1 秒(30 フレーム): 前半 赤、後半 青。音声は全体に 440Hz
+    let mut p = Project::new(ProjectSettings { width: 128, height: 72, rate: FrameRate::new(30, 1), ..Default::default() });
+    background(&mut p, 0, 14, "ff0000");
+    background(&mut p, 15, 29, "0000ff");
+    let mut a = TimelineObject::new(ObjectKind::Audio, 1, 0, 29);
+    a.source_mut().unwrap().set("file", Value::Path(sine.to_string_lossy().into_owned()));
+    p.add(a);
+
+    let out = tmp("export_shapes.mp4");
+    let progress = ExportProgress::default();
+    let report = export(device, queue, &p, &out, &ExportOptions::whole(&p), &progress).unwrap();
+    assert_eq!(report.frames, 30);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(progress.ratio(), 1.0);
+
+    let backend = utl_media::default_backend();
+    let info = backend.probe(&out).unwrap();
+    assert_eq!((info.width, info.height), (128, 72));
+    assert!((info.fps() - 30.0).abs() < 0.01);
+    assert!(info.has_audio);
+    assert!((info.duration_secs.unwrap() - 1.0).abs() < 0.1, "{:?}", info.duration_secs);
+
+    let mut v = backend.open_video(&out).unwrap();
+    assert!(near(center_rgb(&v.frame_at(5.0 / 30.0).unwrap()), [255, 0, 0], 12));
+    assert!(near(center_rgb(&v.frame_at(14.0 / 30.0).unwrap()), [255, 0, 0], 12));
+    assert!(near(center_rgb(&v.frame_at(15.0 / 30.0).unwrap()), [0, 0, 255], 12));
+
+    let mut samples = Vec::new();
+    backend.decode_audio(&out, 48000, &mut |c| {
+        samples.extend_from_slice(c);
+        true
+    })
+    .unwrap();
+    let frames = samples.len() / 2;
+    assert!((frames as i64 - 48000).abs() < 2048, "frames={frames}");
+    let peak = samples[20000..40000].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 0.08, "peak={peak}");
+}
+
+/// 動画素材は、正確なフレームを待ってから合成されること
+#[test]
+fn export_video_frame_accurate() {
+    let Ok((device, queue)) = headless_gpu() else { return };
+    // 各フレームの赤成分 = フレーム番号 * 4(0〜236)
+    let clip = tmp("export_src.mp4");
+    if !ffmpeg(
+        &["-f", "lavfi", "-i", "color=c=black:s=64x64:r=30:d=2,format=rgb24,geq=r='N*4':g=0:b=0", "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv444p", "-qp", "0"],
+        &clip,
+    ) {
+        return;
+    }
+    let mut p = Project::new(ProjectSettings { width: 64, height: 64, rate: FrameRate::new(30, 1), ..Default::default() });
+    let mut o = TimelineObject::new(ObjectKind::Video, 0, 0, 59);
+    o.source_mut().unwrap().set("file", Value::Path(clip.to_string_lossy().into_owned()));
+    // 再生位置 11 フレーム目から
+    o.source_mut().unwrap().set("再生位置", Value::Track(Track::fixed(11.0)));
+    p.add(o);
+
+    let out = tmp("export_video.mp4");
+    let mut opts = ExportOptions::whole(&p);
+    opts.audio = false;
+    opts.crf = 0;
+    opts.end = 39;
+    export(device, queue, &p, &out, &opts, &ExportProgress::default()).unwrap();
+
+    let backend = utl_media::default_backend();
+    assert!(!backend.probe(&out).unwrap().has_audio);
+    let mut v = backend.open_video(&out).unwrap();
+    for k in [0u32, 1, 7, 20, 39] {
+        let red = center_rgb(&v.frame_at(k as f64 / 30.0).unwrap())[0];
+        let expect = ((k + 10) * 4) as i32;
+        assert!((red - expect).abs() <= 8, "出力 {k} フレーム目: red={red} expect={expect}");
+    }
+}
+
+#[test]
+fn cancel_removes_partial_file() {
+    let Ok((device, queue)) = headless_gpu() else { return };
+    let mut p = Project::new(ProjectSettings { width: 64, height: 64, ..Default::default() });
+    background(&mut p, 0, 299, "00ff00");
+    let out = tmp("export_cancel.mp4");
+    let _ = std::fs::remove_file(&out);
+    let progress = ExportProgress::default();
+    progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = export(device, queue, &p, &out, &ExportOptions::whole(&p), &progress);
+    assert!(r.is_err());
+    assert!(!out.exists());
+    assert!(!tmp(".export_cancel.part.mp4").exists());
+
+    // 奇数サイズはエラーになる
+    let (device, queue) = headless_gpu().unwrap();
+    let p2 = {
+        let mut p = Project::new(ProjectSettings { width: 63, height: 64, ..Default::default() });
+        background(&mut p, 0, 9, "00ff00");
+        p
+    };
+    let e = export(device, queue, &p2, &out, &ExportOptions::whole(&p2), &ExportProgress::default()).unwrap_err();
+    assert!(e.contains("偶数"), "{e}");
+}

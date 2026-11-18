@@ -3581,6 +3581,7 @@ dependencies = [
  "rfd",
  "utl-audio",
  "utl-core",
+ "utl-export",
  "utl-format",
  "utl-media",
  "utl-render",
@@ -3679,6 +3680,17 @@ dependencies = [
 [[package]]
 name = "utl-core"
 version = "0.1.0"
+
+[[package]]
+name = "utl-export"
+version = "0.1.0"
+dependencies = [
+ "pollster",
+ "utl-audio",
+ "utl-core",
+ "utl-media",
+ "utl-render",
+]
 
 [[package]]
 name = "utl-format"

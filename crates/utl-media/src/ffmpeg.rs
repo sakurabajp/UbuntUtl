@@ -165,7 +165,8 @@ impl AudioConverter {
 }
 
 /// SwsContext は Send でないが、1 スレッドからしか同時に触らないので移動は安全
-struct Scaler(ff::software::scaling::Context, ff::format::Pixel, u32, u32);
+/// (変換器, 入力フォーマット, 幅, 高さ, 色空間の係数, リミテッドレンジか)
+struct Scaler(ff::software::scaling::Context, ff::format::Pixel, u32, u32, i32, bool);
 // SAFETY: SwsContext はスレッドローカルな状態を持たず、FfmpegVideo は &mut 経由でのみ使われる
 unsafe impl Send for Scaler {}
 
@@ -260,7 +261,8 @@ impl FfmpegVideo {
 
     fn convert(&mut self, frame: &ff::frame::Video, pts_secs: f64) -> Result<VideoFrame, MediaError> {
         let (w, h, fmt) = (frame.width(), frame.height(), frame.format());
-        let needs_new = !matches!(&self.scaler, Some(Scaler(_, f, sw, sh)) if *f == fmt && *sw == w && *sh == h);
+        let (coef, limited) = yuv_colorspace(frame);
+        let needs_new = !matches!(&self.scaler, Some(Scaler(_, f, sw, sh, c, l)) if *f == fmt && *sw == w && *sh == h && *c == coef && *l == limited);
         if needs_new {
             let ctx = ff::software::scaling::Context::get(
                 fmt,
@@ -272,7 +274,13 @@ impl FfmpegVideo {
                 ff::software::scaling::Flags::BILINEAR,
             )
             .map_err(|e| MediaError::Decode(format!("色変換の初期化に失敗: {e}")))?;
-            self.scaler = Some(Scaler(ctx, fmt, w, h));
+            // 既定の BT.601 ではなく、素材の色空間・レンジで RGB(フルレンジ)に変換する
+            // SAFETY: 有効な SwsContext に係数を設定する
+            unsafe {
+                let c = ff::ffi::sws_getCoefficients(coef);
+                ff::ffi::sws_setColorspaceDetails(ctx.as_ptr() as *mut _, c, i32::from(!limited), c, 1, 0, 1 << 16, 1 << 16);
+            }
+            self.scaler = Some(Scaler(ctx, fmt, w, h, coef, limited));
         }
         let mut rgba = ff::frame::Video::empty();
         let Scaler(scaler, ..) = self.scaler.as_mut().unwrap();
@@ -288,6 +296,26 @@ impl FfmpegVideo {
         }
         Ok(VideoFrame::new(w, h, pts_secs, out))
     }
+}
+
+/// YUV フレームの色空間(swscale の係数番号)と、リミテッドレンジかどうか。
+/// 指定が無い場合は、HD 以上なら BT.709、それ未満なら BT.601 とみなす(一般的な慣習)
+fn yuv_colorspace(frame: &ff::frame::Video) -> (i32, bool) {
+    use ff::color::{Range, Space};
+    let coef = match frame.color_space() {
+        Space::BT709 => ff::ffi::SWS_CS_ITU709,
+        Space::BT470BG | Space::SMPTE170M => ff::ffi::SWS_CS_ITU601,
+        Space::SMPTE240M => ff::ffi::SWS_CS_SMPTE240M,
+        Space::BT2020NCL | Space::BT2020CL => ff::ffi::SWS_CS_BT2020,
+        _ if frame.height() >= 720 => ff::ffi::SWS_CS_ITU709,
+        _ => ff::ffi::SWS_CS_ITU601,
+    };
+    // JPEG 系のピクセル形式(yuvj420p など)はフルレンジ
+    let jpeg_fmt = matches!(
+        frame.format(),
+        ff::format::Pixel::YUVJ420P | ff::format::Pixel::YUVJ422P | ff::format::Pixel::YUVJ444P | ff::format::Pixel::YUVJ440P
+    );
+    (coef, frame.color_range() != Range::JPEG && !jpeg_fmt)
 }
 
 impl VideoSource for FfmpegVideo {

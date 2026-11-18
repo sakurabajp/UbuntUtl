@@ -1,0 +1,205 @@
+//! 動画ファイル出力のダイアログと、バックグラウンドの書き出しジョブ。
+
+use crate::app::UtlApp;
+use eframe::egui::{self, DragValue};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use utl_export::{ExportOptions, ExportProgress, ExportReport};
+
+const PRESETS: [&str; 9] = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
+
+/// 出力設定ダイアログの入力内容(1 始まりの表示用フレーム)
+pub struct ExportForm {
+    whole: bool,
+    start: u64,
+    end: u64,
+    crf: u8,
+    preset: String,
+    audio: bool,
+}
+
+impl Default for ExportForm {
+    fn default() -> Self {
+        Self { whole: true, start: 1, end: 1, crf: 20, preset: "medium".into(), audio: true }
+    }
+}
+
+pub struct ExportJob {
+    progress: Arc<ExportProgress>,
+    handle: Option<JoinHandle<Result<ExportReport, String>>>,
+    path: PathBuf,
+    started: Instant,
+}
+
+#[derive(Default)]
+pub struct ExportState {
+    /// 設定ダイアログを開いているか
+    pub open: bool,
+    form: ExportForm,
+    job: Option<ExportJob>,
+}
+
+impl ExportState {
+    pub fn is_running(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
+fn fmt_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
+    settings_window(app, ctx);
+    progress_window(app, ctx);
+}
+
+fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
+    if !app.export.open {
+        return;
+    }
+    let len = app.project.length();
+    let rate = app.project.settings.rate;
+    let mut open = true;
+    let mut start = false;
+    let form = &mut app.export.form;
+    egui::Window::new("動画ファイルを出力").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let s = &app.project.settings;
+        ui.label(format!("mp4(H.264 + AAC)  {}x{}  {:.3}fps", s.width, s.height, rate.fps()));
+        ui.add_space(6.0);
+        egui::Grid::new("export_form").num_columns(2).show(ui, |ui| {
+            ui.label("範囲");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut form.whole, true, "全体");
+                ui.radio_value(&mut form.whole, false, "指定");
+            });
+            ui.end_row();
+            if !form.whole {
+                ui.label("");
+                ui.horizontal(|ui| {
+                    ui.add(DragValue::new(&mut form.start).range(1..=len.max(1)));
+                    ui.label("〜");
+                    let lo = form.start;
+                    ui.add(DragValue::new(&mut form.end).range(lo..=len.max(1)));
+                    ui.label("フレーム");
+                });
+                ui.end_row();
+            }
+            ui.label("画質(CRF)");
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut form.crf, 0..=40));
+                ui.weak("小さいほど高画質・大きなファイル(18〜23 が目安)");
+            });
+            ui.end_row();
+            ui.label("速度");
+            egui::ComboBox::from_id_salt("preset").selected_text(form.preset.as_str()).show_ui(ui, |ui| {
+                for p in PRESETS {
+                    ui.selectable_value(&mut form.preset, p.to_string(), p);
+                }
+            });
+            ui.end_row();
+            ui.label("音声");
+            ui.checkbox(&mut form.audio, "含める");
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        if !s.width.is_multiple_of(2) || !s.height.is_multiple_of(2) {
+            ui.colored_label(egui::Color32::LIGHT_RED, "画像サイズは縦横とも偶数にしてください(プロジェクト設定で変更)");
+        } else if len == 0 {
+            ui.colored_label(egui::Color32::LIGHT_RED, "オブジェクトがありません");
+        } else if ui.button("出力先を選んで開始…").clicked() {
+            start = true;
+        }
+    });
+    app.export.open = open && !start;
+    if start {
+        start_job(app);
+    }
+}
+
+fn start_job(app: &mut UtlApp) {
+    let Some((device, queue)) = app.gpu.as_ref().map(|g| g.device_queue()) else {
+        app.dialogs.show_message("出力できません", vec!["GPU を初期化できていません".into()]);
+        return;
+    };
+    let stem = app
+        .path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map_or_else(|| "untitled".into(), |s| s.to_string_lossy().into_owned());
+    let Some(mut path) = rfd::FileDialog::new().add_filter("MP4 動画", &["mp4"]).set_file_name(format!("{stem}.mp4")).save_file() else {
+        return;
+    };
+    if path.extension().is_none() {
+        path.set_extension("mp4");
+    }
+    let f = &app.export.form;
+    let mut opts = ExportOptions::whole(&app.project);
+    if !f.whole {
+        opts.start = f.start.saturating_sub(1);
+        opts.end = f.end.saturating_sub(1).max(opts.start);
+    }
+    opts.crf = f.crf;
+    opts.preset = f.preset.clone();
+    opts.audio = f.audio;
+
+    let progress = Arc::new(ExportProgress::default());
+    let project = app.project.clone();
+    let (p, out) = (progress.clone(), path.clone());
+    let handle = std::thread::Builder::new()
+        .name("utl-export".into())
+        .spawn(move || utl_export::export(device, queue, &project, &out, &opts, &p))
+        .ok();
+    app.export.job = Some(ExportJob { progress, handle, path, started: Instant::now() });
+    app.status = "動画を出力しています…".into();
+}
+
+fn progress_window(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some(job) = app.export.job.as_mut() else { return };
+    // 終わっていれば結果を表示
+    if job.handle.as_ref().is_none_or(|h| h.is_finished()) {
+        let result = job.handle.take().map_or_else(|| Err("書き出しスレッドを起動できませんでした".into()), |h| h.join().unwrap_or_else(|_| Err("書き出し中に異常終了しました".into())));
+        let path = job.path.clone();
+        app.export.job = None;
+        match result {
+            Ok(r) => {
+                let mut lines = vec![
+                    format!("{}", path.display()),
+                    format!("{} フレーム / 所要時間 {} / エンコーダ {}", r.frames, fmt_duration(r.elapsed), r.video_encoder),
+                ];
+                lines.extend(r.warnings.into_iter().map(|w| format!("警告: {w}")));
+                app.status = format!("出力しました: {}", path.display());
+                app.dialogs.show_message("動画ファイルを出力しました", lines);
+            }
+            Err(e) => {
+                app.status = format!("出力できませんでした: {e}");
+                app.dialogs.show_message("動画ファイルを出力できませんでした", vec![e]);
+            }
+        }
+        return;
+    }
+
+    let p = &job.progress;
+    let (done, total) = (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
+    let elapsed = job.started.elapsed();
+    egui::Window::new("出力中").collapsible(false).resizable(false).show(ctx, |ui| {
+        ui.label(job.path.display().to_string());
+        ui.label(p.phase());
+        ui.add(egui::ProgressBar::new(p.ratio()).show_percentage().desired_width(360.0));
+        let eta = if done > 0 && total > done {
+            let per = elapsed.as_secs_f64() / done as f64;
+            format!(" / 残り約 {}", fmt_duration(Duration::from_secs_f64(per * (total - done) as f64)))
+        } else {
+            String::new()
+        };
+        ui.label(format!("{done} / {total} フレーム  経過 {}{eta}", fmt_duration(elapsed)));
+        if ui.button("中断").clicked() {
+            p.cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    ctx.request_repaint_after(Duration::from_millis(100));
+}
