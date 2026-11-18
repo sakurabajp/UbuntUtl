@@ -320,6 +320,54 @@ pub fn parse_spans(s: &TextStyle) -> Vec<Span> {
     out
 }
 
+/// テキスト中の制御文字の認識結果(入力欄の下に表示して、書き間違いに気付けるようにする)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TagReport {
+    /// 色(`<#…>`)・大きさ/フォント(`<s…>`)・未対応で取り除いたもの(`<r>` など)の数
+    pub colors: usize,
+    pub sizes: usize,
+    pub ignored: usize,
+    /// 制御文字に見えるが解釈できなかったもの(`<#zz>` など)
+    pub invalid: Vec<String>,
+    /// 全角の「＜」「＃」などで書かれていて、制御文字にならないもの
+    pub fullwidth: Vec<String>,
+}
+
+pub fn tag_report(text: &str) -> TagReport {
+    let base = Span { text: String::new(), size: 34.0, font: String::new(), bold: false, italic: false, color: Color::WHITE, color2: Color::default() };
+    let mut r = TagReport::default();
+    let mut rest = text;
+    while let Some(i) = rest.find('<') {
+        let after = &rest[i + 1..];
+        let Some(j) = after.find('>') else { break };
+        let tag = &after[..j];
+        match apply_tag(tag, &base, &base) {
+            Some(_) if tag.starts_with('#') => r.colors += 1,
+            Some(_) if tag.starts_with('s') => r.sizes += 1,
+            Some(_) => r.ignored += 1,
+            None if tag.starts_with('#') || tag.starts_with('s') => r.invalid.push(format!("<{tag}>")),
+            None => {}
+        }
+        rest = &after[j + 1..];
+    }
+    // 日本語入力のまま打った全角の制御文字(＜＃…＞、＜ｓ…＞ など)
+    let mut rest = text;
+    while let Some(i) = rest.find(['＜', '<']) {
+        let open = rest[i..].chars().next().unwrap();
+        let after = &rest[i + open.len_utf8()..];
+        let Some(j) = after.find(['＞', '>']) else { break };
+        let tag = &after[..j];
+        let close = after[j..].chars().next().unwrap();
+        let has_fullwidth = open == '＜' || close == '＞' || tag.chars().any(|c| ('！'..='～').contains(&c));
+        let looks_like_tag = tag.starts_with(['#', '＃', 's', 'ｓ']);
+        if has_fullwidth && looks_like_tag && j <= 40 {
+            r.fullwidth.push(format!("{open}{tag}{close}"));
+        }
+        rest = &after[j..];
+    }
+    r
+}
+
 /// 制御文字 1 つ(`<` `>` の中身)を適用した書式。制御文字でなければ None
 fn apply_tag(tag: &str, base: &Span, cur: &Span) -> Option<Span> {
     let mut next = cur.clone();
@@ -685,6 +733,15 @@ mod tests {
         st.align = 9;
         let img = r.render(&st).unwrap();
         assert!(has(&img, [255, 0, 0]) && img.height > img.width);
+    }
+
+    #[test]
+    fn tag_report_finds_mistakes() {
+        let r = tag_report("a<#ff0000>b<s80>c<s>d<#>e<r5>f<#zz>g＜＃ｆｆ００００＞h<＃ff0000>i<sみ>");
+        assert_eq!((r.colors, r.sizes, r.ignored), (2, 2, 1));
+        assert_eq!(r.invalid, vec!["<#zz>".to_string(), "<sみ>".to_string()]);
+        assert_eq!(r.fullwidth, vec!["＜＃ｆｆ００００＞".to_string(), "<＃ff0000>".to_string()]);
+        assert_eq!(tag_report("普通の文字 <b> 1 < 2"), TagReport::default());
     }
 
     #[test]

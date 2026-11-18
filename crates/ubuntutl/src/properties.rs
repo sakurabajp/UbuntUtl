@@ -219,6 +219,18 @@ fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, seg: usize, value: &
             ui.vertical(|ui| {
                 ui.add(egui::TextEdit::multiline(s).desired_rows(3).desired_width(f32::INFINITY));
                 ui.weak("制御文字: <#ff0000> 色 / <#ff0000,000000> 色と装飾色 / <#> 戻す / <s80> 大きさ / <s80,フォント,B> / <s> 戻す");
+                // 認識した制御文字と、書き間違いの指摘
+                let r = utl_render::raster::tag_report(s);
+                if r.colors + r.sizes + r.ignored > 0 {
+                    ui.weak(format!("認識した制御文字: 色 {} / 大きさ {} / 未対応で無視 {}", r.colors, r.sizes, r.ignored));
+                }
+                let warn = egui::Color32::from_rgb(255, 170, 80);
+                if !r.fullwidth.is_empty() {
+                    ui.colored_label(warn, format!("全角のため制御文字になりません: {}(< # > などは半角で入力してください)", r.fullwidth.join(" ")));
+                }
+                if !r.invalid.is_empty() {
+                    ui.colored_label(warn, format!("解釈できない制御文字: {}(色は 16 進 6 桁、例 <#ff0000>)", r.invalid.join(" ")));
+                }
             });
         }
         (_, Value::Path(p)) => {
