@@ -3,9 +3,11 @@
 use crate::{dialogs, fonts, preview, properties, timeline};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 use utl_core::{Frame, History, ObjectId, ObjectKind, Project, ProjectSettings, TimelineObject, Value};
 use utl_format::{exo, native, ExoOptions, PathMap};
+use utl_media::FrameServer;
 
 const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
@@ -39,6 +41,10 @@ pub struct UtlApp {
     pub frame: Frame,
     playback: Option<Playback>,
     pub timeline: timeline::TimelineState,
+    /// 動画・画像のデコード(バックグラウンドスレッド)
+    pub media: Arc<FrameServer>,
+    /// GPU 合成プレビュー(wgpu が使えない場合は None)
+    pub gpu: Option<preview::GpuPreview>,
     pub path_map: PathMap,
     pub dialogs: dialogs::DialogState,
     pub status: String,
@@ -49,6 +55,10 @@ pub struct UtlApp {
 impl UtlApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
         fonts::install_japanese_font(&cc.egui_ctx);
+        let media = Arc::new(FrameServer::new(utl_media::default_backend()));
+        let ctx = cc.egui_ctx.clone();
+        media.set_notify(Arc::new(move || ctx.request_repaint()));
+        let gpu = cc.wgpu_render_state.as_ref().map(preview::GpuPreview::new);
         let mut app = Self {
             project: Project::new(ProjectSettings::default()),
             path: None,
@@ -59,6 +69,8 @@ impl UtlApp {
             frame: 0,
             playback: None,
             timeline: timeline::TimelineState::default(),
+            media,
+            gpu,
             path_map: PathMap::default(),
             dialogs: dialogs::DialogState::default(),
             status: "準備完了".into(),
@@ -115,7 +127,18 @@ impl UtlApp {
 
     /// 現在フレームにオブジェクトを追加する。
     pub fn add_object(&mut self, kind: ObjectKind, at: Frame, layer: Option<u32>, file: Option<&Path>) -> Option<ObjectId> {
-        let len = self.project.settings.rate.secs_to_frame(5.0).max(1);
+        // 動画・音声は素材の長さに合わせる。分からなければ 5 秒
+        let duration = match (kind, file) {
+            (ObjectKind::Video | ObjectKind::Audio, Some(f)) => match self.media.probe(f) {
+                Ok(info) => info.duration_secs,
+                Err(e) => {
+                    self.status = format!("{}: {e}", f.display());
+                    None
+                }
+            },
+            _ => None,
+        };
+        let len = self.project.settings.rate.secs_to_frame(duration.unwrap_or(5.0)).max(1);
         let (start, end) = (at, at + len - 1);
         let layer = match layer {
             Some(l) if self.project.can_place(l, start, end, None) => l,
@@ -154,7 +177,8 @@ impl UtlApp {
         };
         let at = self.frame;
         let Some(id) = self.add_object(kind, at, layer, Some(path)) else { return };
-        if kind == ObjectKind::Video {
+        let has_audio = self.media.probe(path).is_ok_and(|i| i.has_audio);
+        if kind == ObjectKind::Video && has_audio {
             let video_layer = self.project.get(id).map(|o| o.layer);
             if let Some(aid) = self.add_object(ObjectKind::Audio, at, video_layer.map(|l| l + 1), Some(path)) {
                 let group = self.project.objects().iter().filter_map(|o| o.group).max().unwrap_or(0) + 1;

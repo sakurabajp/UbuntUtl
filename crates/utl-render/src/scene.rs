@@ -1,0 +1,209 @@
+//! プロジェクトの 1 フレームを描画リストに変換する。
+
+use crate::raster::{render_shape, RasterImage, ShapeStyle, TextStyle};
+use crate::{BlendMode, Compositor, DrawItem, DrawUniform};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
+use utl_core::eval::{visible_objects, VisibleObject};
+use utl_core::{Color, Frame, ObjectId, ObjectKind, Project, Value};
+use utl_media::FrameServer;
+
+/// 合成結果の付帯情報(プレビューの表示用)
+#[derive(Debug, Default)]
+pub struct RenderReport {
+    /// 描いたオブジェクトの四隅(キャンバス座標)。選択枠の表示に使う
+    pub bounds: Vec<(ObjectId, [[f32; 2]; 4])>,
+    /// デコード待ちのフレームがある(届いたら再描画が必要)
+    pub waiting: bool,
+    /// 読み込めなかったファイルなど
+    pub errors: Vec<String>,
+    /// 未対応の合成モードを通常で代用した
+    pub unsupported_blend: bool,
+}
+
+fn hash_of(v: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+fn src_value<'a>(v: &'a VisibleObject, key: &str) -> Option<&'a Value> {
+    v.object.source().and_then(|f| f.get(key))
+}
+
+fn num(v: &VisibleObject, key: &str, default: f64) -> f64 {
+    v.object.source().and_then(|f| f.number_at(key, v.progress)).unwrap_or(default)
+}
+
+fn flag(v: &VisibleObject, key: &str) -> bool {
+    matches!(src_value(v, key), Some(Value::Bool(true)))
+}
+
+fn color(v: &VisibleObject, key: &str, default: Color) -> Color {
+    match src_value(v, key) {
+        Some(Value::Color(c)) => *c,
+        _ => default,
+    }
+}
+
+fn text_style(v: &VisibleObject) -> TextStyle {
+    TextStyle {
+        text: src_value(v, "text").and_then(Value::as_str).unwrap_or("").to_string(),
+        // サイズの変化ごとに作り直すので、整数に丸めてキャッシュを効かせる
+        size: num(v, "サイズ", 34.0).round() as f32,
+        font: src_value(v, "font").and_then(Value::as_str).unwrap_or("").to_string(),
+        color: color(v, "color", Color::WHITE),
+        color2: color(v, "color2", Color::default()),
+        decoration: num(v, "type", 0.0) as i64,
+        bold: flag(v, "B"),
+        italic: flag(v, "I"),
+        align: num(v, "align", 0.0) as i64,
+        spacing_x: num(v, "spacing_x", 0.0) as f32,
+        spacing_y: num(v, "spacing_y", 0.0) as f32,
+    }
+}
+
+fn text_key(s: &TextStyle) -> u64 {
+    hash_of((
+        &s.text,
+        s.size.to_bits(),
+        &s.font,
+        s.color.to_hex(),
+        s.color2.to_hex(),
+        s.decoration,
+        s.bold,
+        s.italic,
+        s.align,
+        s.spacing_x.to_bits(),
+        s.spacing_y.to_bits(),
+    ))
+}
+
+fn shape_style(v: &VisibleObject) -> ShapeStyle {
+    ShapeStyle {
+        kind: num(v, "type", 1.0) as i64,
+        size: num(v, "サイズ", 100.0).round() as f32,
+        aspect: num(v, "縦横比", 0.0) as f32,
+        line_width: num(v, "ライン幅", 4000.0).round() as f32,
+        color: color(v, "color", Color::WHITE),
+    }
+}
+
+/// 動画オブジェクトの、現在フレームに対応する素材内の時刻(秒)
+fn video_secs(v: &VisibleObject, project: &Project, fps: f64, duration: Option<f64>) -> f64 {
+    let start_frame = num(v, "再生位置", 1.0);
+    let speed = num(v, "再生速度", 100.0) / 100.0;
+    let mut secs = (start_frame - 1.0) / fps + project.settings.rate.frame_to_secs(v.local_frame) * speed;
+    if flag(v, "ループ再生")
+        && let Some(d) = duration.filter(|d| *d > 0.0)
+    {
+        secs = secs.rem_euclid(d);
+    }
+    secs.max(0.0)
+}
+
+pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, media: &FrameServer) -> (Vec<DrawItem>, RenderReport) {
+    let mut report = RenderReport::default();
+    let mut items = Vec::new();
+    let (cw, ch) = (comp.size.0 as f32, comp.size.1 as f32);
+
+    for v in visible_objects(project, frame) {
+        let slot = v.object.id.0;
+        let mut background = false;
+        let ready = match v.object.kind() {
+            ObjectKind::Text => {
+                let style = text_style(&v);
+                comp.upload(slot, text_key(&style), |r| r.render(&style))
+            }
+            ObjectKind::Shape => {
+                let style = shape_style(&v);
+                if style.kind == 0 {
+                    background = true;
+                    comp.upload(slot, hash_of(("bg", style.color.to_hex())), |_| Some(RasterImage::solid(style.color)))
+                } else {
+                    let key = hash_of((style.kind, style.size.to_bits(), style.aspect.to_bits(), style.line_width.to_bits(), style.color.to_hex()));
+                    comp.upload(slot, key, |_| render_shape(&style))
+                }
+            }
+            ObjectKind::Image | ObjectKind::Video => {
+                let Some(path) = src_value(&v, "file").and_then(Value::as_str).filter(|p| !p.is_empty()) else { continue };
+                let path = Path::new(path);
+                if let Some(e) = media.error(path) {
+                    report.errors.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+                // 要求時刻と、それを表示しているとみなせる誤差(素材の 1 フレーム分)
+                let (secs, tolerance) = if v.object.kind() == ObjectKind::Video {
+                    let info = media.probe(path).ok();
+                    let fps = info.as_ref().map_or(30.0, |i| i.fps()).max(1.0);
+                    (video_secs(&v, project, fps, info.and_then(|i| i.duration_secs)), 1.01 / fps)
+                } else {
+                    (0.0, f64::INFINITY)
+                };
+                match media.get(slot, path, secs) {
+                    Some(f) => {
+                        // 要求した時刻のフレームでなければ(直前のフレームで代用中)、まだデコード中
+                        if (f.time - secs).abs() > tolerance && !media.is_idle() {
+                            report.waiting = true;
+                        }
+                        let unchanged = comp.textures.get(&slot).is_some_and(|t| t.content == f.id);
+                        if unchanged {
+                            comp.textures.get_mut(&slot).unwrap().last_used = comp.generation;
+                        } else {
+                            let pivot = [f.width as f32 / 2.0, f.height as f32 / 2.0];
+                            comp.upload_image(slot, f.id, f.width, f.height, &f.rgba, pivot);
+                        }
+                        true
+                    }
+                    None => {
+                        report.waiting = true;
+                        comp.textures.contains_key(&slot)
+                    }
+                }
+            }
+            ObjectKind::Audio | ObjectKind::Other => continue,
+        };
+        if !ready {
+            continue;
+        }
+        let Some(tex) = comp.textures.get(&slot) else { continue };
+
+        let t = &v.transform;
+        let (blend, supported) = BlendMode::from_exo(t.blend);
+        report.unsupported_blend |= !supported;
+        let uniform = if background {
+            DrawUniform {
+                canvas: [cw, ch],
+                pos: [cw / 2.0, ch / 2.0],
+                size: [cw, ch],
+                pivot: [cw / 2.0, ch / 2.0],
+                rot: [1.0, 0.0],
+                opacity: t.opacity as f32,
+                _pad: 0.0,
+            }
+        } else {
+            let scale = t.scale as f32;
+            let (sin, cos) = (t.rotation as f32).to_radians().sin_cos();
+            DrawUniform {
+                canvas: [cw, ch],
+                pos: [cw / 2.0 + t.x as f32, ch / 2.0 + t.y as f32],
+                size: [tex.width as f32 * scale, tex.height as f32 * scale],
+                pivot: [tex.pivot[0] * scale, tex.pivot[1] * scale],
+                rot: [cos, sin],
+                opacity: t.opacity as f32,
+                _pad: 0.0,
+            }
+        };
+
+        // 四隅(選択枠用)
+        let corner = |ux: f32, uy: f32| {
+            let lx = ux * uniform.size[0] - uniform.pivot[0];
+            let ly = uy * uniform.size[1] - uniform.pivot[1];
+            [uniform.pos[0] + lx * uniform.rot[0] - ly * uniform.rot[1], uniform.pos[1] + lx * uniform.rot[1] + ly * uniform.rot[0]]
+        };
+        report.bounds.push((v.object.id, [corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0), corner(0.0, 1.0)]));
+        items.push(DrawItem { slot, blend, uniform });
+    }
+    report.errors.dedup();
+    (items, report)
+}

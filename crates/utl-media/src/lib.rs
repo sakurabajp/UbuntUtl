@@ -1,35 +1,54 @@
-//! メディア層の抽象。
+//! メディア(動画/画像/音声)のプローブとデコード。
 //!
-//! 現状は拡張子による種別判定と、バックエンドのインターフェースのみ。
-//! マイルストーン M1 で FFmpeg (libavformat/libavcodec) バックエンドを `ffmpeg` feature として追加する。
-//! 必要パッケージ: `sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config clang`
+//! - [`MediaBackend`] / [`VideoSource`]: デコーダの抽象。`ffmpeg` feature(既定で有効)で FFmpeg 実装を使う
+//! - [`FrameServer`]: バックグラウンドスレッドでデコードし、フレームをキャッシュする。UI スレッドを止めない
+//!
+//! FFmpeg のビルドに必要なパッケージ:
+//! `sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev pkg-config clang`
+
+#[cfg(feature = "ffmpeg")]
+mod ffmpeg;
+mod server;
+
+pub use server::{FrameServer, Notify};
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use utl_core::{FrameRate, ObjectKind};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
+    /// 映像の平均フレームレート
     pub frame_rate: Option<FrameRate>,
-    pub duration_secs: f64,
+    /// 長さ(秒)。不明なら None
+    pub duration_secs: Option<f64>,
     pub has_video: bool,
     pub has_audio: bool,
 }
 
-#[derive(Debug)]
+impl MediaInfo {
+    /// 映像のフレームレート(不明なら 30fps とみなす)
+    pub fn fps(&self) -> f64 {
+        self.frame_rate.map_or(30.0, |r| r.fps())
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum MediaError {
-    /// バックエンドが未実装 / 無効
+    /// バックエンドが無効 / 未対応
     Unsupported,
-    Io(std::io::Error),
+    Open(String),
     Decode(String),
 }
 
 impl std::fmt::Display for MediaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MediaError::Unsupported => write!(f, "メディアバックエンドが未実装です"),
-            MediaError::Io(e) => write!(f, "入出力エラー: {e}"),
+            MediaError::Unsupported => write!(f, "メディアバックエンドが無効です"),
+            MediaError::Open(m) => write!(f, "ファイルを開けません: {m}"),
             MediaError::Decode(m) => write!(f, "デコードエラー: {m}"),
         }
     }
@@ -37,30 +56,74 @@ impl std::fmt::Display for MediaError {
 
 impl std::error::Error for MediaError {}
 
-/// RGBA8 のデコード済みフレーム
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+
+/// デコード済みの映像フレーム(RGBA8、ストレートアルファ、sRGB)。クローンは安価。
+#[derive(Clone)]
 pub struct VideoFrame {
+    /// フレームごとに一意な ID(テクスチャ再アップロードの判定に使う)
+    pub id: u64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    /// フレームの表示時刻(秒)
+    pub time: f64,
+    pub rgba: Arc<[u8]>,
 }
 
-/// メディアバックエンド。FFmpeg 実装などをここに差し込む。
+impl VideoFrame {
+    pub fn new(width: u32, height: u32, time: f64, rgba: Vec<u8>) -> Self {
+        debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
+        Self { id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed), width, height, time, rgba: rgba.into() }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        self.rgba.len()
+    }
+}
+
+impl std::fmt::Debug for VideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoFrame")
+            .field("id", &self.id)
+            .field("size", &(self.width, self.height))
+            .field("time", &self.time)
+            .finish()
+    }
+}
+
+/// 開いた映像ストリーム。1 つのデコーダ状態を持つ(シーク位置を覚えている)。
+pub trait VideoSource: Send {
+    /// `secs` 秒の時点で表示されるフレームを返す。連続した前方アクセスはシークせずに高速に処理する。
+    fn frame_at(&mut self, secs: f64) -> Result<VideoFrame, MediaError>;
+}
+
 pub trait MediaBackend: Send + Sync {
     fn probe(&self, path: &Path) -> Result<MediaInfo, MediaError>;
-    /// 指定秒の映像フレームを取得する(正確なシークはバックエンドの責務)
-    fn video_frame(&self, path: &Path, secs: f64) -> Result<VideoFrame, MediaError>;
+    fn open_video(&self, path: &Path) -> Result<Box<dyn VideoSource>, MediaError>;
 }
 
-/// 何もしないバックエンド(FFmpeg 導入前のプレースホルダ)
+/// 何もしないバックエンド(`ffmpeg` feature 無効時)
 pub struct NullBackend;
 
 impl MediaBackend for NullBackend {
     fn probe(&self, _path: &Path) -> Result<MediaInfo, MediaError> {
         Err(MediaError::Unsupported)
     }
-    fn video_frame(&self, _path: &Path, _secs: f64) -> Result<VideoFrame, MediaError> {
+    fn open_video(&self, _path: &Path) -> Result<Box<dyn VideoSource>, MediaError> {
         Err(MediaError::Unsupported)
     }
+}
+
+/// 利用可能な最良のバックエンド
+pub fn default_backend() -> Arc<dyn MediaBackend> {
+    #[cfg(feature = "ffmpeg")]
+    {
+        match ffmpeg::FfmpegBackend::new() {
+            Ok(b) => return Arc::new(b),
+            Err(e) => eprintln!("FFmpeg の初期化に失敗しました: {e}"),
+        }
+    }
+    Arc::new(NullBackend)
 }
 
 /// 拡張子からオブジェクト種別を推定する

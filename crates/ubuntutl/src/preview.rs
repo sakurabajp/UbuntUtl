@@ -1,130 +1,88 @@
-//! 簡易プレビュー。
-//!
-//! egui の Painter で図形・テキストを描くベース実装。動画/画像は枠のみ表示する。
-//! M1〜M2 で wgpu によるコンポジタ(リニア RGB 合成・フィルタ効果をシェーダで実装)に置き換える。
-//! その際も入力は `utl_core::eval::visible_objects` の結果だけにする。
+//! プレビュー。utl-render のコンポジタが GPU で合成した画像を表示する。
 
 use crate::app::UtlApp;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
-use std::f32::consts::TAU;
-use utl_core::eval::{visible_objects, VisibleObject};
-use utl_core::{ObjectKind, Value};
+use eframe::egui_wgpu;
+use utl_render::{wgpu, Compositor};
 
-pub fn show(app: &UtlApp, ui: &mut egui::Ui) {
+pub struct GpuPreview {
+    render_state: egui_wgpu::RenderState,
+    compositor: Compositor,
+    /// egui に登録したテクスチャと、その時点の出力テクスチャの世代
+    texture: Option<(egui::TextureId, u64)>,
+}
+
+impl GpuPreview {
+    pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
+        let compositor = Compositor::new(render_state.device.clone(), render_state.queue.clone());
+        Self { render_state: render_state.clone(), compositor, texture: None }
+    }
+
+    /// 出力テクスチャを egui に登録する(サイズ変更で作り直されたら差し替える)
+    fn texture_id(&mut self) -> egui::TextureId {
+        let generation = self.compositor.output_generation();
+        let view = self.compositor.output_view();
+        let device = &self.render_state.device;
+        let mut renderer = self.render_state.renderer.write();
+        match self.texture {
+            Some((id, g)) if g == generation => id,
+            Some((id, _)) => {
+                renderer.update_egui_texture_from_wgpu_texture(device, view, wgpu::FilterMode::Linear, id);
+                self.texture = Some((id, generation));
+                id
+            }
+            None => {
+                let id = renderer.register_native_texture(device, view, wgpu::FilterMode::Linear);
+                self.texture = Some((id, generation));
+                id
+            }
+        }
+    }
+}
+
+pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     let avail = ui.available_rect_before_wrap();
     ui.allocate_rect(avail, Sense::hover());
     let s = &app.project.settings;
     let (w, h) = (s.width.max(1) as f32, s.height.max(1) as f32);
     let k = ((avail.width() - 16.0) / w).min((avail.height() - 16.0) / h).max(0.01);
     let screen = Rect::from_center_size(avail.center(), Vec2::new(w * k, h * k));
+    let painter = ui.painter_at(avail);
 
-    let painter = ui.painter_at(screen);
-    painter.rect_filled(screen, 0.0, Color32::BLACK);
-    for v in visible_objects(&app.project, app.frame) {
-        let bbox = draw_object(&painter, screen.center(), k, &v);
-        if app.selected == Some(v.object.id)
-            && let Some(b) = bbox
-        {
-            painter.rect_stroke(b.expand(2.0), 0.0, Stroke::new(1.0, Color32::from_rgb(255, 220, 80)), egui::StrokeKind::Outside);
-        }
-    }
-}
-
-fn param<'a>(v: &'a VisibleObject, key: &str) -> Option<&'a Value> {
-    v.object.source().and_then(|f| f.get(key))
-}
-
-fn number(v: &VisibleObject, key: &str, default: f64) -> f64 {
-    v.object.source().and_then(|f| f.number_at(key, v.progress)).unwrap_or(default)
-}
-
-fn color(v: &VisibleObject, key: &str, opacity: f64) -> Color32 {
-    let c = match param(v, key) {
-        Some(Value::Color(c)) => *c,
-        _ => utl_core::Color::WHITE,
-    };
-    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, (opacity * 255.0).round() as u8)
-}
-
-fn rotate(points: &mut [Pos2], center: Pos2, deg: f64) {
-    if deg == 0.0 {
+    let Some(gpu) = app.gpu.as_mut() else {
+        painter.rect_filled(screen, 0.0, Color32::BLACK);
+        painter.text(screen.center(), Align2::CENTER_CENTER, "GPU を初期化できなかったためプレビューできません", FontId::proportional(16.0), Color32::LIGHT_RED);
         return;
-    }
-    let (sin, cos) = (deg.to_radians() as f32).sin_cos();
-    for p in points {
-        let d = *p - center;
-        *p = center + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
-    }
-}
+    };
 
-fn bounds(points: &[Pos2]) -> Rect {
-    Rect::from_points(points)
-}
+    let report = gpu.compositor.render(&app.project, app.frame, &app.media);
+    let tex = gpu.texture_id();
+    painter.image(tex, screen, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 
-/// オブジェクトを描画し、選択枠用のバウンディングボックスを返す。
-fn draw_object(painter: &egui::Painter, origin: Pos2, k: f32, v: &VisibleObject) -> Option<Rect> {
-    let t = &v.transform;
-    let center = origin + Vec2::new(t.x as f32, t.y as f32) * k;
-    let scale = t.scale as f32 * k;
-    match v.object.kind() {
-        ObjectKind::Text => {
-            let text = param(v, "text").and_then(Value::as_str).unwrap_or("");
-            let size = (number(v, "サイズ", 34.0) as f32 * scale).round().clamp(1.0, 512.0);
-            Some(painter.text(center, Align2::CENTER_CENTER, text, FontId::proportional(size), color(v, "color", t.opacity)))
-        }
-        ObjectKind::Shape => {
-            let size = number(v, "サイズ", 100.0) as f32 * scale;
-            let aspect = number(v, "縦横比", 0.0) as f32 / 100.0;
-            let (sx, sy) = if aspect >= 0.0 { (1.0 - aspect, 1.0) } else { (1.0, 1.0 + aspect) };
-            let (rx, ry) = (size * sx / 2.0, size * sy / 2.0);
-            let fill = color(v, "color", t.opacity);
-            let shape_type = param(v, "type").and_then(Value::as_f64).unwrap_or(1.0) as i64;
-            if shape_type == 0 {
-                // 背景: 画面全体を塗る
-                painter.rect_filled(painter.clip_rect(), 0.0, fill);
-                return None;
-            }
-            let (n, star) = match shape_type {
-                1 => (64, false),
-                2 => (4, false),
-                3 => (3, false),
-                4 => (5, false),
-                5 => (6, false),
-                _ => (5, true),
-            };
-            let pts_n = if star { n * 2 } else { n };
-            // 四角形は辺が水平になるよう 45° ずらす。その他は頂点が真上
-            let phase = if n == 4 { TAU / 8.0 } else { -TAU / 4.0 };
-            let mut pts: Vec<Pos2> = (0..pts_n)
-                .map(|i| {
-                    let a = phase + TAU * i as f32 / pts_n as f32;
-                    let r = if star && i % 2 == 1 { 0.4 } else if n == 4 { std::f32::consts::SQRT_2 } else { 1.0 };
-                    center + Vec2::new(a.cos() * rx * r, a.sin() * ry * r)
-                })
-                .collect();
-            rotate(&mut pts, center, t.rotation);
-            let bb = bounds(&pts);
-            if star {
-                // 凹多角形なので中心からの扇形に分割して描く
-                for i in 0..pts.len() {
-                    let tri = vec![center, pts[i], pts[(i + 1) % pts.len()]];
-                    painter.add(Shape::convex_polygon(tri, fill, Stroke::NONE));
-                }
-            } else {
-                painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
-            }
-            Some(bb)
-        }
-        ObjectKind::Image | ObjectKind::Video => {
-            // メディアバックエンド導入までは 16:9 の枠で代替表示
-            let half = Vec2::new(320.0, 180.0) * scale / 2.0;
-            let mut pts = vec![center - half, center + Vec2::new(half.x, -half.y), center + half, center + Vec2::new(-half.x, half.y)];
-            rotate(&mut pts, center, t.rotation);
-            let a = (t.opacity * 255.0) as u8;
-            painter.add(Shape::convex_polygon(pts.clone(), Color32::from_rgba_unmultiplied(60, 60, 70, a), Stroke::new(1.0, Color32::from_white_alpha(a / 2))));
-            painter.text(center, Align2::CENTER_CENTER, v.object.display_name(), FontId::proportional((14.0 * scale).clamp(8.0, 64.0)), Color32::from_white_alpha(a));
-            Some(bounds(&pts))
-        }
-        ObjectKind::Audio | ObjectKind::Other => None,
+    // 選択オブジェクトの枠
+    if let Some(sel) = app.selected
+        && let Some((_, corners)) = report.bounds.iter().find(|(id, _)| *id == sel)
+    {
+        let pts: Vec<Pos2> = corners.iter().map(|c| screen.min + Vec2::new(c[0], c[1]) * k).collect();
+        painter.add(Shape::closed_line(pts, Stroke::new(1.5, Color32::from_rgb(255, 220, 80))));
+    }
+
+    // 状態表示
+    let mut notes = Vec::new();
+    if report.waiting {
+        notes.push("デコード中…".to_string());
+    }
+    if report.unsupported_blend {
+        notes.push("未対応の合成モードを「通常」で表示しています".to_string());
+    }
+    notes.extend(report.errors.iter().cloned());
+    for (i, n) in notes.iter().enumerate() {
+        painter.text(
+            screen.left_top() + Vec2::new(8.0, 8.0 + i as f32 * 18.0),
+            Align2::LEFT_TOP,
+            n,
+            FontId::proportional(13.0),
+            Color32::from_rgb(255, 200, 120),
+        );
     }
 }

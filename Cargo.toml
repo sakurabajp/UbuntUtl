@@ -11,10 +11,16 @@ rust-version = "1.91"
 utl-core = { path = "crates/utl-core" }
 utl-format = { path = "crates/utl-format" }
 utl-media = { path = "crates/utl-media" }
-eframe = "0.33"
+utl-render = { path = "crates/utl-render" }
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11", "accesskit"] }
 rfd = "0.15"
 encoding_rs = "0.8"
 
-# 依存クレート(egui等)は開発ビルドでも最適化してプレビューを軽くする
+# 自分のクレートは行番号だけのデバッグ情報にしてビルドサイズを抑える
+[profile.dev]
+debug = "line-tables-only"
+
+# 依存クレート(egui等)は開発ビルドでも最適化してプレビューを軽くし、デバッグ情報は出さない
 [profile.dev.package."*"]
 opt-level = 2
+debug = false

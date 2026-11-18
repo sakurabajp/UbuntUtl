@@ -14,12 +14,17 @@ cargo run --release -- examples/sample.utl  # サンプルを開く
 cargo test                                # テスト
 ```
 
-必要なもの: Rust 1.91 以上、日本語フォント(`fonts-noto-cjk` 推奨)。
-今後 FFmpeg バックエンドを追加する際は次も必要になります:
+必要なもの:
+- Rust 1.91 以上
+- FFmpeg の開発パッケージと日本語フォント
+- Vulkan(または OpenGL)が使える GPU
 
 ```sh
-sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config clang
+sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev pkg-config clang fonts-noto-cjk
 ```
+
+FFmpeg が無い環境では、`crates/utl-media/Cargo.toml` の `default = ["ffmpeg"]` を `default = []` にするとビルドできます
+(その場合、動画・画像は表示されません)。
 
 ## 操作
 
@@ -48,8 +53,9 @@ sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev lib
 crates/
 ├─ utl-core    データモデル(GUI 非依存): プロジェクト / オブジェクト / フィルタ / 評価 / Undo
 ├─ utl-format  .utl 保存・読込、.exo 入出力(Shift_JIS・パス変換)
-├─ utl-media   メディアバックエンドの抽象(FFmpeg 実装は今後)
-└─ ubuntutl    GUI アプリ(egui)
+├─ utl-media   FFmpeg による動画・画像のデコード(バックグラウンドスレッド + フレームキャッシュ)
+├─ utl-render  wgpu による GPU 合成、テキスト(cosmic-text)・図形(tiny-skia)のラスタライズ
+└─ ubuntutl    GUI アプリ(egui / eframe の wgpu バックエンド)
 ```
 
 設計の詳細は [docs/DESIGN.md](docs/DESIGN.md) を参照。
