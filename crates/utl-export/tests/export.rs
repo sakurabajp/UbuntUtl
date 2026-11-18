@@ -4,7 +4,19 @@
 use std::path::PathBuf;
 use std::process::Command;
 use utl_core::{Color, FrameRate, ObjectKind, Project, ProjectSettings, TimelineObject, Track, Value};
-use utl_export::{export, headless_gpu, ExportOptions, ExportProgress};
+use utl_export::{export, ExportOptions, ExportProgress};
+
+/// GPU デバイスは 1 つだけ作って共有し、テストは 1 つずつ実行する(headless.rs と同じ理由)
+static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn headless_gpu() -> Result<(utl_render::wgpu::Device, utl_render::wgpu::Queue), String> {
+    static GPU: std::sync::OnceLock<Result<(utl_render::wgpu::Device, utl_render::wgpu::Queue), String>> = std::sync::OnceLock::new();
+    GPU.get_or_init(utl_export::headless_gpu).clone()
+}
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -33,6 +45,7 @@ fn near(a: [i32; 3], b: [i32; 3], tol: i32) -> bool {
 
 #[test]
 fn export_shapes_and_audio() {
+    let _gpu = serial();
     let Ok((device, queue)) = headless_gpu() else {
         eprintln!("GPU が無いためスキップ");
         return;
@@ -85,6 +98,7 @@ fn export_shapes_and_audio() {
 /// 動画素材は、正確なフレームを待ってから合成されること
 #[test]
 fn export_video_frame_accurate() {
+    let _gpu = serial();
     let Ok((device, queue)) = headless_gpu() else { return };
     // 各フレームの赤成分 = フレーム番号 * 4(0〜236)
     let clip = tmp("export_src.mp4");
@@ -120,6 +134,7 @@ fn export_video_frame_accurate() {
 
 #[test]
 fn cancel_removes_partial_file() {
+    let _gpu = serial();
     let Ok((device, queue)) = headless_gpu() else { return };
     let mut p = Project::new(ProjectSettings { width: 64, height: 64, ..Default::default() });
     background(&mut p, 0, 299, "00ff00");

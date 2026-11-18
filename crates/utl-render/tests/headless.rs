@@ -5,10 +5,22 @@ use utl_core::{Color, ObjectKind, Project, ProjectSettings, TimelineObject, Valu
 use utl_media::{FrameServer, NullBackend};
 use utl_render::{wgpu, Compositor};
 
+/// GPU デバイスは 1 つだけ作って全テストで共有し、GPU を使うテストは 1 つずつ実行する
+/// (デバイスの生成・破棄を並列に繰り返すと、ドライバによっては異常終了するため)
+static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    static GPU: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    })
+    .clone()
+}
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn shape(p: &mut Project, layer: u32, kind: i64, color: &str, x: f64, opacity_pct: f64, blend: i64) {
@@ -25,6 +37,7 @@ fn shape(p: &mut Project, layer: u32, kind: i64, color: &str, x: f64, opacity_pc
 
 #[test]
 fn composite_pixels() {
+    let _gpu = serial();
     let Some((device, queue)) = gpu() else {
         eprintln!("GPU アダプタが無いためスキップ");
         return;
@@ -56,6 +69,7 @@ fn composite_pixels() {
 /// FFmpeg でデコードした動画フレームが、正しい時刻で合成されること
 #[test]
 fn video_composited_at_correct_time() {
+    let _gpu = serial();
     let Some((device, queue)) = gpu() else { return };
     let clip = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("utl_render_clip.mp4");
     // 各フレームの赤成分 = フレーム番号 * 2
@@ -120,6 +134,7 @@ fn px(img: &[u8], x: u32, y: u32) -> [u8; 3] {
 
 #[test]
 fn effect_blur() {
+    let _gpu = serial();
     let t = |v: f64| Value::Track(utl_core::Track::fixed(v));
     let Some(img) = render_effect(2, "ffffff", "ぼかし", &[("範囲", t(10.0))]) else { return };
     // 四角形は x=60..100。中心は白のまま、縁の外側 5px はぼけて中間の明るさ、30px 外は黒
@@ -131,6 +146,7 @@ fn effect_blur() {
 
 #[test]
 fn effect_outline() {
+    let _gpu = serial();
     let t = |v: f64| Value::Track(utl_core::Track::fixed(v));
     let red = Value::Color(Color::parse_hex("ff0000").unwrap());
     let Some(img) = render_effect(1, "ffffff", "縁取り", &[("サイズ", t(10.0)), ("ぼかし", t(0.0)), ("color", red)]) else { return };
@@ -146,6 +162,7 @@ fn effect_outline() {
 
 #[test]
 fn effect_color() {
+    let _gpu = serial();
     let t = |v: f64| Value::Track(utl_core::Track::fixed(v));
     // 赤の色相を 120° 回すと緑
     let Some(img) = render_effect(2, "ff0000", "色調補正", &[("色相", t(120.0))]) else { return };
@@ -163,6 +180,7 @@ fn effect_color() {
 /// プレビュー用の縮小合成: 出力が小さくなり、配置は相似で、報告する座標はプロジェクト座標のまま
 #[test]
 fn scaled_preview() {
+    let _gpu = serial();
     let Some((device, queue)) = gpu() else { return };
     let mut p = Project::new(ProjectSettings { width: 320, height: 180, ..Default::default() });
     shape(&mut p, 0, 0, "ff0000", 0.0, 0.0, 0);
@@ -203,6 +221,7 @@ fn shape_sized(p: &mut Project, layer: u32, kind: i64, color: &str, size: f64, b
 
 #[test]
 fn clipping_by_upper_object() {
+    let _gpu = serial();
     // 上: 白い円(直径 100)、下: 青い四角(200)を「上のオブジェクトでクリッピング」
     let mut p = Project::new(ProjectSettings { width: 320, height: 180, ..Default::default() });
     shape_sized(&mut p, 0, 1, "ffffff", 100.0, 0, false);
@@ -226,6 +245,7 @@ fn clipping_by_upper_object() {
 
 #[test]
 fn backdrop_blend_modes() {
+    let _gpu = serial();
     // 背景(白 or 灰)の上に赤い四角を各モードで重ねる
     let run = |bg: &str, blend: i64| -> Option<[u8; 3]> {
         let mut p = Project::new(ProjectSettings { width: 64, height: 64, ..Default::default() });

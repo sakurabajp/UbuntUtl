@@ -11,3 +11,6 @@ utl-media.workspace = true
 utl-render.workspace = true
 utl-audio.workspace = true
 pollster = "0.4"
+
+[dev-dependencies]
+utl-render.workspace = true
