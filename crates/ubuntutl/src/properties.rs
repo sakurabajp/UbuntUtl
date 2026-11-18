@@ -7,6 +7,7 @@ use utl_core::{Filter, Motion, ObjectId, Track, Value};
 use utl_render::raster::FontFamily;
 
 pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
+    crate::keyboard::pane_frame(app, ui, crate::keyboard::Pane::Properties);
     let fonts = app.fonts.clone();
     let Some(id) = app.selected else {
         ui.add_space(8.0);
@@ -17,6 +18,12 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         app.clear_selection();
         return;
     };
+
+    // キーボード操作モードで選んでいる項目と、入力を移すテキスト欄
+    let kb_row = (app.settings.keyboard_mode && app.keyboard.pane == crate::keyboard::Pane::Properties)
+        .then(|| crate::keyboard::rows(&orig).get(app.keyboard.row).cloned())
+        .flatten();
+    let focus_fi = app.keyboard.focus_text.take().filter(|(oid, _)| *oid == id).map(|(_, fi)| fi);
 
     // 選択オブジェクトのコピーを編集し、差分があれば Undo を記録して書き戻す
     let mut obj = orig.clone();
@@ -80,7 +87,8 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                 .id_salt(("filter", id.0, fi, n))
                 .default_open(true)
                 .show(ui, |ui| {
-                    filter_params(ui, id, fi, seg, f, fonts.get().map(Vec::as_slice));
+                    let hl = kb_row.as_ref().filter(|r| r.filter == fi);
+                    filter_params(ui, id, fi, seg, f, fonts.get().map(Vec::as_slice), hl, focus_fi == Some(fi));
                     if role == Some(FilterRole::Effect) && ui.small_button("このフィルタを削除").clicked() {
                         remove_filter = Some(fi);
                     }
@@ -137,12 +145,36 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     }
 }
 
-fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, seg: usize, f: &mut Filter, fonts: Option<&[FontFamily]>) {
+#[allow(clippy::too_many_arguments)]
+fn filter_params(
+    ui: &mut egui::Ui,
+    id: ObjectId,
+    fi: usize,
+    seg: usize,
+    f: &mut Filter,
+    fonts: Option<&[FontFamily]>,
+    highlight: Option<&crate::keyboard::Row>,
+    focus_text: bool,
+) {
     let def = f.def();
     egui::Grid::new(("params", id.0, fi)).num_columns(2).striped(true).show(ui, |ui| {
         for (pi, (key, value)) in f.params.iter_mut().enumerate() {
             let kind = def.and_then(|d| d.param(key)).map(|p| p.kind);
-            ui.label(key.as_str());
+            // キーボード操作で選んでいる項目は強調し、見える位置へスクロールする
+            match highlight.filter(|r| r.key == *key) {
+                Some(r) => {
+                    let part = match r.part {
+                        crate::keyboard::Part::Value => "",
+                        crate::keyboard::Part::Start => "(開始)",
+                        crate::keyboard::Part::End => "(終了)",
+                    };
+                    let resp = ui.label(egui::RichText::new(format!("▶ {key}{part}")).strong().color(egui::Color32::from_rgb(110, 185, 255)));
+                    resp.scroll_to_me(None);
+                }
+                None => {
+                    ui.label(key.as_str());
+                }
+            }
             // テキストのフォントはシステムのフォント一覧から選ぶ
             if f.name == registry::TEXT
                 && key == "font"
@@ -168,7 +200,7 @@ fn filter_params(ui: &mut egui::Ui, id: ObjectId, fi: usize, seg: usize, f: &mut
                 ui.end_row();
                 continue;
             }
-            ui.push_id(("param", id.0, fi, pi), |ui| param_widget(ui, kind, seg, value));
+            ui.push_id(("param", id.0, fi, pi), |ui| param_widget(ui, kind, seg, value, focus_text));
             ui.end_row();
         }
     });
@@ -200,7 +232,8 @@ fn font_widget(ui: &mut egui::Ui, id: ObjectId, value: &mut String, fonts: Optio
     }
 }
 
-fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, seg: usize, value: &mut Value) {
+/// `focus_text` なら、テキスト欄に入力のフォーカスを移す(キーボード操作モード)
+fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, seg: usize, value: &mut Value, focus_text: bool) {
     match (kind, value) {
         (Some(ParamKind::Track { decimals, min, max }), Value::Track(t)) => track_widget(ui, t, seg, decimals, min, max),
         (Some(ParamKind::Int { min, max }), Value::Int(i)) => {
@@ -217,7 +250,11 @@ fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, seg: usize, value: &
         }
         (_, Value::Text(s)) => {
             ui.vertical(|ui| {
-                ui.add(egui::TextEdit::multiline(s).desired_rows(3).desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::multiline(s).desired_rows(3).desired_width(f32::INFINITY));
+                if focus_text {
+                    r.request_focus();
+                    r.scroll_to_me(None);
+                }
                 ui.weak("制御文字: <#ff0000> 色 / <#ff0000,000000> 色と装飾色 / <#> 戻す / <s80> 大きさ / <s80,フォント,B> / <s> 戻す");
                 // 認識した制御文字と、書き間違いの指摘
                 let r = utl_render::raster::tag_report(s);

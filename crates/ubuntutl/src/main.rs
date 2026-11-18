@@ -10,6 +10,7 @@ mod cli;
 mod dialogs;
 mod export_ui;
 mod fonts;
+mod keyboard;
 mod media_files;
 mod preview;
 mod properties;

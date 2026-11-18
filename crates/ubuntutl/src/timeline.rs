@@ -43,6 +43,9 @@ pub struct TimelineState {
     snap_line: Option<Frame>,
     /// 範囲選択の矩形
     rubber: Option<Rect>,
+    /// 表示されているフレーム数・レイヤー数(キーボード操作で選んだものを見える位置へスクロールするため)
+    pub view_frames: f32,
+    pub view_layers: f32,
 }
 
 impl Default for TimelineState {
@@ -57,6 +60,8 @@ impl Default for TimelineState {
             context_mid: None,
             snap_line: None,
             rubber: None,
+            view_frames: 300.0,
+            view_layers: 8.0,
         }
     }
 }
@@ -145,6 +150,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         sl: app.timeline.scroll_layer,
     };
     let content = geo.content();
+    app.timeline.view_frames = content.width() / app.timeline.px_per_frame.max(0.01);
+    app.timeline.view_layers = content.height() / LAYER_H;
+    crate::keyboard::pane_frame(app, ui, crate::keyboard::Pane::Timeline);
     app.timeline.hover_layer = pointer
         .filter(|p| content.contains(*p))
         .map(|p| geo.layer_at(p.y).clamp(0, MAX_LAYERS as i64 - 1) as u32);

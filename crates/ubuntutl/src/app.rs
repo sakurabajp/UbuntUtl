@@ -1,7 +1,7 @@
 //! アプリケーション状態・メニュー・ショートカット・ファイル操作。
 
 use crate::settings::Settings;
-use crate::{autosave, dialogs, export_ui, fonts, media_files, preview, properties, proxy_ui, timeline};
+use crate::{autosave, dialogs, export_ui, fonts, keyboard, media_files, preview, properties, proxy_ui, timeline};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,8 @@ pub struct UtlApp {
     pub export: export_ui::ExportState,
     /// プロキシの作成と適用
     pub proxies: proxy_ui::ProxyManager,
+    /// キーボード操作モードの状態
+    pub keyboard: keyboard::KeyboardState,
     /// システムのフォント一覧(起動時に別スレッドで読み込む。読み終わるまでは空)
     pub fonts: Arc<std::sync::OnceLock<Vec<utl_render::raster::FontFamily>>>,
     /// 静止画の保存(バックグラウンド)
@@ -120,6 +122,7 @@ impl UtlApp {
             dialogs: dialogs::DialogState::default(),
             export: export_ui::ExportState::default(),
             proxies: proxy_ui::ProxyManager::default(),
+            keyboard: keyboard::KeyboardState::default(),
             still_job: None,
             fonts: {
                 let fonts = Arc::new(std::sync::OnceLock::new());
@@ -1126,6 +1129,8 @@ impl UtlApp {
                     ui.close();
                 }
                 ui.separator();
+                ui.checkbox(&mut self.settings.keyboard_mode, "キーボード操作モード (F2)")
+                    .on_hover_text("マウスをほとんど使わずに編集するモード。Tab でタイムライン ⇔ プロパティ、F1 で操作の一覧");
                 ui.checkbox(&mut self.settings.hw_decode, "ハードウェアデコード (VA-API)")
                     .on_hover_text(format!("状態: {}\n切り替えは、これから開く動画に効きます", utl_media::hw_decode_status()));
             });
@@ -1350,6 +1355,8 @@ impl eframe::App for UtlApp {
 
         // これから開くデコーダに効く(開いているものはそのまま)
         utl_media::set_hw_decode(if self.settings.hw_decode { utl_media::HwDecode::Auto } else { utl_media::HwDecode::Off });
+        // キーボード操作モードのキーを先に処理する(矢印キー・Tab などを横取りする)
+        self.handle_keyboard_mode(ctx);
         self.handle_shortcuts(ctx);
         self.warm_audio_clips();
         self.tick_playback(ctx);
@@ -1372,7 +1379,11 @@ impl eframe::App for UtlApp {
                         ui.label(text);
                     }
                     None => {
-                        ui.weak("ドラッグ&ドロップで素材追加 / Ctrl+ホイール: 拡大縮小 / S: 分割 / P: 中間点 / Alt+ドラッグ: スナップ無効");
+                        if self.settings.keyboard_mode {
+                            ui.label(egui::RichText::new(keyboard::hint(self)).color(egui::Color32::from_rgb(120, 190, 255)));
+                        } else {
+                            ui.weak("ドラッグ&ドロップで素材追加 / Ctrl+ホイール: 拡大縮小 / S: 分割 / P: 中間点 / Alt+ドラッグ: スナップ無効 / F2: キーボード操作モード");
+                        }
                     }
                 });
             });
@@ -1392,6 +1403,7 @@ impl eframe::App for UtlApp {
             .show(ctx, |ui| preview::show(self, ui));
 
         dialogs::show(self, ctx);
+        keyboard::show(self, ctx);
         export_ui::show(self, ctx);
 
         // ポインタを離し、テキスト入力も終わったら編集のまとまりを区切る
