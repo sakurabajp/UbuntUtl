@@ -113,3 +113,57 @@ fn import_aviutl_style_exo() {
     let out = encoding_rs::SHIFT_JIS.decode(&out).0.into_owned();
     assert_eq!(out, src);
 }
+
+/// シーン・カメラ制御・拡張描画を含むプロジェクトが .utl で保存・復元できること
+#[test]
+fn scenes_and_3d_roundtrip() {
+    let mut p = sample_project();
+    let mut cam = TimelineObject::new(ObjectKind::Camera, 10, 0, 59);
+    cam.source_mut().unwrap().set("Z", Value::Track(Track::new(-1024.0, -2048.0, Motion::Linear)));
+    p.add(cam);
+    let s1 = p.add_scene().unwrap();
+    let s3 = 3;
+    p.set_scene_info(s1, utl_core::SceneInfo { name: "オープ\nニング".into(), width: 640, height: 360, alpha: true });
+    p.set_scene_info(s3, utl_core::SceneInfo { name: String::new(), width: 100, height: 50, alpha: false });
+    p.switch_scene(s1);
+    let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 29);
+    o.camera = true;
+    o.toggle_extended_draw();
+    o.filters.last_mut().unwrap().set("Y軸回転", Value::Track(Track::new(0.0, 360.0, Motion::Linear)));
+    p.add(o);
+    p.update_layer(0, |l| l.locked = true);
+    p.switch_scene(0);
+    let mut so = TimelineObject::new(ObjectKind::Scene, 11, 0, 29);
+    so.source_mut().unwrap().set("scene", Value::Int(1));
+    p.add(so);
+    p.add(TimelineObject::new(ObjectKind::SceneAudio, 12, 0, 29));
+    // シーン 1 を編集中の状態で保存する
+    p.switch_scene(s1);
+
+    let text = native::to_string(&p);
+    assert!(text.contains("[utl]\nversion=1\nscene=1\n"));
+    assert!(text.contains("[scene.1]\nname=オープ\\nニング\nwidth=640\nheight=360\nalpha=1\n"), "{text}");
+    assert!(text.contains("[scene.1.layer.1]\nlocked=1\n"));
+    assert!(text.contains("[scene.1.0.1]\n_name=拡張描画\n"));
+    let loaded = native::from_str(&text).unwrap();
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    let q = loaded.project;
+    assert_eq!(q.current_scene(), 1);
+    assert_eq!(q.scene_ids(), vec![0, 1, 3]);
+    assert_eq!(q.scene_name(1), "オープ\nニング");
+    assert_eq!(q.scene_info(3), p.scene_info(3));
+    for index in [0, 1, 3] {
+        let (a, b) = (p.with_scene(index), q.with_scene(index));
+        assert_eq!(normalized(&a), normalized(&b), "シーン {index}");
+        assert_eq!(a.layers, b.layers);
+    }
+
+    // .exo には編集中のシーンだけが、そのシーンの大きさで入る
+    let (bytes, _) = exo::to_bytes(&p, &ExoOptions::default());
+    let text = encoding_rs::SHIFT_JIS.decode(&bytes).0.into_owned();
+    assert!(text.starts_with("[exedit]\r\nwidth=640\r\nheight=360\r\n"));
+    assert_eq!(text.matches("_name=").count(), 2);
+    // Root のシーンオブジェクトは .exo に入れると注意が出る
+    let (_, warnings) = exo::to_bytes(&p.with_scene(0), &ExoOptions::default());
+    assert!(warnings.iter().any(|w| w.contains("シーンオブジェクト")), "{warnings:?}");
+}

@@ -145,15 +145,15 @@ pub struct Compositor {
     /// (固定ブレンド or 下地読み(None), 乗算済み画像か) → パイプライン
     pipelines: HashMap<(Option<BlendMode>, bool), wgpu::RenderPipeline>,
     aux_layout: wgpu::BindGroupLayout,
-    /// クリッピング用マスク・合成モード用の下地(キャンバスと同じ大きさ)
-    mask: wgpu::Texture,
-    backdrop: wgpu::Texture,
-    aux_bind_group: wgpu::BindGroup,
+    /// 合成用の作業テクスチャ(大きさごと。ネストしたシーンも使う)
+    targets: HashMap<(u32, u32), Targets>,
     /// マスクを描くとき用(マスク自身を読まないよう 1x1 のダミーを束ねる)
     aux_dummy_bind_group: wgpu::BindGroup,
     fx: fx::FxPipelines,
     fx_plan: fx::FxPlan,
     present_pipeline: wgpu::RenderPipeline,
+    /// 透明な背景のシーン用(ストレートアルファで書き出す)
+    present_alpha_pipeline: wgpu::RenderPipeline,
     draw_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     present_layout: wgpu::BindGroupLayout,
@@ -163,16 +163,28 @@ pub struct Compositor {
     uniform_stride: u64,
     draw_bind_group: wgpu::BindGroup,
     size: (u32, u32),
-    canvas: wgpu::Texture,
-    present_bind_group: wgpu::BindGroup,
     output: wgpu::Texture,
     output_view: wgpu::TextureView,
     output_generation: u64,
     textures: HashMap<u64, CachedTexture>,
     generation: u64,
+    /// シーンオブジェクトの画像に振る内容 ID
+    content_counter: u64,
     text: TextRasterizer,
     /// 再生中に先読みさせる動画フレーム数(停止中は 0 にする)
     pub prefetch_frames: usize,
+}
+
+/// 合成用の作業テクスチャ一式
+struct Targets {
+    /// 合成先(Rgba16Float・リニア・乗算済みアルファ)
+    canvas: wgpu::Texture,
+    /// クリッピング用マスク・合成モード用の下地(キャンバスと同じ大きさ)
+    mask: wgpu::Texture,
+    backdrop: wgpu::Texture,
+    aux_bind_group: wgpu::BindGroup,
+    present_bind_group: wgpu::BindGroup,
+    last_used: u64,
 }
 
 fn make_target(device: &wgpu::Device, label: &str, (w, h): (u32, u32), format: wgpu::TextureFormat, extra: wgpu::TextureUsages) -> wgpu::Texture {
@@ -311,27 +323,31 @@ impl Compositor {
             bind_group_layouts: &[&present_layout],
             push_constant_ranges: &[],
         });
-        let present_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("utl-present"),
-            layout: Some(&present_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_full"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_present"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
+        let make_present = |fs: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("utl-present"),
+                layout: Some(&present_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_full"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let present_pipeline = make_present("fs_present");
+        let present_alpha_pipeline = make_present("fs_present_alpha");
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("utl-linear"),
@@ -345,14 +361,9 @@ impl Compositor {
         let (uniform_buffer, draw_bind_group) = Self::make_uniforms(&device, &draw_layout, uniform_stride, 64);
 
         let size = (1, 1);
-        let canvas = make_target(&device, "utl-canvas", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_SRC);
-        let mask = make_target(&device, "utl-mask", size, CANVAS_FORMAT, wgpu::TextureUsages::empty());
-        let backdrop = make_target(&device, "utl-backdrop", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_DST);
-        let aux_bind_group = Self::make_aux_bind_group(&device, &aux_layout, &mask, &backdrop);
         let dummy = make_target(&device, "utl-dummy", (1, 1), CANVAS_FORMAT, wgpu::TextureUsages::empty());
         let aux_dummy_bind_group = Self::make_aux_bind_group(&device, &aux_layout, &dummy, &dummy);
         let output = make_target(&device, "utl-output", size, OUTPUT_FORMAT, wgpu::TextureUsages::COPY_SRC);
-        let present_bind_group = Self::make_present_bind_group(&device, &present_layout, &canvas);
         let output_view = output.create_view(&Default::default());
 
         Self {
@@ -360,13 +371,12 @@ impl Compositor {
             queue,
             pipelines,
             aux_layout,
-            mask,
-            backdrop,
-            aux_bind_group,
+            targets: HashMap::new(),
             aux_dummy_bind_group,
             fx,
             fx_plan: fx::FxPlan::default(),
             present_pipeline,
+            present_alpha_pipeline,
             draw_layout,
             texture_layout,
             present_layout,
@@ -376,13 +386,12 @@ impl Compositor {
             uniform_stride,
             draw_bind_group,
             size,
-            canvas,
-            present_bind_group,
             output,
             output_view,
             output_generation: 0,
             textures: HashMap::new(),
             generation: 0,
+            content_counter: 1 << 62,
             text: TextRasterizer::new(),
             prefetch_frames: 0,
         }
@@ -449,21 +458,38 @@ impl Compositor {
         self.size
     }
 
+    /// 出力テクスチャの大きさを合わせる
     fn resize(&mut self, size: (u32, u32)) {
-        let max = self.device.limits().max_texture_dimension_2d;
-        let size = (size.0.clamp(1, max), size.1.clamp(1, max));
         if size == self.size {
             return;
         }
         self.size = size;
-        self.canvas = make_target(&self.device, "utl-canvas", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_SRC);
-        self.mask = make_target(&self.device, "utl-mask", size, CANVAS_FORMAT, wgpu::TextureUsages::empty());
-        self.backdrop = make_target(&self.device, "utl-backdrop", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_DST);
-        self.aux_bind_group = Self::make_aux_bind_group(&self.device, &self.aux_layout, &self.mask, &self.backdrop);
         self.output = make_target(&self.device, "utl-output", size, OUTPUT_FORMAT, wgpu::TextureUsages::COPY_SRC);
         self.output_view = self.output.create_view(&Default::default());
-        self.present_bind_group = Self::make_present_bind_group(&self.device, &self.present_layout, &self.canvas);
         self.output_generation += 1;
+    }
+
+    fn clamp_size(&self, (w, h): (u32, u32)) -> (u32, u32) {
+        let max = self.device.limits().max_texture_dimension_2d;
+        (w.clamp(1, max), h.clamp(1, max))
+    }
+
+    /// `size` の作業テクスチャを取り出す(使い終わったら [`Self::put_targets`] で戻す)
+    fn take_targets(&mut self, size: (u32, u32)) -> Targets {
+        if let Some(t) = self.targets.remove(&size) {
+            return t;
+        }
+        let canvas = make_target(&self.device, "utl-canvas", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_SRC);
+        let mask = make_target(&self.device, "utl-mask", size, CANVAS_FORMAT, wgpu::TextureUsages::empty());
+        let backdrop = make_target(&self.device, "utl-backdrop", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_DST);
+        let aux_bind_group = Self::make_aux_bind_group(&self.device, &self.aux_layout, &mask, &backdrop);
+        let present_bind_group = Self::make_present_bind_group(&self.device, &self.present_layout, &canvas);
+        Targets { canvas, mask, backdrop, aux_bind_group, present_bind_group, last_used: self.generation }
+    }
+
+    fn put_targets(&mut self, size: (u32, u32), mut t: Targets) {
+        t.last_used = self.generation;
+        self.targets.insert(size, t);
     }
 
     /// `slot` のテクスチャを `content` の内容にする(変わっていなければ何もしない)
@@ -482,18 +508,19 @@ impl Compositor {
         true
     }
 
-    fn upload_image(&mut self, slot: u64, content: u64, width: u32, height: u32, rgba: &[u8], pivot: [f32; 2]) {
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    /// `slot` のテクスチャを `width`x`height` で用意する(大きさが同じなら作り直さない)
+    fn ensure_texture(&mut self, slot: u64, content: u64, width: u32, height: u32, pivot: [f32; 2]) {
         let reuse = self.textures.get(&slot).is_some_and(|t| t.width == width && t.height == height);
         if !reuse {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("utl-source"),
-                size,
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                // RENDER_ATTACHMENT: シーンオブジェクトはここへ直接描き込む
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -518,6 +545,12 @@ impl Compositor {
         t.pivot = pivot;
         t.scale = 1.0;
         t.last_used = self.generation;
+    }
+
+    fn upload_image(&mut self, slot: u64, content: u64, width: u32, height: u32, rgba: &[u8], pivot: [f32; 2]) {
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        self.ensure_texture(slot, content, width, height, pivot);
+        let t = &self.textures[&slot];
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &t.texture,
@@ -597,31 +630,74 @@ impl Compositor {
         out
     }
 
-    /// `frame` を合成して出力テクスチャに書き込む。
+    /// `frame` を合成して出力テクスチャに書き込む(編集中のシーン)。
     pub fn render(&mut self, project: &Project, frame: Frame, media: &FrameServer) -> RenderReport {
         self.render_scaled(project, frame, media, 1.0)
     }
 
-    /// プレビュー用: プロジェクトの解像度の `scale` 倍(0.25 など)で合成する。
-    /// 出力テクスチャもその大きさになる。報告する座標はプロジェクト座標のまま
+    /// プレビュー用: シーンの解像度の `scale` 倍(0.25 など)で合成する。
+    /// 出力テクスチャもその大きさになる。報告する座標はシーンの座標のまま
     pub fn render_scaled(&mut self, project: &Project, frame: Frame, media: &FrameServer, scale: f32) -> RenderReport {
         self.generation += 1;
         let scale = scale.clamp(0.05, 1.0);
-        let s = &project.settings;
-        let size = (((s.width as f32 * scale).round() as u32).max(1), ((s.height as f32 * scale).round() as u32).max(1));
+        let view = project.current_view();
+        let size = self.clamp_size((
+            ((view.width as f32 * scale).round() as u32).max(1),
+            ((view.height as f32 * scale).round() as u32).max(1),
+        ));
         self.resize(size);
         // 実際のキャンバス寸法に合わせた縮小率(丸め誤差を吸収)
-        let ps = size.0 as f32 / s.width.max(1) as f32;
-        let (items, report) = scene::build(self, project, frame, media, ps);
+        let ps = size.0 as f32 / view.width.max(1) as f32;
+        let mut nest = scene::Nest::root(view.index);
+        let (items, report) = scene::build(self, project, &view, frame, media, ps, &mut nest);
 
-        // 長く使われていないテクスチャを解放
+        // 長く使われていないテクスチャ・作業テクスチャを解放
         let generation = self.generation;
         self.textures.retain(|_, t| generation - t.last_used < 120);
+        self.targets.retain(|_, t| generation - t.last_used < 120);
 
+        let output = self.output_view.clone();
+        self.encode_items(&items, size, &output, false);
+        report
+    }
+
+    /// シーン `view` の `frame` を、シーンオブジェクトの画像としてスロット `slot` のテクスチャに描く
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_scene_to_slot(
+        &mut self,
+        slot: u64,
+        project: &Project,
+        view: &utl_core::SceneView,
+        frame: Frame,
+        media: &FrameServer,
+        ps: f32,
+        nest: &mut scene::Nest,
+        report: &mut RenderReport,
+    ) {
+        let size = self.clamp_size((
+            ((view.width as f32 * ps).round() as u32).max(1),
+            ((view.height as f32 * ps).round() as u32).max(1),
+        ));
+        let (items, child) = scene::build(self, project, view, frame, media, ps, nest);
+        report.waiting |= child.waiting;
+        report.errors.extend(child.errors);
+        // 毎回描き直すので、内容 ID は毎回変える(フィルタ効果のキャッシュを使わせない)
+        self.content_counter += 1;
+        let content = self.content_counter;
+        self.ensure_texture(slot, content, size.0, size.1, [size.0 as f32 / 2.0, size.1 as f32 / 2.0]);
+        let t = self.textures.get_mut(&slot).unwrap();
+        t.scale = view.width as f32 / size.0 as f32;
+        let dst = t.texture.create_view(&Default::default());
+        self.encode_items(&items, size, &dst, view.alpha);
+    }
+
+    /// 描画項目を `size` のキャンバスで合成し、`dst`(Rgba8UnormSrgb)へ書き出して GPU に送る。
+    /// `alpha` が false なら黒背景に重ねた不透明な画像、true ならストレートアルファの画像にする
+    fn encode_items(&mut self, items: &[DrawItem], size: (u32, u32), dst: &wgpu::TextureView, alpha: bool) {
         // 描画パラメータをまとめて転送。マスクとして描く分は、切り抜き・合成モード無しの写しを末尾に足す
         let mut uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
         let mut mask_uniform = HashMap::new();
-        for item in &items {
+        for item in items {
             if let Some(m) = item.mask
                 && let std::collections::hash_map::Entry::Vacant(e) = mask_uniform.entry(m)
             {
@@ -644,13 +720,14 @@ impl Compositor {
             self.queue.write_buffer(&self.uniform_buffer, 0, &bytes);
         }
 
+        let targets = self.take_targets(size);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("utl-render") });
         // フィルタ効果を先に処理する
         let plan = std::mem::take(&mut self.fx_plan);
         self.fx.encode(&self.device, &self.queue, &mut encoder, &plan);
 
-        let canvas_view = self.canvas.create_view(&Default::default());
-        let mask_view = self.mask.create_view(&Default::default());
+        let canvas_view = targets.canvas.create_view(&Default::default());
+        let mask_view = targets.mask.create_view(&Default::default());
         let begin = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, label: &str| {
             encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -676,7 +753,7 @@ impl Compositor {
                 (_, false) => Some(&t.bind_group),
             }
         };
-        let size = wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 };
+        let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
 
         let mut pass = begin(&mut encoder, &canvas_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), "utl-composite");
         for (i, item) in items.iter().enumerate() {
@@ -700,7 +777,7 @@ impl Compositor {
                 Blend::Fixed(b) => Some(b),
                 Blend::Backdrop(_) => {
                     drop(pass);
-                    encoder.copy_texture_to_texture(self.canvas.as_image_copy(), self.backdrop.as_image_copy(), size);
+                    encoder.copy_texture_to_texture(targets.canvas.as_image_copy(), targets.backdrop.as_image_copy(), extent);
                     pass = begin(&mut encoder, &canvas_view, wgpu::LoadOp::Load, "utl-composite");
                     None
                 }
@@ -708,7 +785,7 @@ impl Compositor {
             pass.set_pipeline(&self.pipelines[&(fixed, item.premul)]);
             pass.set_bind_group(0, &self.draw_bind_group, &[(i as u64 * self.uniform_stride) as u32]);
             pass.set_bind_group(1, bind_group, &[]);
-            pass.set_bind_group(2, &self.aux_bind_group, &[]);
+            pass.set_bind_group(2, &targets.aux_bind_group, &[]);
             pass.draw(0..4, 0..1);
         }
         drop(pass);
@@ -716,20 +793,20 @@ impl Compositor {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("utl-present"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.output_view,
+                    view: dst,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.present_pipeline);
-            pass.set_bind_group(0, &self.present_bind_group, &[]);
+            pass.set_pipeline(if alpha { &self.present_alpha_pipeline } else { &self.present_pipeline });
+            pass.set_bind_group(0, &targets.present_bind_group, &[]);
             pass.draw(0..4, 0..1);
         }
         self.queue.submit([encoder.finish()]);
-        report
+        self.put_targets(size, targets);
     }
 }

@@ -124,8 +124,8 @@ impl GpuPreview {
 pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     let avail = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(avail, Sense::click_and_drag());
-    let s = &app.project.settings;
-    let (w, h) = (s.width.max(1) as f32, s.height.max(1) as f32);
+    let (sw, sh) = app.project.scene_size();
+    let (w, h) = (sw.max(1) as f32, sh.max(1) as f32);
     let k = ((avail.width() - 16.0) / w).min((avail.height() - 16.0) / h).max(0.01);
     let screen = Rect::from_center_size(avail.center(), Vec2::new(w * k, h * k));
     let painter = ui.painter_at(avail);

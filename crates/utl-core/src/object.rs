@@ -20,17 +20,23 @@ pub enum ObjectKind {
     GroupControl,
     /// カメラ制御(下のレイヤーの「カメラ制御の対象」のオブジェクトを 3D で写す。自身は描画しない)
     Camera,
+    /// 別のシーンを 1 枚の画像として描く
+    Scene,
+    /// 別のシーンの音声を鳴らす
+    SceneAudio,
     /// 未対応のオブジェクト(読込データを保持するだけ)
     Other,
 }
 
 impl ObjectKind {
-    pub const CREATABLE: [ObjectKind; 7] = [
+    pub const CREATABLE: [ObjectKind; 9] = [
         ObjectKind::Text,
         ObjectKind::Shape,
         ObjectKind::Image,
         ObjectKind::Video,
         ObjectKind::Audio,
+        ObjectKind::Scene,
+        ObjectKind::SceneAudio,
         ObjectKind::GroupControl,
         ObjectKind::Camera,
     ];
@@ -44,6 +50,8 @@ impl ObjectKind {
             ObjectKind::Audio => registry::AUDIO_FILE,
             ObjectKind::GroupControl => registry::GROUP_CONTROL,
             ObjectKind::Camera => registry::CAMERA_CONTROL,
+            ObjectKind::Scene => registry::SCENE,
+            ObjectKind::SceneAudio => registry::SCENE_AUDIO,
             ObjectKind::Other => return None,
         })
     }
@@ -57,6 +65,8 @@ impl ObjectKind {
             registry::AUDIO_FILE => ObjectKind::Audio,
             registry::GROUP_CONTROL => ObjectKind::GroupControl,
             registry::CAMERA_CONTROL => ObjectKind::Camera,
+            registry::SCENE => ObjectKind::Scene,
+            registry::SCENE_AUDIO => ObjectKind::SceneAudio,
             _ => ObjectKind::Other,
         }
     }
@@ -66,7 +76,7 @@ impl ObjectKind {
     }
 
     pub fn is_audio(self) -> bool {
-        self == ObjectKind::Audio
+        matches!(self, ObjectKind::Audio | ObjectKind::SceneAudio)
     }
 
     /// 自身は描画せず、他のオブジェクトの写り方を変える制御オブジェクト
@@ -213,6 +223,10 @@ impl TimelineObject {
                     Some(name) if !name.is_empty() => name.to_string(),
                     _ => format!("{}(未設定)", k.label()),
                 }
+            }
+            ObjectKind::Scene | ObjectKind::SceneAudio => {
+                let n = src.and_then(|f| f.get("scene")).and_then(Value::as_f64).unwrap_or(0.0);
+                format!("{} {n}", kind.label())
             }
             _ => src.map_or_else(|| "オブジェクト".into(), |f| f.name.clone()),
         }

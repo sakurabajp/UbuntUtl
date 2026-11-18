@@ -160,3 +160,13 @@ fn fs_present(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // 背景は黒(AviUtl と同じ)
     return vec4<f32>(c.rgb, 1.0);
 }
+
+// 透明な背景のシーン: ストレートアルファにして書き出す(シーンオブジェクトの画像として使う)
+@fragment
+fn fs_present_alpha(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(canvas, vec2<i32>(pos.xy), 0);
+    if c.a <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(c.rgb / c.a, c.a);
+}

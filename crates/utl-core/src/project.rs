@@ -1,4 +1,8 @@
 //! プロジェクト全体。`.exo` の `[exedit]` セクション + オブジェクト群に対応。
+//!
+//! AviUtl と同じく複数のシーン(0 = Root、1〜49)を持てる。編集中のシーンのオブジェクトは
+//! `Project` 自身が持ち(`objects()` / `add()` などはすべて編集中のシーンが対象)、
+//! それ以外のシーンの中身は別に保管しておき、[`Project::switch_scene`] で入れ替える。
 
 use crate::object::{ObjectId, TimelineObject};
 use std::collections::BTreeMap;
@@ -6,6 +10,48 @@ use crate::time::{Frame, FrameRate};
 
 /// AviUtl 拡張編集と同じレイヤー上限
 pub const MAX_LAYERS: u32 = 100;
+/// シーン番号の上限(0 = Root、1〜49)
+pub const MAX_SCENES: u32 = 50;
+
+/// Root 以外のシーンの設定
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneInfo {
+    /// 空なら「Scene N」と表示する
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// 背景を透明にする(シーンオブジェクトとして重ねたとき下が透ける)。無効なら黒
+    pub alpha: bool,
+}
+
+/// 編集中でないシーンの中身
+#[derive(Clone, Debug, PartialEq, Default)]
+struct StoredScene {
+    objects: Vec<TimelineObject>,
+    layers: BTreeMap<u32, LayerState>,
+}
+
+/// シーンの中身を読むための参照(描画・音声ミックス用)
+#[derive(Clone, Copy, Debug)]
+pub struct SceneView<'a> {
+    pub index: u32,
+    pub objects: &'a [TimelineObject],
+    pub layers: &'a BTreeMap<u32, LayerState>,
+    pub width: u32,
+    pub height: u32,
+    pub alpha: bool,
+}
+
+impl SceneView<'_> {
+    pub fn is_hidden(&self, layer: u32) -> bool {
+        self.layers.get(&layer).is_some_and(|l| l.hidden)
+    }
+
+    /// シーンの長さ(最後のオブジェクトの終端 + 1)
+    pub fn length(&self) -> Frame {
+        self.objects.iter().map(|o| o.end + 1).max().unwrap_or(0)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectSettings {
@@ -45,11 +91,128 @@ pub struct Project {
     next_id: u64,
     /// レイヤー(0 始まり) → 状態
     pub layers: BTreeMap<u32, LayerState>,
+    /// 編集中のシーン(0 = Root)
+    current: u32,
+    /// Root 以外のシーンの設定(存在するシーンの一覧を兼ねる)
+    scenes: BTreeMap<u32, SceneInfo>,
+    /// 編集中でないシーンの中身(Root を含む)
+    stored: BTreeMap<u32, StoredScene>,
 }
 
 impl Project {
     pub fn new(settings: ProjectSettings) -> Self {
-        Self { settings, objects: Vec::new(), next_id: 1, layers: BTreeMap::new() }
+        Self {
+            settings,
+            objects: Vec::new(),
+            next_id: 1,
+            layers: BTreeMap::new(),
+            current: 0,
+            scenes: BTreeMap::new(),
+            stored: BTreeMap::new(),
+        }
+    }
+
+    // ------------------------------------------------------------ シーン
+
+    /// 編集中のシーン番号(0 = Root)
+    pub fn current_scene(&self) -> u32 {
+        self.current
+    }
+
+    /// 存在するシーンの番号(Root を含む、昇順)
+    pub fn scene_ids(&self) -> Vec<u32> {
+        std::iter::once(0).chain(self.scenes.keys().copied()).collect()
+    }
+
+    pub fn has_scene(&self, index: u32) -> bool {
+        index == 0 || self.scenes.contains_key(&index)
+    }
+
+    /// 表示名
+    pub fn scene_name(&self, index: u32) -> String {
+        match self.scenes.get(&index) {
+            _ if index == 0 => "Root".into(),
+            Some(info) if !info.name.is_empty() => info.name.clone(),
+            _ => format!("Scene {index}"),
+        }
+    }
+
+    /// Root 以外のシーンの設定
+    pub fn scene_info(&self, index: u32) -> Option<&SceneInfo> {
+        self.scenes.get(&index)
+    }
+
+    /// Root 以外のシーンの設定を変える(無ければ作る)
+    pub fn set_scene_info(&mut self, index: u32, info: SceneInfo) {
+        if (1..MAX_SCENES).contains(&index) {
+            self.scenes.insert(index, info);
+        }
+    }
+
+    /// 新しいシーンを作る(空いている最小の番号。大きさは Root と同じ)
+    pub fn add_scene(&mut self) -> Option<u32> {
+        let index = (1..MAX_SCENES).find(|i| !self.scenes.contains_key(i))?;
+        let info = SceneInfo { name: String::new(), width: self.settings.width, height: self.settings.height, alpha: false };
+        self.scenes.insert(index, info);
+        Some(index)
+    }
+
+    /// 編集するシーンを切り替える
+    pub fn switch_scene(&mut self, index: u32) -> bool {
+        if !self.has_scene(index) {
+            return false;
+        }
+        if index == self.current {
+            return true;
+        }
+        let old = StoredScene { objects: std::mem::take(&mut self.objects), layers: std::mem::take(&mut self.layers) };
+        self.stored.insert(self.current, old);
+        let new = self.stored.remove(&index).unwrap_or_default();
+        self.objects = new.objects;
+        self.layers = new.layers;
+        self.current = index;
+        true
+    }
+
+    /// `index` のシーンを編集中にした複製(書き出しで Root を描くときなど)
+    pub fn with_scene(&self, index: u32) -> Project {
+        let mut p = self.clone();
+        p.switch_scene(index);
+        p
+    }
+
+    /// シーンの中身
+    pub fn view(&self, index: u32) -> Option<SceneView<'_>> {
+        static EMPTY: std::sync::LazyLock<StoredScene> = std::sync::LazyLock::new(StoredScene::default);
+        let (width, height, alpha) = if index == 0 {
+            (self.settings.width, self.settings.height, false)
+        } else {
+            let info = self.scenes.get(&index)?;
+            (info.width, info.height, info.alpha)
+        };
+        let (objects, layers): (&[TimelineObject], _) = if index == self.current {
+            (&self.objects, &self.layers)
+        } else {
+            let s = self.stored.get(&index).unwrap_or(&EMPTY);
+            (&s.objects, &s.layers)
+        };
+        Some(SceneView { index, objects, layers, width, height, alpha })
+    }
+
+    /// 編集中のシーンの中身
+    pub fn current_view(&self) -> SceneView<'_> {
+        self.view(self.current).expect("編集中のシーンは必ず存在する")
+    }
+
+    /// すべてのシーンの中身
+    pub fn views(&self) -> impl Iterator<Item = SceneView<'_>> {
+        self.scene_ids().into_iter().filter_map(|i| self.view(i))
+    }
+
+    /// 編集中のシーンの大きさ
+    pub fn scene_size(&self) -> (u32, u32) {
+        let v = self.current_view();
+        (v.width, v.height)
     }
 
     pub fn is_hidden(&self, layer: u32) -> bool {
@@ -203,5 +366,40 @@ mod tests {
         let b = p.split(a, 15).unwrap();
         assert_eq!(p.get(a).unwrap().end, 14);
         assert_eq!(p.get(b).unwrap().start, 15);
+    }
+
+    #[test]
+    fn scenes() {
+        let mut p = Project::new(ProjectSettings { width: 640, height: 360, ..Default::default() });
+        let root_obj = p.add(TimelineObject::new(ObjectKind::Text, 0, 0, 29));
+        assert_eq!(p.scene_ids(), vec![0]);
+        let s1 = p.add_scene().unwrap();
+        assert_eq!((s1, p.scene_name(1)), (1, "Scene 1".to_string()));
+        assert!(p.switch_scene(1));
+        assert!(p.objects().is_empty() && p.layers.is_empty());
+        let in_scene = p.add(TimelineObject::new(ObjectKind::Shape, 0, 0, 59));
+        assert_ne!(root_obj, in_scene, "ID はシーンをまたいで一意");
+        p.update_layer(3, |l| l.hidden = true);
+        assert_eq!(p.length(), 60);
+
+        // 他のシーンの中身も読める
+        let root = p.view(0).unwrap();
+        assert_eq!((root.objects.len(), root.length(), root.width), (1, 30, 640));
+        assert_eq!(p.current_view().objects[0].id, in_scene);
+        assert!(p.view(2).is_none());
+        assert_eq!(p.views().count(), 2);
+
+        // 戻ると元どおり
+        let snapshot = p.clone();
+        assert!(p.switch_scene(0));
+        assert_eq!(p.objects()[0].id, root_obj);
+        assert!(p.view(1).unwrap().is_hidden(3));
+        assert!(!p.switch_scene(7));
+        assert_eq!(p.with_scene(1).objects()[0].id, in_scene);
+        assert_eq!(p.with_scene(1), snapshot);
+
+        p.set_scene_info(1, SceneInfo { name: "OP".into(), width: 320, height: 180, alpha: true });
+        assert_eq!(p.scene_name(1), "OP");
+        assert_eq!(p.with_scene(1).scene_size(), (320, 180));
     }
 }

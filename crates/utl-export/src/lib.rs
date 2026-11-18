@@ -84,9 +84,10 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 fn audio_paths(project: &Project) -> Vec<PathBuf> {
+    // シーン(音声)から鳴らす分も含め、全シーンの音声ファイル
     let mut v: Vec<PathBuf> = project
-        .objects()
-        .iter()
+        .views()
+        .flat_map(|v| v.objects.iter())
         .filter(|o| o.audio)
         .filter_map(|o| match o.source().and_then(|f| f.get("file")) {
             Some(Value::Path(p)) if !p.is_empty() => Some(PathBuf::from(p)),
@@ -107,6 +108,9 @@ pub fn export(
     progress: &ExportProgress,
 ) -> Result<ExportReport, String> {
     let started = Instant::now();
+    // 出力するのは常に Root(編集中のシーンではなく)
+    let root = project.with_scene(0);
+    let project = &root;
     if project.objects().is_empty() {
         return Err("オブジェクトがありません".into());
     }

@@ -187,3 +187,32 @@ fn hardware_encoder_or_fallback() {
         assert!(near(center_rgb(&v.frame_at(20.0 / 30.0).unwrap()), [0, 0, 255], 16));
     }
 }
+
+/// 別のシーンを編集中でも、出力は Root(シーンオブジェクト経由で中身も描かれる)
+#[test]
+fn export_root_with_nested_scene() {
+    let _gpu = serial();
+    let Ok((device, queue)) = headless_gpu() else { return };
+    let mut p = Project::new(ProjectSettings { width: 128, height: 72, rate: FrameRate::new(30, 1), ..Default::default() });
+    background(&mut p, 0, 9, "0000ff");
+    let s1 = p.add_scene().unwrap();
+    p.set_scene_info(s1, utl_core::SceneInfo { name: String::new(), width: 64, height: 36, alpha: false });
+    p.switch_scene(s1);
+    background(&mut p, 0, 9, "ff0000");
+    p.switch_scene(0);
+    p.add(TimelineObject::new(ObjectKind::Scene, 1, 0, 9));
+    p.switch_scene(s1);
+
+    let out = tmp("export_scene.mp4");
+    let mut opts = ExportOptions::whole(&p.with_scene(0));
+    opts.audio = false;
+    let report = export(device, queue, &p, &out, &opts, &ExportProgress::default()).unwrap();
+    assert_eq!(report.frames, 10);
+    let backend = utl_media::default_backend();
+    let info = backend.probe(&out).unwrap();
+    assert_eq!((info.width, info.height), (128, 72));
+    let f = backend.open_video(&out).unwrap().frame_at(0.0).unwrap();
+    assert!(near(center_rgb(&f), [255, 0, 0], 16), "中央はシーン 1(赤)");
+    let corner = [f.rgba[0] as i32, f.rgba[1] as i32, f.rgba[2] as i32];
+    assert!(near(corner, [0, 0, 255], 16), "端は Root の背景(青) {corner:?}");
+}

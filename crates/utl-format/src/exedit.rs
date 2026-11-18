@@ -4,7 +4,7 @@ use crate::ini::{Document, Section};
 use crate::path_map::PathMap;
 use crate::FormatError;
 use utl_core::registry::{format_value, ParamKind};
-use utl_core::{Filter, FrameRate, Motion, Project, ProjectSettings, TimelineObject, Value};
+use utl_core::{Filter, FrameRate, Motion, ObjectKind, Project, ProjectSettings, SceneInfo, SceneView, TimelineObject, Value};
 
 /// .exo の text は UTF-16LE を 16 進で 4096 文字(=2048 バイト)に固定長で格納する
 const EXO_TEXT_HEX_LEN: usize = 4096;
@@ -91,29 +91,66 @@ pub(crate) fn project_to_doc(project: &Project, flavor: &Flavor, warnings: &mut 
     if let Flavor::Native = flavor {
         let mut h = Section::new("utl");
         h.push("version", crate::native::VERSION.to_string());
+        if project.current_scene() != 0 {
+            h.push("scene", project.current_scene().to_string());
+        }
         doc.sections.push(h);
     }
 
+    // .utl は Root を、.exo は編集中のシーンを本体として書く(.exo には 1 つのシーンしか入らない)
+    let main = match flavor {
+        Flavor::Native => project.view(0).expect("Root は必ずある"),
+        Flavor::Exo(_) => project.current_view(),
+    };
     let s = &project.settings;
     let mut ex = Section::new("exedit");
-    ex.push("width", s.width.to_string());
-    ex.push("height", s.height.to_string());
+    ex.push("width", main.width.to_string());
+    ex.push("height", main.height.to_string());
     ex.push("rate", s.rate.rate.to_string());
     ex.push("scale", s.rate.scale.to_string());
-    ex.push("length", project.length().max(1).to_string());
+    ex.push("length", main.length().max(1).to_string());
     ex.push("audio_rate", s.audio_rate.to_string());
     ex.push("audio_ch", s.audio_ch.to_string());
     doc.sections.push(ex);
+    write_scene(&mut doc, &main, "", flavor, warnings);
 
+    match flavor {
+        Flavor::Native => {
+            // Root 以外のシーン: [scene.N] に設定、[scene.N.番号] などに中身
+            for index in project.scene_ids().into_iter().filter(|&i| i != 0) {
+                let (Some(info), Some(view)) = (project.scene_info(index), project.view(index)) else { continue };
+                let mut sec = Section::new(format!("scene.{index}"));
+                sec.push("name", escape_text(&info.name));
+                sec.push("width", info.width.to_string());
+                sec.push("height", info.height.to_string());
+                sec.push("alpha", u8::from(info.alpha).to_string());
+                doc.sections.push(sec);
+                write_scene(&mut doc, &view, &format!("scene.{index}."), flavor, warnings);
+            }
+        }
+        Flavor::Exo(_) => {
+            let uses_scene = main.objects.iter().any(|o| matches!(o.kind(), ObjectKind::Scene | ObjectKind::SceneAudio));
+            if uses_scene {
+                warnings.push(
+                    "シーンオブジェクトがあります。.exo には参照先のシーンの中身は入らないため、AviUtl 側で同じ番号のシーンを用意してください".into(),
+                );
+            }
+        }
+    }
+    doc
+}
+
+/// シーン 1 つ分のレイヤー状態とオブジェクトを、セクション名に `prefix` を付けて書く
+fn write_scene(doc: &mut Document, scene: &SceneView, prefix: &str, flavor: &Flavor, warnings: &mut Vec<String>) {
     // AviUtl に読ませる際に自然な順序(開始フレーム → レイヤー)で並べる
-    let mut objs: Vec<&TimelineObject> = project.objects().iter().collect();
+    let mut objs: Vec<&TimelineObject> = scene.objects.iter().collect();
     objs.sort_by_key(|o| (o.start, o.layer));
 
     // レイヤーの状態(.exo には保存する場所が無い)
     match flavor {
         Flavor::Native => {
-            for (l, st) in &project.layers {
-                let mut sec = Section::new(format!("layer.{}", l + 1));
+            for (l, st) in scene.layers {
+                let mut sec = Section::new(format!("{prefix}layer.{}", l + 1));
                 if st.hidden {
                     sec.push("hidden", "1");
                 }
@@ -127,7 +164,7 @@ pub(crate) fn project_to_doc(project: &Project, flavor: &Flavor, warnings: &mut 
             }
         }
         Flavor::Exo(_) => {
-            if project.layers.values().any(|l| l.hidden) {
+            if scene.layers.values().any(|l| l.hidden) {
                 warnings.push("非表示のレイヤーがあります。.exo にはレイヤーの表示状態を保存できないため、AviUtl では表示されます".into());
             }
         }
@@ -138,7 +175,7 @@ pub(crate) fn project_to_doc(project: &Project, flavor: &Flavor, warnings: &mut 
     for o in objs {
         let bounds = o.boundaries();
         for seg in 0..bounds.len() - 1 {
-            let mut sec = Section::new(i.to_string());
+            let mut sec = Section::new(format!("{prefix}{i}"));
             sec.push("start", (bounds[seg] + 1).to_string());
             sec.push("end", bounds[seg + 1].to_string());
             sec.push("layer", (o.layer + 1).to_string());
@@ -163,7 +200,7 @@ pub(crate) fn project_to_doc(project: &Project, flavor: &Flavor, warnings: &mut 
             doc.sections.push(sec);
 
             for (j, f) in o.filters.iter().enumerate() {
-                let mut fs = Section::new(format!("{i}.{j}"));
+                let mut fs = Section::new(format!("{prefix}{i}.{j}"));
                 fs.push("_name", f.name.clone());
                 let def = f.def();
                 for (key, value) in &f.params {
@@ -193,7 +230,6 @@ pub(crate) fn project_to_doc(project: &Project, flavor: &Flavor, warnings: &mut 
             i += 1;
         }
     }
-    doc
 }
 
 // ---------------------------------------------------------------- 読み込み
@@ -219,10 +255,47 @@ pub(crate) fn doc_to_project(doc: &Document, flavor: &Flavor, warnings: &mut Vec
         audio_ch: parse_u(ex, "audio_ch").unwrap_or(2),
     };
     let mut project = Project::new(settings);
+    read_scene(&mut project, doc.sections.iter().map(|sec| (sec.name.as_str(), sec)), flavor, warnings)?;
 
     if let Flavor::Native = flavor {
+        // Root 以外のシーン
         for sec in &doc.sections {
-            let Some(n) = sec.name.strip_prefix("layer.").and_then(|n| n.parse::<u32>().ok()).filter(|n| *n >= 1) else { continue };
+            let Some(index) = sec.name.strip_prefix("scene.").and_then(|n| n.parse::<u32>().ok()) else { continue };
+            if !(1..utl_core::MAX_SCENES).contains(&index) {
+                warnings.push(format!("[{}] のシーン番号が範囲外のため読み込みませんでした", sec.name));
+                continue;
+            }
+            let info = SceneInfo {
+                name: sec.get("name").map(unescape_text).unwrap_or_default(),
+                width: parse_u(sec, "width").unwrap_or(project.settings.width).max(1),
+                height: parse_u(sec, "height").unwrap_or(project.settings.height).max(1),
+                alpha: sec.get("alpha").is_some_and(|v| v.trim() == "1"),
+            };
+            project.set_scene_info(index, info);
+            let prefix = format!("scene.{index}.");
+            project.switch_scene(index);
+            let sections = doc.sections.iter().filter_map(|s| s.name.strip_prefix(prefix.as_str()).map(|n| (n, s)));
+            read_scene(&mut project, sections, flavor, warnings)?;
+            project.switch_scene(0);
+        }
+        // 保存時に編集していたシーンを開く
+        if let Some(index) = doc.section("utl").and_then(|h| h.get("scene")).and_then(|v| v.trim().parse().ok()) {
+            project.switch_scene(index);
+        }
+    }
+    Ok(project)
+}
+
+/// (接頭辞を除いたセクション名, セクション) の列から、編集中のシーンへレイヤー状態とオブジェクトを読み込む
+fn read_scene<'a>(
+    project: &mut Project,
+    sections: impl Iterator<Item = (&'a str, &'a Section)> + Clone,
+    flavor: &Flavor,
+    warnings: &mut Vec<String>,
+) -> Result<(), FormatError> {
+    if let Flavor::Native = flavor {
+        for (name, sec) in sections.clone() {
+            let Some(n) = name.strip_prefix("layer.").and_then(|n| n.parse::<u32>().ok()).filter(|n| *n >= 1) else { continue };
             project.update_layer(n - 1, |st| {
                 st.hidden = sec.get("hidden").is_some_and(|v| v.trim() == "1");
                 st.locked = sec.get("locked").is_some_and(|v| v.trim() == "1");
@@ -233,8 +306,7 @@ pub(crate) fn doc_to_project(doc: &Document, flavor: &Flavor, warnings: &mut Vec
 
     // まず全オブジェクトを読み、chain=1 の区間を直前のオブジェクトに中間点として統合してから配置する
     let mut parsed: Vec<(String, TimelineObject, bool)> = Vec::new();
-    for sec in &doc.sections {
-        let name = sec.name.as_str();
+    for (name, sec) in sections {
         if name.is_empty() || !name.bytes().next().unwrap().is_ascii_digit() {
             continue;
         }
@@ -282,7 +354,7 @@ pub(crate) fn doc_to_project(doc: &Document, flavor: &Flavor, warnings: &mut Vec
             warnings.push(format!("オブジェクト[{name}]が他と重なっているため読み込みませんでした"));
         }
     }
-    Ok(project)
+    Ok(())
 }
 
 /// 中間点で区切られた次の区間 `seg` を `prev` に統合する

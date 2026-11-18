@@ -55,6 +55,11 @@ pub fn video_paths<'a>(objects: impl IntoIterator<Item = &'a utl_core::TimelineO
         .collect()
 }
 
+/// 全シーン(シーンオブジェクトで使われるものを含む)の動画ファイル
+pub fn all_video_paths(project: &Project) -> BTreeSet<PathBuf> {
+    video_paths(project.views().flat_map(|v| v.objects.iter()))
+}
+
 impl ProxyManager {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir, queue: VecDeque::new(), job: None, done: 0, total: 0, last_refresh: None, in_use: 0 }
@@ -112,7 +117,7 @@ impl ProxyManager {
     /// 作成済みのプロキシをすべて削除する(作成中のものは中止する)
     pub fn clear_cache(&mut self, media: &FrameServer, project: &Project) -> std::io::Result<()> {
         self.cancel_all();
-        for p in video_paths(project.objects()) {
+        for p in all_video_paths(project) {
             media.set_proxy(&p, None);
         }
         self.in_use = 0;
@@ -168,7 +173,7 @@ impl ProxyManager {
         if self.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH) {
             self.last_refresh = Some(Instant::now());
             self.in_use = 0;
-            for src in video_paths(project.objects()) {
+            for src in all_video_paths(project) {
                 let p = if enabled { proxy::find_proxy(&self.dir, &src) } else { None };
                 self.in_use += usize::from(p.is_some());
                 media.set_proxy(&src, p);

@@ -4,10 +4,10 @@ use crate::raster::{render_shape, RasterImage, ShapeStyle, TextStyle};
 use crate::{Blend, Compositor, DrawItem, DrawUniform, Effect};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
-use utl_core::eval::{visible_objects, VisibleObject};
+use utl_core::eval::{visible_objects_in, VisibleObject};
 use utl_core::registry::FilterRole;
 use utl_core::geom::clip_to_screen;
-use utl_core::{Color, Frame, Mat4, ObjectId, ObjectKind, Project, Value};
+use utl_core::{Color, Frame, Mat4, ObjectId, ObjectKind, Project, SceneView, Value};
 use utl_media::FrameServer;
 
 /// 合成結果の付帯情報(プレビューの表示用)
@@ -212,16 +212,43 @@ fn video_secs(v: &VisibleObject, local_frame: Frame, project: &Project, fps: f64
     secs.max(0.0)
 }
 
-/// `ps` はプレビュー用の縮小率(1.0 = プロジェクトの解像度)。報告する四隅はプロジェクト座標
-pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, media: &FrameServer, _ps: f32) -> (Vec<DrawItem>, RenderReport) {
+/// シーンの入れ子の状態
+pub(crate) struct Nest {
+    /// 描画中のシーン(外側から)。循環を防ぐ
+    stack: Vec<u32>,
+    /// 入れ子の中のオブジェクトのスロットを、外側と区別するための値(最上位は 0)
+    salt: u64,
+}
+
+impl Nest {
+    pub(crate) fn root(scene: u32) -> Self {
+        Self { stack: vec![scene], salt: 0 }
+    }
+}
+
+/// シーンの入れ子の深さの上限
+const MAX_NEST: usize = 8;
+
+/// シーン `scene` の `frame` の描画項目を作る。
+/// `ps` はプレビュー用の縮小率(1.0 = シーンの解像度)。報告する四隅はシーンの座標
+pub(crate) fn build(
+    comp: &mut Compositor,
+    project: &Project,
+    scene: &SceneView,
+    frame: Frame,
+    media: &FrameServer,
+    ps: f32,
+    nest: &mut Nest,
+) -> (Vec<DrawItem>, RenderReport) {
     let mut report = RenderReport::default();
     let mut items = Vec::new();
     // items と同じ順の、各項目のレイヤー
     let mut layers: Vec<u32> = Vec::new();
-    let (pw, ph) = (f64::from(project.settings.width.max(1)), f64::from(project.settings.height.max(1)));
+    let (pw, ph) = (f64::from(scene.width.max(1)), f64::from(scene.height.max(1)));
 
-    for v in visible_objects(project, frame) {
-        let slot = v.object.id.0;
+    for v in visible_objects_in(scene, frame) {
+        // 同じシーンが複数のシーンオブジェクトから使われても、テクスチャ・デコーダが混ざらないようにする
+        let slot = if nest.salt == 0 { v.object.id.0 } else { hash_of((nest.salt, v.object.id.0)) };
         let mut background = false;
         let ready = match v.object.kind() {
             ObjectKind::Text => {
@@ -286,7 +313,32 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
                     }
                 }
             }
-            ObjectKind::Audio | ObjectKind::GroupControl | ObjectKind::Camera | ObjectKind::Other => continue,
+            ObjectKind::Scene => {
+                let index = num(&v, "scene", 1.0).max(0.0) as u32;
+                if nest.stack.contains(&index) || nest.stack.len() >= MAX_NEST {
+                    report.errors.push(format!("{} が自分自身を含んでいるため描画できません", project.scene_name(index)));
+                    continue;
+                }
+                let Some(sub) = project.view(index) else {
+                    report.errors.push(format!("シーン {index} がありません"));
+                    continue;
+                };
+                let len = sub.length();
+                if len == 0 {
+                    continue;
+                }
+                // フレームレートは全シーン共通なので、フレーム単位で対応させる
+                let mut f = num(&v, "再生位置", 1.0) - 1.0 + v.local_frame as f64 * num(&v, "再生速度", 100.0) / 100.0;
+                f = if flag(&v, "ループ再生") { f.rem_euclid(len as f64) } else { f.clamp(0.0, (len - 1) as f64) };
+                let saved = nest.salt;
+                nest.stack.push(index);
+                nest.salt = hash_of((saved, slot));
+                comp.render_scene_to_slot(slot, project, &sub, f.floor() as Frame, media, ps, nest, &mut report);
+                nest.stack.pop();
+                nest.salt = saved;
+                true
+            }
+            ObjectKind::Audio | ObjectKind::SceneAudio | ObjectKind::GroupControl | ObjectKind::Camera | ObjectKind::Other => continue,
         };
         if !ready {
             continue;

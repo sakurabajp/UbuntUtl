@@ -4,7 +4,7 @@ use crate::library::{AudioClip, AudioLibrary};
 use std::path::Path;
 use std::sync::Arc;
 use utl_core::object::segment_of;
-use utl_core::{registry, Filter, Frame, ObjectKind, Project, TimelineObject, Track, Value};
+use utl_core::{registry, Filter, Frame, ObjectKind, Project, SceneView, TimelineObject, Track, Value};
 
 /// オブジェクトの音声パラメータ(サンプルごとに文字列キーを引かないよう先に取り出す)
 struct Voice {
@@ -88,50 +88,120 @@ pub(crate) fn mix_with(
     blocking: bool,
 ) {
     out.fill(0.0);
+    let scene = project.current_view();
+    mix_scene(project, &scene, resolve, start_secs, out_rate, out, blocking, &mut vec![scene.index]);
+    for s in out.iter_mut() {
+        *s = s.clamp(-1.0, 1.0);
+    }
+}
+
+/// 音量・左右の係数(中間点の区間を考慮)。`local` はオブジェクト先頭からの秒数
+fn gains(volume: &Track, pan: &Track, bounds: &[Frame], start_frame: Frame, fps: f64, local: f64) -> (f32, f32) {
+    let (seg, u) = segment_of(bounds, start_frame as f64 + local * fps);
+    let gain = (volume.value_in_segment(seg, u) / 100.0) as f32;
+    // 左右: -100(左のみ)〜 0 〜 100(右のみ)
+    let pan = (pan.value_in_segment(seg, u) / 100.0).clamp(-1.0, 1.0) as f32;
+    (gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0))
+}
+
+/// シーンの入れ子の深さの上限
+const MAX_NEST: usize = 8;
+
+/// シーン `scene` の音声を `out` に加える(`out` は消さない)
+#[allow(clippy::too_many_arguments)]
+fn mix_scene(
+    project: &Project,
+    scene: &SceneView,
+    resolve: &mut dyn FnMut(&str) -> Option<Arc<AudioClip>>,
+    start_secs: f64,
+    out_rate: u32,
+    out: &mut [f32],
+    blocking: bool,
+    stack: &mut Vec<u32>,
+) {
     let frames = out.len() / 2;
     let dt = 1.0 / out_rate as f64;
     let end_secs = start_secs + frames as f64 * dt;
+    let rate = project.settings.rate;
 
-    for o in project.objects() {
-        if !o.audio || o.kind() != ObjectKind::Audio || project.is_hidden(o.layer) {
+    for o in scene.objects {
+        if !o.audio || scene.is_hidden(o.layer) {
             continue;
         }
-        let rate = project.settings.rate;
         if rate.frame_to_secs(o.end + 1) <= start_secs || rate.frame_to_secs(o.start) >= end_secs {
             continue;
         }
-        let Some(path) = o.source().and_then(|f| f.get("file")).and_then(Value::as_str).filter(|p| !p.is_empty()) else {
-            continue;
-        };
-        let Some(clip) = resolve(path) else { continue };
-        let v = voice(project, o, clip);
-
-        v.clip.read(blocking, |samples| {
-            let clip_frames = samples.len() / 2;
-            let clip_dur = clip_frames as f64 / v.clip.rate as f64;
-            for i in 0..frames {
-                let t = start_secs + i as f64 * dt;
-                if t < v.start || t >= v.end {
+        match o.kind() {
+            ObjectKind::Audio => {
+                let Some(path) = o.source().and_then(|f| f.get("file")).and_then(Value::as_str).filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                let Some(clip) = resolve(path) else { continue };
+                let v = voice(project, o, clip);
+                v.clip.read(blocking, |samples| {
+                    let clip_frames = samples.len() / 2;
+                    let clip_dur = clip_frames as f64 / v.clip.rate as f64;
+                    for i in 0..frames {
+                        let t = start_secs + i as f64 * dt;
+                        if t < v.start || t >= v.end {
+                            continue;
+                        }
+                        let local = t - v.start;
+                        let mut src_t = v.offset + local * v.speed;
+                        if v.looped && v.clip.is_complete() && clip_dur > 0.0 {
+                            src_t = src_t.rem_euclid(clip_dur);
+                        }
+                        let (l, r) = sample_at(samples, src_t * v.clip.rate as f64);
+                        let (gl, gr) = gains(&v.volume, &v.pan, &v.bounds, v.start_frame, v.fps, local);
+                        out[i * 2] += l * gl;
+                        out[i * 2 + 1] += r * gr;
+                    }
+                });
+            }
+            ObjectKind::SceneAudio => {
+                let src = o.source();
+                let index = src.and_then(|f| f.get("scene")).and_then(Value::as_f64).unwrap_or(1.0).max(0.0) as u32;
+                if stack.contains(&index) || stack.len() >= MAX_NEST {
                     continue;
                 }
-                let local = t - v.start;
-                let (seg, u) = segment_of(&v.bounds, v.start_frame as f64 + local * v.fps);
-                let mut src_t = v.offset + local * v.speed;
-                if v.looped && v.clip.is_complete() && clip_dur > 0.0 {
-                    src_t = src_t.rem_euclid(clip_dur);
+                let Some(sub) = project.view(index) else { continue };
+                let out_filter = o.filters.iter().rev().find(|f| f.name == registry::STANDARD_PLAY);
+                let (volume, pan) = (track(out_filter, "音量", 100.0), track(out_filter, "左右", 0.0));
+                let offset = track(src, "再生位置", 0.0).start;
+                let looped = matches!(src.and_then(|f| f.get("ループ再生")), Some(Value::Bool(true)));
+                let sub_len = rate.frame_to_secs(sub.length());
+                let (o_start, o_end) = (rate.frame_to_secs(o.start), rate.frame_to_secs(o.end + 1));
+                let bounds = o.boundaries();
+                // このバッファのうちオブジェクトが鳴っている範囲
+                let i0 = (((o_start - start_secs) / dt).ceil().max(0.0) as usize).min(frames);
+                let i1 = (((o_end - start_secs) / dt).ceil().max(0.0) as usize).min(frames);
+                let mut tmp = Vec::new();
+                let mut i = i0;
+                while i < i1 {
+                    let local = start_secs + i as f64 * dt - o_start;
+                    // 再生速度は未対応(等速で鳴らす)
+                    let mut sub_t = offset + local;
+                    // ループ時は、シーンの終わりで折り返すところまでを 1 回で混ぜる
+                    let mut n = i1 - i;
+                    if looped && sub_len > 0.0 {
+                        sub_t = sub_t.rem_euclid(sub_len);
+                        n = n.min((((sub_len - sub_t) / dt).ceil() as usize).max(1));
+                    }
+                    tmp.clear();
+                    tmp.resize(n * 2, 0.0);
+                    stack.push(index);
+                    mix_scene(project, &sub, resolve, sub_t, out_rate, &mut tmp, blocking, stack);
+                    stack.pop();
+                    for k in 0..n {
+                        let (gl, gr) = gains(&volume, &pan, &bounds, o.start, rate.fps(), local + k as f64 * dt);
+                        out[(i + k) * 2] += tmp[k * 2] * gl;
+                        out[(i + k) * 2 + 1] += tmp[k * 2 + 1] * gr;
+                    }
+                    i += n;
                 }
-                let (l, r) = sample_at(samples, src_t * v.clip.rate as f64);
-                let gain = (v.volume.value_in_segment(seg, u) / 100.0) as f32;
-                // 左右: -100(左のみ)〜 0 〜 100(右のみ)
-                let pan = (v.pan.value_in_segment(seg, u) / 100.0).clamp(-1.0, 1.0) as f32;
-                let (gl, gr) = ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0));
-                out[i * 2] += l * gain * gl;
-                out[i * 2 + 1] += r * gain * gr;
             }
-        });
-    }
-    for s in out.iter_mut() {
-        *s = s.clamp(-1.0, 1.0);
+            _ => {}
+        }
     }
 }
 
@@ -194,6 +264,45 @@ mod tests {
             src.set("ループ再生", Value::Bool(true));
         });
         assert!((at(&p, &lib, 2.0).0 - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn scene_audio() {
+        // シーン 1 に ramp を 0 秒目から置き、Root のシーン(音声)で 1 秒目から鳴らす
+        let lib = Arc::new(AudioLibrary::new(Arc::new(utl_media::NullBackend), RATE));
+        let samples: Vec<f32> = (0..RATE * 2).flat_map(|i| [i as f32 / 2000.0; 2]).collect();
+        lib.insert(Path::new("ramp.wav"), AudioClip::from_samples(RATE, samples));
+        let mut p = Project::new(ProjectSettings { rate: utl_core::FrameRate::new(10, 1), ..Default::default() });
+        let s1 = p.add_scene().unwrap();
+        p.switch_scene(s1);
+        let mut a = TimelineObject::new(ObjectKind::Audio, 0, 0, 19);
+        a.source_mut().unwrap().set("file", Value::Path("ramp.wav".into()));
+        p.add(a);
+        p.switch_scene(0);
+        let mut so = TimelineObject::new(ObjectKind::SceneAudio, 0, 10, 39);
+        so.filters.last_mut().unwrap().set("音量", Value::Track(Track::fixed(50.0)));
+        p.add(so);
+
+        assert_eq!(at(&p, &lib, 0.5), (0.0, 0.0));
+        // Root 1.5 秒 = シーン 0.5 秒 = 素材 0.5 秒目(0.25)× 音量 50%
+        assert!((at(&p, &lib, 1.5).0 - 0.125).abs() < 1e-3, "{:?}", at(&p, &lib, 1.5));
+        // シーンの長さ(2 秒)を過ぎると無音
+        assert_eq!(at(&p, &lib, 3.5), (0.0, 0.0));
+
+        // ループ再生: Root 3.5 秒 = シーン 2.5 秒 → 0.5 秒目
+        let id = p.objects()[0].id;
+        p.get_mut(id).unwrap().source_mut().unwrap().set("ループ再生", Value::Bool(true));
+        assert!((at(&p, &lib, 3.5).0 - 0.125).abs() < 1e-3);
+        // 1 つのバッファがシーンの終わりをまたいでも正しく折り返す
+        let mut out = vec![0.0f32; 2 * 200];
+        mix(&p, &lib, 2.9, RATE, &mut out, true);
+        assert!((out[0] - 0.95 * 0.5).abs() < 1e-3 && (out[150 * 2] - 0.025 * 0.5).abs() < 2e-3, "{} {}", out[0], out[300]);
+
+        // 自分自身を鳴らすシーン(音声)は無視する
+        p.switch_scene(s1);
+        p.add(TimelineObject::new(ObjectKind::SceneAudio, 1, 0, 19));
+        p.switch_scene(0);
+        assert!((at(&p, &lib, 1.5).0 - 0.125).abs() < 1e-3);
     }
 
     #[test]

@@ -486,6 +486,32 @@ impl UtlApp {
         }
     }
 
+    /// 編集するシーンを切り替える(編集操作ではないので Undo には積まない)
+    pub fn switch_scene(&mut self, index: u32) {
+        if index == self.project.current_scene() {
+            return;
+        }
+        self.stop_playback();
+        self.clear_selection();
+        self.in_edit = false;
+        if self.project.switch_scene(index) {
+            self.frame = self.frame.min(self.project.length().saturating_sub(1));
+            self.status = format!("{} を編集中", self.project.scene_name(index));
+        }
+    }
+
+    /// 新しいシーンを作って切り替える
+    pub fn new_scene(&mut self) {
+        self.begin_edit();
+        match self.project.add_scene() {
+            Some(index) => {
+                self.switch_scene(index);
+                self.dialogs.open_scene(index, &self.project);
+            }
+            None => self.status = format!("シーンは {} 個までです", utl_core::MAX_SCENES - 1),
+        }
+    }
+
     pub fn seek(&mut self, frame: Frame) {
         self.frame = frame;
         if self.playback.is_some() {
@@ -495,7 +521,8 @@ impl UtlApp {
 
     /// 使われている音声ファイルのデコードを先に始めておく(再生開始時に無音にならないように)
     fn warm_audio_clips(&self) {
-        for o in self.project.objects() {
+        // シーン(音声)から鳴らすものも含めて、全シーンの音声を読み込んでおく
+        for o in self.project.views().flat_map(|v| v.objects.iter()) {
             if o.audio
                 && let Some(Value::Path(p)) = o.source().and_then(|f| f.get("file"))
                 && !p.is_empty()
@@ -574,8 +601,8 @@ impl UtlApp {
         // 新しいプロジェクトで使わない音声クリップを解放する
         let used: std::collections::HashSet<String> = self
             .project
-            .objects()
-            .iter()
+            .views()
+            .flat_map(|v| v.objects.iter())
             .filter_map(|o| o.source().and_then(|f| f.get("file")).and_then(Value::as_str).map(str::to_string))
             .collect();
         self.audio_library.retain(|p| used.contains(p.to_string_lossy().as_ref()));
@@ -691,7 +718,11 @@ impl UtlApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .map_or_else(|| "無題".into(), |n| n.to_string_lossy().into_owned());
-        let title = format!("{}{} - UbuntUtl", if self.dirty { "*" } else { "" }, name);
+        let scene = match self.project.current_scene() {
+            0 => String::new(),
+            i => format!(" [{}]", self.project.scene_name(i)),
+        };
+        let title = format!("{}{name}{scene} - UbuntUtl", if self.dirty { "*" } else { "" });
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -963,7 +994,7 @@ impl UtlApp {
             ui.close();
         }
         if ui.button("すべての動画のプロキシを作成").clicked() {
-            self.create_proxies(proxy_ui::video_paths(self.project.objects()));
+            self.create_proxies(proxy_ui::all_video_paths(&self.project));
             ui.close();
         }
         if ui.add_enabled(self.proxies.is_running(), egui::Button::new("作成を中止")).clicked() {
@@ -992,6 +1023,33 @@ impl UtlApp {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            let current = self.project.current_scene();
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("scene")
+                .selected_text(self.project.scene_name(current))
+                .show_ui(ui, |ui| {
+                    for i in self.project.scene_ids() {
+                        let label = if i == 0 { "Root".to_string() } else { format!("{i}: {}", self.project.scene_name(i)) };
+                        if ui.selectable_label(i == current, label).clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(false, "新しいシーン…").clicked() {
+                        chosen = Some(u32::MAX);
+                    }
+                })
+                .response
+                .on_hover_text("編集するシーン。他のシーンは「シーン」オブジェクトで Root などに配置できます(出力は常に Root)");
+            match chosen {
+                Some(u32::MAX) => self.new_scene(),
+                Some(i) => self.switch_scene(i),
+                None => {}
+            }
+            if current != 0 && ui.button("⚙").on_hover_text("シーンの設定(名前・大きさ・背景の透過)").clicked() {
+                self.dialogs.open_scene(current, &self.project);
+            }
+            ui.separator();
             if ui.button("⏮").on_hover_text("先頭へ (Home)").clicked() {
                 self.seek(0);
             }
@@ -1020,7 +1078,8 @@ impl UtlApp {
             ));
             ui.separator();
             let s = &self.project.settings;
-            ui.label(format!("{}x{}  {:.3}fps  {}Hz", s.width, s.height, rate.fps(), s.audio_rate));
+            let (w, h) = self.project.scene_size();
+            ui.label(format!("{w}x{h}  {:.3}fps  {}Hz", rate.fps(), s.audio_rate));
             ui.separator();
             ui.label("プレビュー");
             let current = self.gpu.as_ref().map_or(1.0, |g| g.current_scale);

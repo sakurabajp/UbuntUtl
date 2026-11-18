@@ -131,6 +131,8 @@ pub const STANDARD_PLAY: &str = "標準再生";
 pub const GROUP_CONTROL: &str = "グループ制御";
 pub const EXTENDED_DRAW: &str = "拡張描画";
 pub const CAMERA_CONTROL: &str = "カメラ制御";
+pub const SCENE: &str = "シーン";
+pub const SCENE_AUDIO: &str = "シーン(音声)";
 
 static FILTERS: &[FilterDef] = &[
     // ---- オブジェクト本体(映像) ----
@@ -147,6 +149,18 @@ static FILTERS: &[FilterDef] = &[
         ],
     },
     FilterDef { name: IMAGE_FILE, role: FilterRole::Source, audio: false, params: &[path("file")] },
+    // 注: シーン / シーン(音声) の .exo でのパラメータ名は未確認(docs/DESIGN.md 参照)
+    FilterDef {
+        name: SCENE,
+        role: FilterRole::Source,
+        audio: false,
+        params: &[
+            tr("再生位置", 0, 1.0, 9_999_999.0, "1"),
+            tr("再生速度", 1, -2000.0, 2000.0, "100.0"),
+            flag("ループ再生", "0"),
+            int("scene", 0, 49, "1"),
+        ],
+    },
     FilterDef {
         name: TEXT,
         role: FilterRole::Source,
@@ -234,6 +248,18 @@ static FILTERS: &[FilterDef] = &[
             flag("ループ再生", "0"),
             flag("動画ファイルと連携", "0"),
             path("file"),
+        ],
+    },
+    FilterDef {
+        name: SCENE_AUDIO,
+        role: FilterRole::Source,
+        audio: true,
+        params: &[
+            tr("再生位置", 2, 0.0, 99_999.0, "0.00"),
+            tr("再生速度", 1, 10.0, 800.0, "100.0"),
+            flag("ループ再生", "0"),
+            flag("シーンと連携", "0"),
+            int("scene", 0, 49, "1"),
         ],
     },
     // ---- 出力 ----

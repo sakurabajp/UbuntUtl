@@ -11,6 +11,8 @@ pub struct DialogState {
     pub confirm: Option<(Pending, Option<PathBuf>)>,
     message: Option<(String, Vec<String>)>,
     settings: Option<ProjectSettings>,
+    /// シーンの設定(番号, 編集中の値)
+    scene: Option<(u32, utl_core::SceneInfo)>,
     pub exo_export: bool,
     /// 復元候補(異常終了時の自動保存)
     pub recovery: Vec<crate::autosave::Orphan>,
@@ -24,6 +26,12 @@ impl DialogState {
     pub fn open_settings(&mut self, current: &ProjectSettings) {
         self.settings = Some(current.clone());
     }
+
+    pub fn open_scene(&mut self, index: u32, project: &utl_core::Project) {
+        if let Some(info) = project.scene_info(index) {
+            self.scene = Some((index, info.clone()));
+        }
+    }
 }
 
 pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
@@ -31,7 +39,48 @@ pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
     confirm_dialog(app, ctx);
     message_dialog(app, ctx);
     settings_dialog(app, ctx);
+    scene_dialog(app, ctx);
     exo_dialog(app, ctx);
+}
+
+fn scene_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some((index, mut info)) = app.dialogs.scene.take() else { return };
+    let mut open = true;
+    let mut apply = false;
+    egui::Window::new(format!("シーン {index} の設定")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Grid::new("scene_settings").num_columns(2).show(ui, |ui| {
+            ui.label("名前");
+            ui.text_edit_singleline(&mut info.name);
+            ui.end_row();
+            ui.label("画像サイズ");
+            ui.horizontal(|ui| {
+                ui.add(DragValue::new(&mut info.width).range(16..=8192));
+                ui.label("×");
+                ui.add(DragValue::new(&mut info.height).range(16..=8192));
+                if ui.small_button("Root と同じ").clicked() {
+                    info.width = app.project.settings.width;
+                    info.height = app.project.settings.height;
+                }
+            });
+            ui.end_row();
+            ui.label("背景");
+            ui.checkbox(&mut info.alpha, "透明にする(アルファチャンネルあり)");
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        ui.weak("シーンは「シーン」オブジェクト(番号で指定)で他のシーンに配置できます。");
+        if ui.button("適用").clicked() {
+            apply = true;
+        }
+    });
+    if apply {
+        if app.project.scene_info(index) != Some(&info) {
+            app.begin_edit();
+            app.project.set_scene_info(index, info);
+        }
+    } else if open {
+        app.dialogs.scene = Some((index, info));
+    }
 }
 
 fn recovery_dialog(app: &mut UtlApp, ctx: &egui::Context) {

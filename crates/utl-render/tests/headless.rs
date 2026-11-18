@@ -429,3 +429,82 @@ fn depth_camera_and_3d_rotation() {
     let (l, _, _) = white_span(|_, o| ext(o, 180.0, true)).unwrap();
     assert_eq!(l, None);
 }
+
+/// 横 320x180 の Root に、160x90 のシーン 1 をシーンオブジェクトとして置く
+fn scene_project(alpha: bool) -> Project {
+    let mut p = Project::new(ProjectSettings { width: 320, height: 180, ..Default::default() });
+    // Root: 青い背景
+    let mut bg = TimelineObject::new(ObjectKind::Shape, 0, 0, 9);
+    bg.source_mut().unwrap().set("type", Value::Int(0));
+    bg.source_mut().unwrap().set("color", Value::Color(Color::parse_hex("0000ff").unwrap()));
+    p.add(bg);
+    let s1 = p.add_scene().unwrap();
+    p.set_scene_info(s1, utl_core::SceneInfo { name: "子".into(), width: 160, height: 90, alpha });
+    p.switch_scene(s1);
+    // シーン 1: 0〜4 フレームは赤、5〜9 フレームは緑の四角(40)
+    for (start, color) in [(0, "ff0000"), (5, "00ff00")] {
+        let mut o = TimelineObject::new(ObjectKind::Shape, 0, start, start + 4);
+        let src = o.source_mut().unwrap();
+        src.set("type", Value::Int(2));
+        src.set("サイズ", track(40.0));
+        src.set("color", Value::Color(Color::parse_hex(color).unwrap()));
+        p.add(o);
+    }
+    p.switch_scene(0);
+    let mut so = TimelineObject::new(ObjectKind::Scene, 1, 0, 9);
+    so.filters.last_mut().unwrap().set("X", track(80.0));
+    p.add(so);
+    p
+}
+
+fn render_at(p: &Project, frame: u64) -> Option<(Vec<u8>, utl_render::RenderReport)> {
+    let (device, queue) = gpu()?;
+    let media = FrameServer::new(Arc::new(NullBackend));
+    let mut comp = Compositor::new(device, queue);
+    let report = comp.render(p, frame, &media);
+    Some((comp.read_output(), report))
+}
+
+fn px320(img: &[u8], x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * 320 + x) * 4) as usize;
+    [img[i], img[i + 1], img[i + 2]]
+}
+
+#[test]
+fn nested_scene_object() {
+    let _gpu = serial();
+    // シーンの中心は (240, 90)、範囲は x 160〜319
+    let p = scene_project(false);
+    let Some((img, report)) = render_at(&p, 0) else { return };
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(px320(&img, 240, 90), [255, 0, 0], "シーンの中身(赤)");
+    assert_eq!(px320(&img, 175, 90), [0, 0, 0], "透明でないシーンの背景は黒");
+    assert_eq!(px320(&img, 100, 90), [0, 0, 255], "シーンの外は Root の背景");
+    let (img, _) = render_at(&p, 7).unwrap();
+    assert_eq!(px320(&img, 240, 90), [0, 255, 0], "シーン内の時間も進む");
+
+    // 再生位置 6 フレーム目からなら、最初から緑
+    let mut p2 = p.clone();
+    let id = p2.objects().iter().find(|o| o.kind() == ObjectKind::Scene).unwrap().id;
+    p2.get_mut(id).unwrap().source_mut().unwrap().set("再生位置", track(6.0));
+    let (img, _) = render_at(&p2, 0).unwrap();
+    assert_eq!(px320(&img, 240, 90), [0, 255, 0]);
+
+    // 背景が透明なシーン
+    let (img, _) = render_at(&scene_project(true), 0).unwrap();
+    assert_eq!(px320(&img, 175, 90), [0, 0, 255], "透明なシーンの背景は下が透ける");
+    assert_eq!(px320(&img, 240, 90), [255, 0, 0]);
+
+    // シーン 1 の編集中は、シーン 1 だけが 160x90 で描かれる
+    let (img, report) = render_at(&p.with_scene(1), 0).unwrap();
+    assert_eq!(img.len(), 160 * 90 * 4);
+    assert_eq!(report.bounds.len(), 1);
+
+    // 自分自身を含むシーンは描かずにエラーを報告する
+    let mut p3 = p.clone();
+    p3.switch_scene(1);
+    p3.add(TimelineObject::new(ObjectKind::Scene, 3, 0, 9));
+    p3.switch_scene(0);
+    let (_, report) = render_at(&p3, 0).unwrap();
+    assert!(report.errors.iter().any(|e| e.contains("自分自身")), "{:?}", report.errors);
+}

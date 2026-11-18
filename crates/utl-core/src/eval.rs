@@ -3,7 +3,7 @@
 
 use crate::geom::{Camera, Mat4};
 use crate::object::{ObjectKind, TimelineObject};
-use crate::project::Project;
+use crate::project::{Project, SceneView};
 use crate::registry;
 use crate::time::Frame;
 
@@ -221,11 +221,16 @@ fn groups_for<'a>(controls: &[&'a TimelineObject], o: &TimelineObject) -> Vec<&'
 /// AviUtl と同様、レイヤー番号が大きいほど手前に描画される。
 /// グループ制御・カメラ制御は描画せず、座標変換とカメラに反映する
 pub fn visible_objects(project: &Project, frame: Frame) -> Vec<VisibleObject<'_>> {
-    let active = |o: &&TimelineObject| o.contains(frame) && !project.is_hidden(o.layer);
+    visible_objects_in(&project.current_view(), frame)
+}
+
+/// [`visible_objects`] の、任意のシーン版
+pub fn visible_objects_in<'a>(scene: &SceneView<'a>, frame: Frame) -> Vec<VisibleObject<'a>> {
+    let active = |o: &&TimelineObject| o.contains(frame) && !scene.is_hidden(o.layer);
     let controls: Vec<&TimelineObject> =
-        project.objects().iter().filter(active).filter(|o| o.kind() == ObjectKind::GroupControl).collect();
-    let mut v: Vec<_> = project
-        .objects()
+        scene.objects.iter().filter(active).filter(|o| o.kind() == ObjectKind::GroupControl).collect();
+    let mut v: Vec<_> = scene
+        .objects
         .iter()
         .filter(active)
         .filter(|o| !o.audio && !o.kind().is_control())
@@ -257,9 +262,9 @@ pub fn visible_objects(project: &Project, frame: Frame) -> Vec<VisibleObject<'_>
     v.sort_by_key(|vo| vo.object.layer);
 
     // カメラ制御: いちばん上のものが、それより下の「カメラ制御の対象」のオブジェクトを写す
-    let camera_obj = project.objects().iter().filter(active).filter(|o| o.kind() == ObjectKind::Camera).min_by_key(|o| o.layer);
+    let camera_obj = scene.objects.iter().filter(active).filter(|o| o.kind() == ObjectKind::Camera).min_by_key(|o| o.layer);
     if let Some(cam) = camera_obj {
-        let height = f64::from(project.settings.height);
+        let height = f64::from(scene.height);
         let camera = camera_of(cam, frame, height, |layer| {
             v.iter().find(|x| x.object.layer == layer).map(|x| x.world.point([0.0; 3]))
         });
