@@ -181,3 +181,74 @@ fn scaled_preview() {
     let (_, c) = report.bounds[1];
     assert!((c[0][0] - 210.0).abs() < 0.5 && (c[2][0] - 310.0).abs() < 0.5, "{c:?}");
 }
+
+fn render_pixels(p: &Project) -> Option<Vec<u8>> {
+    let (device, queue) = gpu()?;
+    let media = FrameServer::new(Arc::new(NullBackend));
+    let mut comp = Compositor::new(device, queue);
+    comp.render(p, 0, &media);
+    Some(comp.read_output())
+}
+
+fn shape_sized(p: &mut Project, layer: u32, kind: i64, color: &str, size: f64, blend: i64, clipping: bool) {
+    let mut o = TimelineObject::new(ObjectKind::Shape, layer, 0, 9);
+    let src = o.source_mut().unwrap();
+    src.set("type", Value::Int(kind));
+    src.set("サイズ", Value::Track(utl_core::Track::fixed(size)));
+    src.set("color", Value::Color(Color::parse_hex(color).unwrap()));
+    o.filters.last_mut().unwrap().set("blend", Value::Int(blend));
+    o.clipping = clipping;
+    p.add(o);
+}
+
+#[test]
+fn clipping_by_upper_object() {
+    // 上: 白い円(直径 100)、下: 青い四角(200)を「上のオブジェクトでクリッピング」
+    let mut p = Project::new(ProjectSettings { width: 320, height: 180, ..Default::default() });
+    shape_sized(&mut p, 0, 1, "ffffff", 100.0, 0, false);
+    shape_sized(&mut p, 1, 2, "0000ff", 200.0, 0, true);
+    let Some(px) = render_pixels(&p) else { return };
+    let at = |x: u32, y: u32| {
+        let i = ((y * 320 + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    assert_eq!(at(160, 90), [0, 0, 255], "円の内側は青");
+    assert_eq!(at(160 + 70, 90), [0, 0, 0], "円の外(四角の内側)は描かれない");
+
+    // クリッピング無しなら四角全体が青
+    let mut p2 = Project::new(ProjectSettings { width: 320, height: 180, ..Default::default() });
+    shape_sized(&mut p2, 0, 1, "ffffff", 100.0, 0, false);
+    shape_sized(&mut p2, 1, 2, "0000ff", 200.0, 0, false);
+    let px2 = render_pixels(&p2).unwrap();
+    let i = ((90 * 320 + 230) * 4) as usize;
+    assert_eq!(&px2[i..i + 3], &[0, 0, 255]);
+}
+
+#[test]
+fn backdrop_blend_modes() {
+    // 背景(白 or 灰)の上に赤い四角を各モードで重ねる
+    let run = |bg: &str, blend: i64| -> Option<[u8; 3]> {
+        let mut p = Project::new(ProjectSettings { width: 64, height: 64, ..Default::default() });
+        shape_sized(&mut p, 0, 0, bg, 64.0, 0, false);
+        shape_sized(&mut p, 1, 2, "ff0000", 40.0, blend, false);
+        let px = render_pixels(&p)?;
+        let i = ((32 * 64 + 32) * 4) as usize;
+        Some([px[i], px[i + 1], px[i + 2]])
+    };
+    let Some(diff) = run("ffffff", 12) else { return };
+    assert_eq!(diff, [0, 255, 255], "差分: 白 - 赤 = シアン");
+    let overlay = run("808080", 5).unwrap();
+    assert!(overlay[0] > 240 && overlay[1] < 20, "オーバーレイ {overlay:?}");
+    // 輝度: 下地(灰)の色味に赤の明るさ → 無彩色で、灰より暗い
+    let lumi = run("808080", 8).unwrap();
+    assert!(lumi[0] == lumi[1] && lumi[1] == lumi[2] && lumi[0] < 128, "輝度 {lumi:?}");
+    // 色差: 赤の色味に下地の明るさ → 赤系
+    let color = run("808080", 9).unwrap();
+    assert!(color[0] > color[1] + 50, "色差 {color:?}");
+    // 四角の外(背景だけの所)は変わらない
+    let mut p = Project::new(ProjectSettings { width: 64, height: 64, ..Default::default() });
+    shape_sized(&mut p, 0, 0, "ffffff", 64.0, 0, false);
+    shape_sized(&mut p, 1, 2, "ff0000", 40.0, 12, false);
+    let px = render_pixels(&p).unwrap();
+    assert_eq!(&px[0..3], &[255, 255, 255]);
+}

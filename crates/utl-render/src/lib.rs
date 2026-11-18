@@ -36,7 +36,34 @@ struct DrawUniform {
     pivot: [f32; 2],
     rot: [f32; 2],
     opacity: f32,
-    _pad: f32,
+    /// 1.0 = マスクで切り抜く
+    clip: f32,
+    /// 下地を読む合成モード(.exo の blend 値)
+    mode: f32,
+    _pad: [f32; 3],
+}
+
+/// 合成方法: 固定機能のブレンドで済むものと、下地を読んでシェーダで計算するもの
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Blend {
+    Fixed(BlendMode),
+    /// オーバーレイ(5)・輝度(8)・色差(9)・陰影(10)・明暗(11)・差分(12)
+    Backdrop(i32),
+}
+
+impl Blend {
+    pub fn from_exo(v: i64) -> Self {
+        match v {
+            1 => Blend::Fixed(BlendMode::Add),
+            2 => Blend::Fixed(BlendMode::Subtract),
+            3 => Blend::Fixed(BlendMode::Multiply),
+            4 => Blend::Fixed(BlendMode::Screen),
+            6 => Blend::Fixed(BlendMode::Lighten),
+            7 => Blend::Fixed(BlendMode::Darken),
+            5 | 8..=12 => Blend::Backdrop(v as i32),
+            _ => Blend::Fixed(BlendMode::Normal),
+        }
+    }
 }
 
 /// AviUtl の合成モード(標準描画の blend)
@@ -61,20 +88,6 @@ impl BlendMode {
         BlendMode::Lighten,
         BlendMode::Darken,
     ];
-
-    /// `.exo` の blend 値から。未対応のモード(オーバーレイ・輝度など)は通常として扱う
-    pub fn from_exo(v: i64) -> (Self, bool) {
-        match v {
-            0 => (BlendMode::Normal, true),
-            1 => (BlendMode::Add, true),
-            2 => (BlendMode::Subtract, true),
-            3 => (BlendMode::Multiply, true),
-            4 => (BlendMode::Screen, true),
-            6 => (BlendMode::Lighten, true),
-            7 => (BlendMode::Darken, true),
-            _ => (BlendMode::Normal, false),
-        }
-    }
 
     fn state(self) -> wgpu::BlendState {
         use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O};
@@ -119,7 +132,9 @@ struct CachedTexture {
 /// 1 回の合成で描くもの
 struct DrawItem {
     slot: u64,
-    blend: BlendMode,
+    blend: Blend,
+    /// クリッピングのマスクにする描画項目(1 つ上のレイヤーのオブジェクト)
+    mask: Option<usize>,
     /// フィルタ効果を通した(乗算済みアルファの)画像を描く
     premul: bool,
     uniform: DrawUniform,
@@ -128,7 +143,15 @@ struct DrawItem {
 pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipelines: HashMap<(BlendMode, bool), wgpu::RenderPipeline>,
+    /// (固定ブレンド or 下地読み(None), 乗算済み画像か) → パイプライン
+    pipelines: HashMap<(Option<BlendMode>, bool), wgpu::RenderPipeline>,
+    aux_layout: wgpu::BindGroupLayout,
+    /// クリッピング用マスク・合成モード用の下地(キャンバスと同じ大きさ)
+    mask: wgpu::Texture,
+    backdrop: wgpu::Texture,
+    aux_bind_group: wgpu::BindGroup,
+    /// マスクを描くとき用(マスク自身を読まないよう 1x1 のダミーを束ねる)
+    aux_dummy_bind_group: wgpu::BindGroup,
     fx: fx::FxPipelines,
     fx_plan: fx::FxPlan,
     present_pipeline: wgpu::RenderPipeline,
@@ -221,17 +244,33 @@ impl Compositor {
             }],
         });
 
+        let aux_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let aux_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("utl-aux"),
+            entries: &[aux_entry(0), aux_entry(1)],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("utl-composite"),
-            bind_group_layouts: &[&draw_layout, &texture_layout],
+            bind_group_layouts: &[&draw_layout, &texture_layout, &aux_layout],
             push_constant_ranges: &[],
         });
-        let make_pipeline = |mode: BlendMode, premul: bool| {
-            let fs = match (mode == BlendMode::Darken, premul) {
-                (false, false) => "fs_main",
-                (true, false) => "fs_darken",
-                (false, true) => "fs_premul",
-                (true, true) => "fs_darken_premul",
+        let make_pipeline = |mode: Option<BlendMode>, premul: bool| {
+            let fs = match (mode, premul) {
+                (None, false) => "fs_backdrop",
+                (None, true) => "fs_backdrop_premul",
+                (Some(BlendMode::Darken), false) => "fs_darken",
+                (Some(BlendMode::Darken), true) => "fs_darken_premul",
+                (Some(_), false) => "fs_main",
+                (Some(_), true) => "fs_premul",
             };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("utl-composite"),
@@ -248,7 +287,8 @@ impl Compositor {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: CANVAS_FORMAT,
-                        blend: Some(mode.state()),
+                        // 下地読みのモードはシェーダで合成済みの値をそのまま書く
+                        blend: mode.map(BlendMode::state),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -261,7 +301,9 @@ impl Compositor {
         };
         let pipelines = BlendMode::ALL
             .iter()
-            .flat_map(|&m| [false, true].map(|premul| ((m, premul), make_pipeline(m, premul))))
+            .map(|&m| Some(m))
+            .chain([None])
+            .flat_map(|m| [false, true].map(|premul| ((m, premul), make_pipeline(m, premul))))
             .collect();
         let fx = fx::FxPipelines::new(&device);
 
@@ -304,7 +346,12 @@ impl Compositor {
         let (uniform_buffer, draw_bind_group) = Self::make_uniforms(&device, &draw_layout, uniform_stride, 64);
 
         let size = (1, 1);
-        let canvas = make_target(&device, "utl-canvas", size, CANVAS_FORMAT, wgpu::TextureUsages::empty());
+        let canvas = make_target(&device, "utl-canvas", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_SRC);
+        let mask = make_target(&device, "utl-mask", size, CANVAS_FORMAT, wgpu::TextureUsages::empty());
+        let backdrop = make_target(&device, "utl-backdrop", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_DST);
+        let aux_bind_group = Self::make_aux_bind_group(&device, &aux_layout, &mask, &backdrop);
+        let dummy = make_target(&device, "utl-dummy", (1, 1), CANVAS_FORMAT, wgpu::TextureUsages::empty());
+        let aux_dummy_bind_group = Self::make_aux_bind_group(&device, &aux_layout, &dummy, &dummy);
         let output = make_target(&device, "utl-output", size, OUTPUT_FORMAT, wgpu::TextureUsages::COPY_SRC);
         let present_bind_group = Self::make_present_bind_group(&device, &present_layout, &canvas);
         let output_view = output.create_view(&Default::default());
@@ -313,6 +360,11 @@ impl Compositor {
             device,
             queue,
             pipelines,
+            aux_layout,
+            mask,
+            backdrop,
+            aux_bind_group,
+            aux_dummy_bind_group,
             fx,
             fx_plan: fx::FxPlan::default(),
             present_pipeline,
@@ -359,6 +411,17 @@ impl Compositor {
         (buffer, bind_group)
     }
 
+    fn make_aux_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, mask: &wgpu::Texture, backdrop: &wgpu::Texture) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("utl-aux"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&mask.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&backdrop.create_view(&Default::default())) },
+            ],
+        })
+    }
+
     fn make_present_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, canvas: &wgpu::Texture) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("utl-present"),
@@ -394,7 +457,10 @@ impl Compositor {
             return;
         }
         self.size = size;
-        self.canvas = make_target(&self.device, "utl-canvas", size, CANVAS_FORMAT, wgpu::TextureUsages::empty());
+        self.canvas = make_target(&self.device, "utl-canvas", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_SRC);
+        self.mask = make_target(&self.device, "utl-mask", size, CANVAS_FORMAT, wgpu::TextureUsages::empty());
+        self.backdrop = make_target(&self.device, "utl-backdrop", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_DST);
+        self.aux_bind_group = Self::make_aux_bind_group(&self.device, &self.aux_layout, &self.mask, &self.backdrop);
         self.output = make_target(&self.device, "utl-output", size, OUTPUT_FORMAT, wgpu::TextureUsages::COPY_SRC);
         self.output_view = self.output.create_view(&Default::default());
         self.present_bind_group = Self::make_present_bind_group(&self.device, &self.present_layout, &self.canvas);
@@ -552,8 +618,18 @@ impl Compositor {
         let generation = self.generation;
         self.textures.retain(|_, t| generation - t.last_used < 120);
 
-        // 描画パラメータをまとめて転送
-        let n = items.len() as u64;
+        // 描画パラメータをまとめて転送。マスクとして描く分は、切り抜き・合成モード無しの写しを末尾に足す
+        let mut uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
+        let mut mask_uniform = HashMap::new();
+        for item in &items {
+            if let Some(m) = item.mask
+                && let std::collections::hash_map::Entry::Vacant(e) = mask_uniform.entry(m)
+            {
+                e.insert(uniforms.len());
+                uniforms.push(DrawUniform { clip: 0.0, mode: 0.0, ..items[m].uniform });
+            }
+        }
+        let n = uniforms.len() as u64;
         if n > self.uniform_capacity {
             let cap = n.next_power_of_two();
             (self.uniform_buffer, self.draw_bind_group) = Self::make_uniforms(&self.device, &self.draw_layout, self.uniform_stride, cap);
@@ -561,9 +637,9 @@ impl Compositor {
         }
         if n > 0 {
             let mut bytes = vec![0u8; (self.uniform_stride * n) as usize];
-            for (i, item) in items.iter().enumerate() {
+            for (i, u) in uniforms.iter().enumerate() {
                 let off = i * self.uniform_stride as usize;
-                bytes[off..off + std::mem::size_of::<DrawUniform>()].copy_from_slice(bytemuck::bytes_of(&item.uniform));
+                bytes[off..off + std::mem::size_of::<DrawUniform>()].copy_from_slice(bytemuck::bytes_of(u));
             }
             self.queue.write_buffer(&self.uniform_buffer, 0, &bytes);
         }
@@ -572,33 +648,70 @@ impl Compositor {
         // フィルタ効果を先に処理する
         let plan = std::mem::take(&mut self.fx_plan);
         self.fx.encode(&self.device, &self.queue, &mut encoder, &plan);
-        {
-            let canvas_view = self.canvas.create_view(&Default::default());
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("utl-composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &canvas_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            for (i, item) in items.iter().enumerate() {
-                let Some(t) = self.textures.get(&item.slot) else { continue };
-                let bind_group = match (&t.fx, item.premul) {
-                    (Some(f), true) => &f.bind_group,
-                    (_, true) => continue,
-                    (_, false) => &t.bind_group,
-                };
-                pass.set_pipeline(&self.pipelines[&(item.blend, item.premul)]);
-                pass.set_bind_group(0, &self.draw_bind_group, &[(i as u64 * self.uniform_stride) as u32]);
-                pass.set_bind_group(1, bind_group, &[]);
-                pass.draw(0..4, 0..1);
+
+        let canvas_view = self.canvas.create_view(&Default::default());
+        let mask_view = self.mask.create_view(&Default::default());
+        let begin = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, label: &str| {
+            encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                })
+                .forget_lifetime()
+        };
+        // 描画項目の画像
+        let source = |item: &DrawItem| -> Option<&wgpu::BindGroup> {
+            let t = self.textures.get(&item.slot)?;
+            match (&t.fx, item.premul) {
+                (Some(f), true) => Some(&f.bind_group),
+                (_, true) => None,
+                (_, false) => Some(&t.bind_group),
             }
+        };
+        let size = wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 };
+
+        let mut pass = begin(&mut encoder, &canvas_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), "utl-composite");
+        for (i, item) in items.iter().enumerate() {
+            let Some(bind_group) = source(item) else { continue };
+            // クリッピング: マスク(上のオブジェクト)を別テクスチャに描く
+            if let Some(m) = item.mask
+                && let Some(mask_bg) = source(&items[m])
+            {
+                drop(pass);
+                let mut mp = begin(&mut encoder, &mask_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), "utl-mask");
+                mp.set_pipeline(&self.pipelines[&(Some(BlendMode::Normal), items[m].premul)]);
+                mp.set_bind_group(0, &self.draw_bind_group, &[(mask_uniform[&m] as u64 * self.uniform_stride) as u32]);
+                mp.set_bind_group(1, mask_bg, &[]);
+                mp.set_bind_group(2, &self.aux_dummy_bind_group, &[]);
+                mp.draw(0..4, 0..1);
+                drop(mp);
+                pass = begin(&mut encoder, &canvas_view, wgpu::LoadOp::Load, "utl-composite");
+            }
+            // 下地を読む合成モード: ここまでのキャンバスを写しておく
+            let fixed = match item.blend {
+                Blend::Fixed(b) => Some(b),
+                Blend::Backdrop(_) => {
+                    drop(pass);
+                    encoder.copy_texture_to_texture(self.canvas.as_image_copy(), self.backdrop.as_image_copy(), size);
+                    pass = begin(&mut encoder, &canvas_view, wgpu::LoadOp::Load, "utl-composite");
+                    None
+                }
+            };
+            pass.set_pipeline(&self.pipelines[&(fixed, item.premul)]);
+            pass.set_bind_group(0, &self.draw_bind_group, &[(i as u64 * self.uniform_stride) as u32]);
+            pass.set_bind_group(1, bind_group, &[]);
+            pass.set_bind_group(2, &self.aux_bind_group, &[]);
+            pass.draw(0..4, 0..1);
         }
+        drop(pass);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("utl-present"),

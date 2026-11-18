@@ -143,9 +143,6 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     if report.waiting {
         notes.push("デコード中…".to_string());
     }
-    if report.unsupported_blend {
-        notes.push("未対応の合成モードを「通常」で表示しています".to_string());
-    }
     notes.extend(report.errors.iter().cloned());
     for (i, n) in notes.iter().enumerate() {
         painter.text(

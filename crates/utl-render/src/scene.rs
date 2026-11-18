@@ -1,7 +1,7 @@
 //! プロジェクトの 1 フレームを描画リストに変換する。
 
 use crate::raster::{render_shape, RasterImage, ShapeStyle, TextStyle};
-use crate::{BlendMode, Compositor, DrawItem, DrawUniform, Effect};
+use crate::{Blend, Compositor, DrawItem, DrawUniform, Effect};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use utl_core::eval::{visible_objects, VisibleObject};
@@ -18,8 +18,6 @@ pub struct RenderReport {
     pub waiting: bool,
     /// 読み込めなかったファイルなど
     pub errors: Vec<String>,
-    /// 未対応の合成モードを通常で代用した
-    pub unsupported_blend: bool,
 }
 
 fn hash_of(v: impl Hash) -> u64 {
@@ -162,6 +160,8 @@ fn video_secs(v: &VisibleObject, local_frame: Frame, project: &Project, fps: f64
 pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, media: &FrameServer, ps: f32) -> (Vec<DrawItem>, RenderReport) {
     let mut report = RenderReport::default();
     let mut items = Vec::new();
+    // items と同じ順の、各項目のレイヤー
+    let mut layers: Vec<u32> = Vec::new();
     let (cw, ch) = (comp.size.0 as f32, comp.size.1 as f32);
 
     for v in visible_objects(project, frame) {
@@ -249,8 +249,18 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
         };
 
         let t = &v.transform;
-        let (blend, supported) = BlendMode::from_exo(t.blend);
-        report.unsupported_blend |= !supported;
+        let blend = Blend::from_exo(t.blend);
+        let mode = match blend {
+            Blend::Backdrop(m) => m as f32,
+            Blend::Fixed(_) => 0.0,
+        };
+        // クリッピング: 1 つ上のレイヤーに描いたオブジェクトをマスクにする(無ければ通常どおり描く)
+        let mask = if v.object.clipping && v.object.layer > 0 {
+            layers.iter().rposition(|&l| l == v.object.layer - 1)
+        } else {
+            None
+        };
+        let clip = if mask.is_some() { 1.0 } else { 0.0 };
         let uniform = if background {
             DrawUniform {
                 canvas: [cw, ch],
@@ -259,7 +269,9 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
                 pivot: [cw / 2.0, ch / 2.0],
                 rot: [1.0, 0.0],
                 opacity: t.opacity as f32,
-                _pad: 0.0,
+                clip,
+                mode,
+                _pad: [0.0; 3],
             }
         } else {
             let scale = t.scale as f32;
@@ -271,7 +283,9 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
                 pivot: [pivot[0] * scale * ps, pivot[1] * scale * ps],
                 rot: [cos, sin],
                 opacity: t.opacity as f32,
-                _pad: 0.0,
+                clip,
+                mode,
+                _pad: [0.0; 3],
             }
         };
 
@@ -284,7 +298,8 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
             [x / ps, y / ps]
         };
         report.bounds.push((v.object.id, [corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0), corner(0.0, 1.0)]));
-        items.push(DrawItem { slot, blend, premul, uniform });
+        items.push(DrawItem { slot, blend, mask, premul, uniform });
+        layers.push(v.object.layer);
     }
     report.errors.dedup();
     (items, report)
