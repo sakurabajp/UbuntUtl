@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use utl_export::{ExportOptions, ExportProgress, ExportReport};
-use utl_media::VideoEncoder;
+use utl_media::{OutputFormat, VideoEncoder};
 
 const PRESETS: [&str; 9] = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
 
@@ -21,12 +21,29 @@ pub struct ExportForm {
     preset: String,
     audio: bool,
     encoder: VideoEncoder,
+    /// 動画の形式。None なら連番 PNG
+    format: Option<OutputFormat>,
+    transparent: bool,
 }
 
 impl Default for ExportForm {
     fn default() -> Self {
-        Self { whole: true, start: 1, end: 1, crf: 20, preset: "medium".into(), audio: true, encoder: VideoEncoder::X264 }
+        Self {
+            whole: true,
+            start: 1,
+            end: 1,
+            crf: 20,
+            preset: "medium".into(),
+            audio: true,
+            encoder: VideoEncoder::X264,
+            format: Some(OutputFormat::Mp4),
+            transparent: false,
+        }
     }
+}
+
+fn format_label(f: Option<OutputFormat>) -> &'static str {
+    f.map_or("連番 PNG(透過可・音声なし)", OutputFormat::label)
 }
 
 pub struct ExportJob {
@@ -72,18 +89,33 @@ fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
         f.preset = app.settings.export_preset.clone();
         f.audio = app.settings.export_audio;
         f.encoder = app.settings.export_encoder;
+        f.format = app.settings.export_format;
+        f.transparent = app.settings.export_transparent;
         app.export.form_loaded = true;
     }
-    let len = app.project.length();
+    // 出力するのは常に Root
+    let len = app.project.view(0).map_or(0, |v| v.length());
     let rate = app.project.settings.rate;
     let mut open = true;
     let mut start = false;
     let form = &mut app.export.form;
     egui::Window::new("動画ファイルを出力").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
         let s = &app.project.settings;
-        ui.label(format!("mp4(H.264 + AAC)  {}x{}  {:.3}fps", s.width, s.height, rate.fps()));
+        ui.label(format!("Root  {}x{}  {:.3}fps", s.width, s.height, rate.fps()));
         ui.add_space(6.0);
         egui::Grid::new("export_form").num_columns(2).show(ui, |ui| {
+            ui.label("形式");
+            egui::ComboBox::from_id_salt("format").selected_text(format_label(form.format)).show_ui(ui, |ui| {
+                for f in OutputFormat::ALL.map(Some).into_iter().chain([None]) {
+                    ui.selectable_value(&mut form.format, f, format_label(f));
+                }
+            });
+            ui.end_row();
+            let alpha_ok = form.format.is_none_or(OutputFormat::supports_alpha);
+            ui.label("背景");
+            ui.add_enabled(alpha_ok, egui::Checkbox::new(&mut form.transparent, "透過する(アルファチャンネル付き)"))
+                .on_disabled_hover_text("MP4 は透過に対応していません(MOV・WebM・連番 PNG を選んでください)");
+            ui.end_row();
             ui.label("範囲");
             ui.horizontal(|ui| {
                 ui.radio_value(&mut form.whole, true, "全体");
@@ -115,13 +147,13 @@ fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
             });
             ui.end_row();
             ui.label("エンコーダ");
-            egui::ComboBox::from_id_salt("encoder").selected_text(form.encoder.label()).show_ui(ui, |ui| {
+            ui.add_enabled_ui(form.format == Some(OutputFormat::Mp4), |ui| egui::ComboBox::from_id_salt("encoder").selected_text(form.encoder.label()).show_ui(ui, |ui| {
                 for e in VideoEncoder::ALL {
                     ui.selectable_value(&mut form.encoder, e, e.label());
                 }
             })
             .response
-            .on_hover_text("ハードウェアエンコーダは速い代わりに、同じ画質設定でもファイルが大きくなりがちです。使えない環境では x264 で書き出します");
+            .on_hover_text("ハードウェアエンコーダは速い代わりに、同じ画質設定でもファイルが大きくなりがちです。使えない環境では x264 で書き出します(MP4 のみ)"));
             ui.end_row();
             ui.label("音声");
             ui.checkbox(&mut form.audio, "含める");
@@ -152,11 +184,14 @@ fn start_job(app: &mut UtlApp) {
         .as_ref()
         .and_then(|p| p.file_stem())
         .map_or_else(|| "untitled".into(), |s| s.to_string_lossy().into_owned());
-    let Some(mut path) = rfd::FileDialog::new().add_filter("MP4 動画", &["mp4"]).set_file_name(format!("{stem}.mp4")).save_file() else {
+    let ext = app.export.form.format.map_or("png", OutputFormat::extension);
+    let filter = format_label(app.export.form.format);
+    let Some(mut path) = rfd::FileDialog::new().add_filter(filter, &[ext]).set_file_name(format!("{stem}.{ext}")).save_file() else {
         return;
     };
-    if path.extension().is_none() {
-        path.set_extension("mp4");
+    // 形式と拡張子をそろえる(連番 PNG は「名前_00001.png」…と書き出す)
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        path.set_extension(ext);
     }
     let f = &app.export.form;
     let mut opts = ExportOptions::whole(&app.project);
@@ -168,7 +203,11 @@ fn start_job(app: &mut UtlApp) {
     opts.preset = f.preset.clone();
     opts.audio = f.audio;
     opts.encoder = f.encoder;
+    opts.format = f.format.unwrap_or(OutputFormat::Mp4);
+    opts.transparent = f.transparent && f.format.is_none_or(OutputFormat::supports_alpha);
     app.settings.export_encoder = f.encoder;
+    app.settings.export_format = f.format;
+    app.settings.export_transparent = f.transparent;
     app.settings.export_crf = f.crf;
     app.settings.export_preset = f.preset.clone();
     app.settings.export_audio = f.audio;

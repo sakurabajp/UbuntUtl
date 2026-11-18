@@ -233,3 +233,70 @@ fn still_png() {
     assert_eq!((info.width, info.height), (64, 32));
     assert_eq!(&buf[..4], &[0, 255, 0, 255]);
 }
+
+/// 透過付きの書き出し(MOV / WebM / 連番 PNG)と、その動画を素材として読むときのアルファ
+#[test]
+fn transparent_outputs_and_video_alpha() {
+    let _gpu = serial();
+    let Ok((device, queue)) = headless_gpu() else { return };
+    // 背景なし。中央に赤い四角(32)
+    let mut p = Project::new(ProjectSettings { width: 64, height: 64, rate: FrameRate::new(30, 1), ..Default::default() });
+    let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 9);
+    let src = o.source_mut().unwrap();
+    src.set("type", Value::Int(2));
+    src.set("サイズ", Value::Track(Track::fixed(32.0)));
+    src.set("color", Value::Color(Color::parse_hex("ff0000").unwrap()));
+    p.add(o);
+    let backend = utl_media::default_backend();
+    let alpha_at = |f: &utl_media::VideoFrame, x: u32, y: u32| f.rgba[((y * f.width + x) * 4 + 3) as usize];
+
+    for format in [utl_media::OutputFormat::MovProRes, utl_media::OutputFormat::WebmVp9] {
+        let out = tmp(&format!("transparent.{}", format.extension()));
+        let mut opts = ExportOptions::whole(&p);
+        opts.format = format;
+        opts.transparent = true;
+        let report = export(device.clone(), queue.clone(), &p, &out, &opts, &ExportProgress::default()).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(backend.probe(&out).unwrap().has_audio, "{format:?} の音声");
+        let f = backend.open_video(&out).unwrap().frame_at(0.1).unwrap();
+        assert!(alpha_at(&f, 2, 2) < 10, "{format:?}: 背景は透明 {}", alpha_at(&f, 2, 2));
+        assert!(alpha_at(&f, 32, 32) > 245, "{format:?}: 中央は不透明");
+        assert!(near(center_rgb(&f), [255, 0, 0], 16), "{format:?}: {:?}", center_rgb(&f));
+    }
+
+    // 連番 PNG
+    let out = tmp("seq.png");
+    let mut opts = ExportOptions::whole(&p);
+    opts.start = 2;
+    opts.end = 4;
+    opts.transparent = true;
+    let report = export(device.clone(), queue.clone(), &p, &out, &opts, &ExportProgress::default()).unwrap();
+    assert_eq!(report.frames, 3);
+    for k in 3..=5 {
+        assert!(tmp(&format!("seq_{k:05}.png")).exists());
+    }
+    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(tmp("seq_00003.png")).unwrap())).read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut buf).unwrap();
+    assert_eq!(buf[3], 0, "透明");
+    assert_eq!(&buf[((32 * 64 + 32) * 4) as usize..][..4], &[255, 0, 0, 255]);
+
+    // 透過 WebM を青い背景の上に動画として置く。「アルファチャンネルを読み込む」で背景が透ける
+    let webm = tmp("transparent.webm");
+    let mut q = Project::new(ProjectSettings { width: 64, height: 64, rate: FrameRate::new(30, 1), ..Default::default() });
+    background(&mut q, 0, 9, "0000ff");
+    let mut v = TimelineObject::new(ObjectKind::Video, 1, 0, 9);
+    v.source_mut().unwrap().set("file", Value::Path(webm.to_string_lossy().into_owned()));
+    let vid = q.add(v);
+    let corner = |q: &Project| {
+        let out = tmp("alpha_still.png");
+        utl_export::export_still(device.clone(), queue.clone(), q, 3, &out).unwrap();
+        let mut r = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).unwrap())).read_info().unwrap();
+        let mut b = vec![0; r.output_buffer_size().unwrap()];
+        r.next_frame(&mut b).unwrap();
+        [b[0], b[1], b[2]]
+    };
+    assert_ne!(corner(&q), [0, 0, 255], "既定ではアルファを読まない(不透明)");
+    q.get_mut(vid).unwrap().source_mut().unwrap().set("アルファチャンネルを読み込む", Value::Bool(true));
+    assert_eq!(corner(&q), [0, 0, 255]);
+}

@@ -362,7 +362,8 @@ impl FxPipelines {
     }
 
     /// `source`(sRGB・ストレートアルファ)に `effects` を順に適用する処理を `plan` に積む
-    pub fn plan(&self, device: &wgpu::Device, plan: &mut FxPlan, source: &wgpu::Texture, effects: &[Effect]) -> FxOutput {
+    /// `opaque` なら元画像のアルファを無視する
+    pub fn plan(&self, device: &wgpu::Device, plan: &mut FxPlan, source: &wgpu::Texture, opaque: bool, effects: &[Effect]) -> FxOutput {
         let max = device.limits().max_texture_dimension_2d;
         let (sw, sh) = (source.width(), source.height());
         let (mut px, mut py) = effects.iter().map(|e| e.pad_for(sw, sh)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
@@ -374,7 +375,7 @@ impl FxPipelines {
         let mut cur = Self::target(device, w, h, WORK_FORMAT);
         let mut next = Self::target(device, w, h, WORK_FORMAT);
         let src_view = view(source);
-        let u = plan.uniform(vec16([px as f32, py as f32, 0.0, 0.0], [0.0; 4]));
+        let u = plan.uniform(vec16([px as f32, py as f32, f32::from(u8::from(opaque)), 0.0], [0.0; 4]));
         plan.passes.push(FxPass { kind: FxKind::Import, t0: src_view.clone(), t1: src_view, target: view(&cur), uniform: u });
         let mut shift = (0.0f32, 0.0f32);
         // 1 パスで済む効果

@@ -5,7 +5,7 @@ struct Draw {
     opacity: f32,
     clip: f32,           // 1 = マスク(上のオブジェクト)の形で切り抜く
     mode: f32,           // 下地を読む合成モード(.exo の blend 値)
-    _p0: f32,
+    opaque: f32,         // 1 = 画像のアルファを無視する
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
@@ -40,7 +40,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VOut {
 // テクスチャは sRGB(ストレートアルファ)。サンプル時にリニアへ変換される
 fn premultiplied(uv: vec2<f32>) -> vec4<f32> {
     let c = textureSample(tex, samp, uv);
-    let a = c.a * d.opacity;
+    let a = select(c.a, 1.0, d.opaque > 0.5) * d.opacity;
     return vec4<f32>(c.rgb * a, a);
 }
 

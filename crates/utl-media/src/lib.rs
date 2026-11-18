@@ -17,7 +17,7 @@ pub mod proxy;
 mod server;
 
 #[cfg(feature = "ffmpeg")]
-pub use encode::{EncodeSettings, Mp4Writer, VideoEncoder};
+pub use encode::{EncodeSettings, Mp4Writer, OutputFormat, VideoEncoder};
 
 pub use server::{FrameServer, Notify};
 

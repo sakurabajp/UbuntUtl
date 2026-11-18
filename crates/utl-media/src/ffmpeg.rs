@@ -234,6 +234,15 @@ impl FfmpegVideo {
         let tb = stream.time_base();
         let time_base = f64::from(tb.numerator()) / f64::from(tb.denominator().max(1));
         let frame_dur = rational_to_rate(stream.avg_frame_rate()).map_or(1.0 / 30.0, |r| 1.0 / r.fps());
+        // 透過付きの VP8/VP9(WebM の alpha_mode=1)は、FFmpeg 内蔵のデコーダだとアルファが失われるので libvpx を使う
+        let alpha_vpx = stream.metadata().get("alpha_mode").is_some_and(|v| v.trim() == "1");
+        let codec_id = stream.parameters().id();
+        let vpx = match codec_id {
+            ff::codec::Id::VP9 if alpha_vpx => ff::decoder::find_by_name("libvpx-vp9"),
+            ff::codec::Id::VP8 if alpha_vpx => ff::decoder::find_by_name("libvpx"),
+            _ => None,
+        };
+        let hw_kind = if vpx.is_some() { None } else { hw_kind };
 
         let mut ctx = ff::codec::context::Context::from_parameters(stream.parameters())
             .map_err(|e| MediaError::Open(e.to_string()))?;
@@ -260,7 +269,11 @@ impl FfmpegVideo {
                 hw_used = Some(kind);
             }
         }
-        let decoder = ctx.decoder().video().map_err(|e| MediaError::Open(e.to_string()))?;
+        let decoder = match vpx {
+            Some(codec) => ctx.decoder().open_as(codec).and_then(|d| d.video()),
+            None => ctx.decoder().video(),
+        }
+        .map_err(|e| MediaError::Open(e.to_string()))?;
         Ok(Self {
             ictx,
             stream_index,

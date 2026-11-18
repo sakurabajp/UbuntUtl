@@ -37,7 +37,8 @@ struct DrawUniform {
     clip: f32,
     /// 下地を読む合成モード(.exo の blend 値)
     mode: f32,
-    _pad: f32,
+    /// 1.0 = 画像のアルファを無視して不透明に描く(動画の「アルファチャンネルを読み込む」が無効のとき)
+    opaque: f32,
 }
 
 /// 合成方法: 固定機能のブレンドで済むものと、下地を読んでシェーダで計算するもの
@@ -126,6 +127,8 @@ struct CachedTexture {
     pivot: [f32; 2],
     /// テクスチャ 1 ピクセルが表す大きさ(通常 1。プロキシなど縮小した画像では 1 より大きい)
     scale: f32,
+    /// アルファを無視して不透明に扱う
+    opaque: bool,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     last_used: u64,
@@ -177,6 +180,8 @@ pub struct Compositor {
     text: TextRasterizer,
     /// 再生中に先読みさせる動画フレーム数(停止中は 0 にする)
     pub prefetch_frames: usize,
+    /// 出力を透過付き(ストレートアルファ)にする。false なら黒背景に重ねた不透明な画像
+    pub transparent_output: bool,
 }
 
 /// 合成用の作業テクスチャ一式
@@ -398,6 +403,7 @@ impl Compositor {
             content_counter: 1 << 62,
             text: TextRasterizer::new(),
             prefetch_frames: 0,
+            transparent_output: false,
         }
     }
 
@@ -540,7 +546,7 @@ impl Compositor {
             });
             self.textures.insert(
                 slot,
-                CachedTexture { content, width, height, pivot, scale: 1.0, texture, bind_group, last_used: self.generation, fx: None },
+                CachedTexture { content, width, height, pivot, scale: 1.0, opaque: false, texture, bind_group, last_used: self.generation, fx: None },
             );
         }
         let t = self.textures.get_mut(&slot).unwrap();
@@ -577,7 +583,7 @@ impl Compositor {
         {
             return Some((f.width, f.height, f.pad, f.shift));
         }
-        let out = self.fx.plan(&self.device, &mut self.fx_plan, &t.texture, effects);
+        let out = self.fx.plan(&self.device, &mut self.fx_plan, &t.texture, t.opaque, effects);
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("utl-fx-result"),
             layout: &self.texture_layout,
@@ -662,7 +668,7 @@ impl Compositor {
         self.targets.retain(|_, t| generation - t.last_used < 120);
 
         let output = self.output_view.clone();
-        self.encode_items(&items, size, &output, false);
+        self.encode_items(&items, size, &output, self.transparent_output);
         report
     }
 

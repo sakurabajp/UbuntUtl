@@ -26,7 +26,7 @@ fn in_bounds(q: vec2<i32>, dims: vec2<u32>) -> bool {
 }
 
 // ---- 取り込み: 元画像(sRGB・ストレートアルファ)を余白付きの作業テクスチャへ ----
-// p.a.xy = 余白(px)
+// p.a.xy = 余白(px)  p.a.z = 1 ならアルファを無視して不透明にする
 @fragment
 fn fs_import(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let q = vec2<i32>(pos.xy) - vec2<i32>(p.a.xy);
@@ -34,7 +34,8 @@ fn fs_import(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let c = textureLoad(t0, q, 0);
-    return vec4<f32>(c.rgb * c.a, c.a);
+    let a = select(c.a, 1.0, p.a.z > 0.5);
+    return vec4<f32>(c.rgb * a, a);
 }
 
 // ---- 色調補正 ----

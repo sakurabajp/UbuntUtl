@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use utl_audio::AudioLibrary;
 use utl_core::{Frame, Project, Value};
-use utl_media::{EncodeSettings, FrameServer, Mp4Writer, VideoEncoder};
+use utl_media::{EncodeSettings, FrameServer, Mp4Writer, OutputFormat, VideoEncoder};
 use utl_render::{wgpu, Compositor};
 
 /// 1 フレームの素材デコードを待つ上限
@@ -25,14 +25,27 @@ pub struct ExportOptions {
     pub crf: u8,
     pub preset: String,
     pub audio: bool,
-    /// 映像エンコーダ(ハードウェアが使えなければ x264 に戻る)
+    /// 映像エンコーダ(MP4 のみ。ハードウェアが使えなければ x264 に戻る)
     pub encoder: VideoEncoder,
+    /// 動画の形式(出力先の拡張子が .png なら、この指定に関係なく連番 PNG)
+    pub format: OutputFormat,
+    /// 背景を透過する(MOV・WebM・連番 PNG のみ)
+    pub transparent: bool,
 }
 
 impl ExportOptions {
-    /// プロジェクト全体
+    /// プロジェクト全体(出力するのは Root なので Root の長さ)
     pub fn whole(project: &Project) -> Self {
-        Self { start: 0, end: project.length().saturating_sub(1), crf: 20, preset: "medium".into(), audio: true, encoder: VideoEncoder::X264 }
+        Self {
+            start: 0,
+            end: project.view(0).map_or(0, |v| v.length()).saturating_sub(1),
+            crf: 20,
+            preset: "medium".into(),
+            audio: true,
+            encoder: VideoEncoder::X264,
+            format: OutputFormat::Mp4,
+            transparent: false,
+        }
     }
 }
 
@@ -78,9 +91,37 @@ pub fn headless_gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
 }
 
 /// 書き出し中の一時ファイル(拡張子は mp4 のままにして形式を判定させる)
-fn temp_path(path: &Path) -> PathBuf {
+fn temp_path(path: &Path, format: OutputFormat) -> PathBuf {
     let stem = path.file_stem().map_or_else(|| "export".into(), |s| s.to_string_lossy().into_owned());
-    path.with_file_name(format!(".{stem}.part.mp4"))
+    path.with_file_name(format!(".{stem}.part.{}", format.extension()))
+}
+
+/// 出力先が連番 PNG か(拡張子 .png)
+fn is_png(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+/// 連番 PNG の各ファイル名: `名前_00001.png`(番号はプロジェクトの 1 始まりのフレーム番号)
+pub fn png_sequence_path(path: &Path, frame: Frame) -> PathBuf {
+    let stem = path.file_stem().map_or_else(|| "frame".into(), |s| s.to_string_lossy().into_owned());
+    path.with_file_name(format!("{stem}_{:05}.png", frame + 1))
+}
+
+fn write_png(path: &Path, (w, h): (u32, u32), rgba: &[u8]) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())
+}
+
+/// 書き出し先(動画ファイル / 連番 PNG)
+enum Sink {
+    Video(Box<Mp4Writer>),
+    Png { path: PathBuf, written: Vec<PathBuf> },
 }
 
 fn audio_paths(project: &Project) -> Vec<PathBuf> {
@@ -117,8 +158,38 @@ pub fn export(
     if opts.end < opts.start {
         return Err("書き出す範囲が不正です".into());
     }
-    let tmp = temp_path(path);
-    let result = run(device, queue, project, &tmp, opts, progress);
+    if is_png(path) {
+        // 連番 PNG は直接書き、失敗・中断したら書いた分を消す
+        let mut sink = Sink::Png { path: path.to_path_buf(), written: Vec::new() };
+        let result = run(device, queue, project, &mut sink, opts, progress);
+        if result.is_err()
+            && let Sink::Png { written, .. } = &sink
+        {
+            for f in written {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        let (frames, _, warnings) = result?;
+        return Ok(ExportReport { frames, video_encoder: "png".into(), elapsed: started.elapsed(), warnings });
+    }
+    let tmp = temp_path(path, opts.format);
+    let result = (|| {
+        let s = &project.settings;
+        let settings = EncodeSettings {
+            width: s.width,
+            height: s.height,
+            rate: s.rate,
+            audio_rate: if opts.audio { s.audio_rate } else { 0 },
+            crf: opts.crf,
+            preset: opts.preset.clone(),
+            encoder: opts.encoder,
+            format: opts.format,
+            transparent: opts.transparent,
+            ..Default::default()
+        };
+        let writer = Mp4Writer::create(&tmp, &settings).map_err(|e| e.to_string())?;
+        run(device, queue, project, &mut Sink::Video(Box::new(writer)), opts, progress)
+    })();
     match result {
         Ok((frames, video_encoder, warnings)) => {
             std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -135,7 +206,7 @@ fn run(
     device: wgpu::Device,
     queue: wgpu::Queue,
     project: &Project,
-    path: &Path,
+    sink: &mut Sink,
     opts: &ExportOptions,
     progress: &ExportProgress,
 ) -> Result<(u64, String, Vec<String>), String> {
@@ -151,9 +222,10 @@ fn run(
     let media = FrameServer::new(backend.clone());
 
     // 音声は先に全てデコードしておく(書き出し中に無音区間ができないように)
-    let audio_rate = if opts.audio { s.audio_rate } else { 0 };
+    let png = matches!(sink, Sink::Png { .. });
+    let audio_rate = if opts.audio && !png { s.audio_rate } else { 0 };
     let library = Arc::new(AudioLibrary::new(backend, s.audio_rate.max(8000)));
-    if opts.audio {
+    if audio_rate > 0 {
         progress.set_phase("音声を読み込み中");
         let clips: Vec<_> = audio_paths(project).into_iter().map(|p| (library.clip(&p), p)).collect();
         for (clip, p) in &clips {
@@ -169,23 +241,22 @@ fn run(
         }
     }
 
-    let settings = EncodeSettings {
-        width: s.width,
-        height: s.height,
-        rate,
-        audio_rate,
-        crf: opts.crf,
-        preset: opts.preset.clone(),
-        encoder: opts.encoder,
-        ..Default::default()
+    let encoder_name = match &*sink {
+        Sink::Video(w) => {
+            if let Some(note) = w.fallback_note() {
+                warnings.push(note.to_string());
+            }
+            w.video_encoder_name().to_string()
+        }
+        Sink::Png { .. } => "png".into(),
     };
-    let mut writer = Mp4Writer::create(path, &settings).map_err(|e| e.to_string())?;
-    let encoder_name = writer.video_encoder_name().to_string();
-    if let Some(note) = writer.fallback_note() {
-        warnings.push(note.to_string());
-    }
 
     let mut comp = Compositor::new(device, queue);
+    // 透過付きの出力: MOV・WebM・連番 PNG のみ
+    comp.transparent_output = opts.transparent && (png || opts.format.supports_alpha());
+    if opts.transparent && !comp.transparent_output {
+        warnings.push("MP4 は透過に対応していないため、黒い背景で書き出しました".into());
+    }
     // 動画素材は、エンコードしている間に先のフレームをデコードさせておく
     comp.prefetch_frames = 30;
     let mut audio_buf = Vec::new();
@@ -217,7 +288,14 @@ fn run(
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        writer.write_video(&comp.read_output()).map_err(|e| e.to_string())?;
+        match sink {
+            Sink::Video(w) => w.write_video(&comp.read_output()).map_err(|e| e.to_string())?,
+            Sink::Png { path, written } => {
+                let file = png_sequence_path(path, frame);
+                write_png(&file, comp.size(), &comp.read_output())?;
+                written.push(file);
+            }
+        }
 
         // このフレームに対応する音声(サンプル位置は累積で丸めてずれを溜めない)
         if audio_rate > 0 {
@@ -225,13 +303,17 @@ fn run(
             let s1 = (rate.frame_to_secs(i as u64 + 1) * audio_rate as f64).round() as u64;
             audio_buf.resize(((s1 - s0) * 2) as usize, 0.0);
             utl_audio::mix(project, &library, audio_t0 + s0 as f64 / audio_rate as f64, audio_rate, &mut audio_buf, true);
-            writer.write_audio(&audio_buf).map_err(|e| e.to_string())?;
+            if let Sink::Video(w) = sink {
+                w.write_audio(&audio_buf).map_err(|e| e.to_string())?;
+            }
         }
         progress.done.store(i as u64 + 1, Ordering::Relaxed);
     }
 
     progress.set_phase("仕上げ中");
-    writer.finish().map_err(|e| e.to_string())?;
+    if let Sink::Video(w) = std::mem::replace(sink, Sink::Png { path: PathBuf::new(), written: Vec::new() }) {
+        w.finish().map_err(|e| e.to_string())?;
+    }
     Ok((total, encoder_name, warnings))
 }
 
@@ -255,15 +337,7 @@ pub fn export_still(device: wgpu::Device, queue: wgpu::Queue, project: &Project,
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let (w, h) = comp.size();
-    let rgba = comp.read_output();
-    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-    writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
-    writer.finish().map_err(|e| e.to_string())?;
-    Ok((w, h))
+    let size = comp.size();
+    write_png(path, size, &comp.read_output())?;
+    Ok(size)
 }

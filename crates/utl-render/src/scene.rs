@@ -389,6 +389,13 @@ pub(crate) fn build(
                             // プロキシなど、縮小されたフレームは元の大きさで描く
                             comp.textures.get_mut(&slot).unwrap().scale = f.display.0 as f32 / f.width.max(1) as f32;
                         }
+                        // 動画は「アルファチャンネルを読み込む」が無効なら不透明に描く(画像は常にアルファを使う)
+                        let opaque = v.object.kind() == ObjectKind::Video && !flag(&v, "アルファチャンネルを読み込む");
+                        let t = comp.textures.get_mut(&slot).unwrap();
+                        if t.opaque != opaque {
+                            t.opaque = opaque;
+                            t.fx = None;
+                        }
                         true
                     }
                     None => {
@@ -483,7 +490,8 @@ pub(crate) fn build(
             report.bounds.push((v.object.id, [p(0), p(1), p(2), p(3)]));
         }
         let opacity = t.opacity * fade_factor(&v, project.settings.rate.fps());
-        let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: opacity as f32, clip, mode, _pad: 0.0 };
+        let opaque = if !premul && comp.textures.get(&slot).is_some_and(|t| t.opaque) { 1.0 } else { 0.0 };
+        let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: opacity as f32, clip, mode, opaque };
         items.push(DrawItem { slot, blend, mask, premul, uniform });
         layers.push(v.object.layer);
     }

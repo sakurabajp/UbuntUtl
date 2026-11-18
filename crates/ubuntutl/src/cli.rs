@@ -1,6 +1,7 @@
 //! コマンドラインからの書き出し(画面を開かない)。
 //!
-//! `ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--no-audio] [--range START-END]`
+//! `ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--transparent] [--no-audio] [--range START-END]`
+//!   形式は出力先の拡張子で決まる(.mp4 / .mov = ProRes / .webm = VP9 / .png = 連番 PNG)
 //! `ubuntutl --still <project.utl|objects.exo> <out.png> [--frame N]`(N は 1 始まり。既定 1)
 
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::time::Duration;
 use utl_export::{ExportOptions, ExportProgress};
 use utl_format::{exo, native, ExoOptions};
 
-const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--no-audio] [--range 開始-終了(1 始まり)]";
+const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--transparent] [--no-audio] [--range 開始-終了(1 始まり)]\n  出力先の拡張子で形式を選びます: .mp4 / .mov(ProRes)/ .webm(VP9)/ .png(連番)";
 
 fn load(path: &Path) -> Result<utl_core::Project, String> {
     let is_exo = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exo"));
@@ -61,6 +62,7 @@ fn export(args: &[String]) -> Result<(), String> {
     let mut positional = Vec::new();
     let (mut crf, mut preset, mut audio, mut range) = (20u8, "medium".to_string(), true, None);
     let mut encoder = utl_media::VideoEncoder::X264;
+    let mut transparent = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -68,6 +70,7 @@ fn export(args: &[String]) -> Result<(), String> {
             "--preset" => preset = it.next().cloned().ok_or(USAGE)?,
             "--encoder" => encoder = it.next().and_then(|v| utl_media::VideoEncoder::parse(v)).ok_or(USAGE)?,
             "--no-audio" => audio = false,
+            "--transparent" => transparent = true,
             "--range" => {
                 let v = it.next().ok_or(USAGE)?;
                 let (s, e) = v.split_once('-').ok_or(USAGE)?;
@@ -89,6 +92,12 @@ fn export(args: &[String]) -> Result<(), String> {
     opts.preset = preset;
     opts.audio = audio;
     opts.encoder = encoder;
+    opts.transparent = transparent;
+    if let Some(f) = utl_media::OutputFormat::from_path(output) {
+        opts.format = f;
+    } else if !output.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        return Err(format!("対応していない拡張子です: {}(.mp4 / .mov / .webm / .png)", output.display()));
+    }
 
     let (device, queue) = utl_export::headless_gpu()?;
     let progress = Arc::new(ExportProgress::default());

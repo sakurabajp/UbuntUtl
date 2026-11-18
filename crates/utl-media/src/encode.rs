@@ -1,4 +1,4 @@
-//! mp4(H.264 + AAC)書き出し。
+//! 動画ファイルの書き出し(MP4: H.264 + AAC / MOV: ProRes + AAC / WebM: VP9 + Opus)。
 //!
 //! 映像は RGBA8(sRGB)を 1 フレームずつ、音声はステレオ f32(LRLR…)を任意の長さで渡す。
 //! 色変換は BT.709・リミテッドレンジで行い、ストリームにも色情報を書き込む。
@@ -24,7 +24,64 @@ pub struct EncodeSettings {
     /// x264 のプリセット(ultrafast 〜 veryslow)。NVENC では近い速度のプリセットに読み替える
     pub preset: String,
     pub audio_bitrate: usize,
+    /// 映像エンコーダ(MP4 のときだけ使う)
     pub encoder: VideoEncoder,
+    pub format: OutputFormat,
+    /// 透過付きで書き出す(MOV / WebM のみ。`write_video` にはストレートアルファの RGBA を渡す)
+    pub transparent: bool,
+}
+
+/// 出力形式
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// MP4(H.264 + AAC)
+    Mp4,
+    /// MOV(ProRes 422 HQ / 透過なら 4444 + AAC)。編集ソフトへの受け渡し向け
+    MovProRes,
+    /// WebM(VP9 + Opus)。透過に対応
+    WebmVp9,
+}
+
+impl OutputFormat {
+    pub const ALL: [OutputFormat; 3] = [OutputFormat::Mp4, OutputFormat::MovProRes, OutputFormat::WebmVp9];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputFormat::Mp4 => "MP4(H.264)",
+            OutputFormat::MovProRes => "MOV(ProRes・透過可)",
+            OutputFormat::WebmVp9 => "WebM(VP9・透過可)",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            OutputFormat::Mp4 => "mp4",
+            OutputFormat::MovProRes => "mov",
+            OutputFormat::WebmVp9 => "webm",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        self.extension()
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.key() == s.trim().to_ascii_lowercase())
+    }
+
+    /// 拡張子から(mp4 / mov / webm)
+    pub fn from_path(path: &Path) -> Option<Self> {
+        path.extension().and_then(|e| Self::parse(&e.to_string_lossy()))
+    }
+
+    pub fn supports_alpha(self) -> bool {
+        self != OutputFormat::Mp4
+    }
+
+    /// 画質(CRF)・速度(プリセット)の指定が効くか(ProRes は固定)
+    pub fn uses_crf(self) -> bool {
+        self != OutputFormat::MovProRes
+    }
 }
 
 /// 映像エンコーダの選択
@@ -86,6 +143,8 @@ impl Default for EncodeSettings {
             preset: "medium".into(),
             audio_bitrate: 192_000,
             encoder: VideoEncoder::X264,
+            format: OutputFormat::Mp4,
+            transparent: false,
         }
     }
 }
@@ -104,6 +163,8 @@ struct AudioOut {
     stream: usize,
     time_base: ff::Rational,
     frame_size: usize,
+    /// エンコーダの入力が左右別々の面(AAC)か、交互(Opus)か
+    planar: bool,
     /// エンコーダの 1 フレーム分に満たない音声(LRLR…)
     pending: Vec<f32>,
     /// 次に送るフレームの pts(サンプル数)
@@ -195,11 +256,24 @@ struct OpenedVideo {
     hw_frames: Option<HwFrames>,
 }
 
+/// x264 のプリセット名 → libvpx-vp9 の cpu-used(大きいほど速い)
+fn vp9_speed(x264: &str) -> &'static str {
+    match x264 {
+        "ultrafast" | "superfast" | "veryfast" => "5",
+        "faster" | "fast" => "4",
+        "medium" => "2",
+        "slow" => "1",
+        _ => "0",
+    }
+}
+
 fn open_video_encoder(kind: VideoEncoder, s: &EncodeSettings, global_header: bool) -> Result<OpenedVideo, String> {
-    let codec = match kind {
-        VideoEncoder::X264 | VideoEncoder::Auto => find_h264(),
-        VideoEncoder::Vaapi => ff::encoder::find_by_name("h264_vaapi"),
-        VideoEncoder::Nvenc => ff::encoder::find_by_name("h264_nvenc"),
+    let codec = match (s.format, kind) {
+        (OutputFormat::MovProRes, _) => ff::encoder::find_by_name("prores_ks"),
+        (OutputFormat::WebmVp9, _) => ff::encoder::find_by_name("libvpx-vp9"),
+        (OutputFormat::Mp4, VideoEncoder::X264 | VideoEncoder::Auto) => find_h264(),
+        (OutputFormat::Mp4, VideoEncoder::Vaapi) => ff::encoder::find_by_name("h264_vaapi"),
+        (OutputFormat::Mp4, VideoEncoder::Nvenc) => ff::encoder::find_by_name("h264_nvenc"),
     }
     .ok_or_else(|| "この FFmpeg には含まれていません".to_string())?;
     let name = codec.name().to_string();
@@ -222,8 +296,25 @@ fn open_video_encoder(kind: VideoEncoder, s: &EncodeSettings, global_header: boo
     let mut opts = ff::Dictionary::new();
     let mut sw_format = ff::format::Pixel::YUV420P;
     let mut hw_frames = None;
-    match kind {
-        VideoEncoder::X264 | VideoEncoder::Auto => {
+    let alpha = s.transparent && s.format.supports_alpha();
+    match (s.format, kind) {
+        (OutputFormat::MovProRes, _) => {
+            sw_format = if alpha { ff::format::Pixel::YUVA444P10LE } else { ff::format::Pixel::YUV422P10LE };
+            enc.set_format(sw_format);
+            opts.set("profile", if alpha { "4444" } else { "hq" });
+            opts.set("vendor", "apl0");
+        }
+        (OutputFormat::WebmVp9, _) => {
+            sw_format = if alpha { ff::format::Pixel::YUVA420P } else { ff::format::Pixel::YUV420P };
+            enc.set_format(sw_format);
+            // CRF の範囲は 0〜63(x264 の 0〜51 から読み替える)
+            opts.set("crf", &((u32::from(s.crf) * 63 / 51).min(63)).to_string());
+            opts.set("b", "0");
+            opts.set("row-mt", "1");
+            opts.set("deadline", "good");
+            opts.set("cpu-used", vp9_speed(&s.preset));
+        }
+        (OutputFormat::Mp4, VideoEncoder::X264 | VideoEncoder::Auto) => {
             enc.set_format(sw_format);
             if name == "libx264" {
                 opts.set("crf", &s.crf.to_string());
@@ -232,7 +323,7 @@ fn open_video_encoder(kind: VideoEncoder, s: &EncodeSettings, global_header: boo
                 enc.set_bit_rate((s.width as usize * s.height as usize * 4).max(2_000_000));
             }
         }
-        VideoEncoder::Nvenc => {
+        (OutputFormat::Mp4, VideoEncoder::Nvenc) => {
             enc.set_format(sw_format);
             opts.set("preset", nvenc_preset(&s.preset));
             opts.set("rc", "vbr");
@@ -240,7 +331,7 @@ fn open_video_encoder(kind: VideoEncoder, s: &EncodeSettings, global_header: boo
             opts.set("cq", &s.crf.max(1).to_string());
             opts.set("b", "0");
         }
-        VideoEncoder::Vaapi => {
+        (OutputFormat::Mp4, VideoEncoder::Vaapi) => {
             let frames = vaapi_frames(s.width, s.height)?;
             enc.set_format(ff::format::Pixel::VAAPI);
             // CRF と同じくらいの画質になる固定 QP(x264 の CRF より少し大きめの値が釣り合う)
@@ -258,7 +349,7 @@ fn open_video_encoder(kind: VideoEncoder, s: &EncodeSettings, global_header: boo
         }
     }
     let encoder = enc.open_with(opts).map_err(|e| match kind {
-        VideoEncoder::Nvenc => format!("{e}。NVIDIA の GPU とドライバ(libcuda)が必要です"),
+        VideoEncoder::Nvenc if s.format == OutputFormat::Mp4 => format!("{e}。NVIDIA の GPU とドライバ(libcuda)が必要です"),
         _ => e.to_string(),
     })?;
     Ok(OpenedVideo { encoder, codec, sw_format, hw_frames })
@@ -276,7 +367,8 @@ impl Mp4Writer {
         // ---- 映像 ----(使えるものを順に試す)
         let mut failures = Vec::new();
         let mut opened = None;
-        for &cand in s.encoder.candidates() {
+        let candidates = if s.format == OutputFormat::Mp4 { s.encoder.candidates() } else { &[VideoEncoder::X264] };
+        for &cand in candidates {
             match open_video_encoder(cand, s, global_header) {
                 Ok(o) => {
                     opened = Some(o);
@@ -289,7 +381,7 @@ impl Mp4Writer {
             opened.ok_or_else(|| MediaError::Open(format!("映像エンコーダを開けません({})", failures.join(" / "))))?;
         let encoder_name = codec.name().to_string();
         // 明示的に選んだハードウェアが使えなかったときだけ知らせる(自動では想定内)
-        let fallback_note = (s.encoder != VideoEncoder::Auto && !failures.is_empty())
+        let fallback_note = (s.format == OutputFormat::Mp4 && s.encoder != VideoEncoder::Auto && !failures.is_empty())
             .then(|| format!("{} を使えなかったため {encoder_name} で書き出しました({})", s.encoder.label(), failures.join(" / ")));
         let video_tb = ff::Rational::new(s.rate.scale as i32, s.rate.rate as i32);
         let video_stream = {
@@ -303,12 +395,22 @@ impl Mp4Writer {
         // ---- 音声 ----
         let mut audio_cfg = None;
         if s.audio_rate > 0 {
-            let codec = ff::encoder::find(ff::codec::Id::AAC).ok_or_else(|| MediaError::Open("AAC エンコーダが見つかりません".into()))?;
+            // WebM は Opus(48kHz 固定)、それ以外は AAC
+            let opus = s.format == OutputFormat::WebmVp9;
+            let codec = if opus {
+                if s.audio_rate != 48000 {
+                    return Err(MediaError::Open("WebM の音声(Opus)は 48000Hz のみ対応です(プロジェクト設定で変更するか、音声なしで出力してください)".into()));
+                }
+                ff::encoder::find_by_name("libopus").ok_or_else(|| MediaError::Open("Opus エンコーダが見つかりません".into()))?
+            } else {
+                ff::encoder::find(ff::codec::Id::AAC).ok_or_else(|| MediaError::Open("AAC エンコーダが見つかりません".into()))?
+            };
+            let planar = !opus;
             let stream = octx.add_stream(codec).map_err(err("音声ストリームの追加"))?.index();
             let mut enc = ff::codec::context::Context::new_with_codec(codec).encoder().audio().map_err(err("音声エンコーダ"))?;
             enc.set_rate(s.audio_rate as i32);
             enc.set_channel_layout(ff::ChannelLayout::default(2));
-            enc.set_format(ff::format::Sample::F32(ff::format::sample::Type::Planar));
+            enc.set_format(ff::format::Sample::F32(if planar { ff::format::sample::Type::Planar } else { ff::format::sample::Type::Packed }));
             enc.set_bit_rate(s.audio_bitrate);
             let time_base = ff::Rational::new(1, s.audio_rate as i32);
             enc.set_time_base(time_base);
@@ -316,13 +418,16 @@ impl Mp4Writer {
                 enc.set_flags(ff::codec::Flags::GLOBAL_HEADER);
             }
             let encoder = enc.open_with(ff::Dictionary::new()).map_err(err("音声エンコーダのオープン"))?;
-            let frame_size = (encoder.frame_size() as usize).max(1024);
+            let frame_size = match encoder.frame_size() as usize {
+                0 => 1024,
+                n => n,
+            };
             {
                 let mut ost = octx.stream_mut(stream).unwrap();
                 ost.set_parameters(&encoder);
                 ost.set_time_base(time_base);
             }
-            audio_cfg = Some(AudioOut { encoder, stream, time_base, frame_size, pending: Vec::new(), pts: 0 });
+            audio_cfg = Some(AudioOut { encoder, stream, time_base, frame_size, planar, pending: Vec::new(), pts: 0 });
         }
 
         octx.write_header().map_err(err("ヘッダの書き込み"))?;
@@ -441,12 +546,21 @@ impl Mp4Writer {
 
     fn encode_audio_frame(octx: &mut ff::format::context::Output, a: &mut AudioOut, chunk: &[f32]) -> Result<(), MediaError> {
         let n = chunk.len() / 2;
-        let mut frame = ff::frame::Audio::new(ff::format::Sample::F32(ff::format::sample::Type::Planar), n, ff::ChannelLayout::default(2));
+        let kind = if a.planar { ff::format::sample::Type::Planar } else { ff::format::sample::Type::Packed };
+        let mut frame = ff::frame::Audio::new(ff::format::Sample::F32(kind), n, ff::ChannelLayout::default(2));
         frame.set_rate(a.time_base.denominator() as u32);
-        for ch in 0..2 {
-            let plane = frame.plane_mut::<f32>(ch);
-            for (i, s) in plane.iter_mut().take(n).enumerate() {
-                *s = chunk[i * 2 + ch];
+        if a.planar {
+            for ch in 0..2 {
+                let plane = frame.plane_mut::<f32>(ch);
+                for (i, s) in plane.iter_mut().take(n).enumerate() {
+                    *s = chunk[i * 2 + ch];
+                }
+            }
+        } else {
+            // 交互(LRLR…)のまま 1 面に入れる
+            let data = frame.data_mut(0);
+            for (i, v) in chunk.iter().enumerate() {
+                data[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
             }
         }
         frame.set_pts(Some(a.pts));
