@@ -128,6 +128,7 @@ pub const TEXT: &str = "テキスト";
 pub const SHAPE: &str = "図形";
 pub const STANDARD_DRAW: &str = "標準描画";
 pub const STANDARD_PLAY: &str = "標準再生";
+pub const GROUP_CONTROL: &str = "グループ制御";
 
 static FILTERS: &[FilterDef] = &[
     // ---- オブジェクト本体(映像) ----
@@ -181,6 +182,25 @@ static FILTERS: &[FilterDef] = &[
             int("type", 0, 6, "1"),
             color("color", "ffffff"),
             string("name", ""),
+        ],
+    },
+    // ---- 制御オブジェクト ----
+    // 注: AviUtl の .exo でのパラメータ名・既定値は未確認(docs/DESIGN.md 参照)
+    FilterDef {
+        name: GROUP_CONTROL,
+        role: FilterRole::Source,
+        audio: false,
+        params: &[
+            tr("X", 1, -99_999.0, 99_999.0, "0.0"),
+            tr("Y", 1, -99_999.0, 99_999.0, "0.0"),
+            tr("Z", 1, -99_999.0, 99_999.0, "0.0"),
+            tr("拡大率", 2, 0.0, 5000.0, "100.00"),
+            tr("X軸回転", 2, -3600.0, 3600.0, "0.00"),
+            tr("Y軸回転", 2, -3600.0, 3600.0, "0.00"),
+            tr("Z軸回転", 2, -3600.0, 3600.0, "0.00"),
+            flag("上位グループ制御の影響を受ける", "1"),
+            flag("同じグループのオブジェクトを対象にする", "0"),
+            int("対象レイヤー数", 0, 100, "0"),
         ],
     },
     // ---- オブジェクト本体(音声) ----

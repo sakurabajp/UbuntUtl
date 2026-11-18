@@ -16,13 +16,15 @@ pub enum ObjectKind {
     Text,
     Shape,
     Audio,
+    /// グループ制御(下のレイヤーのオブジェクトをまとめて動かす。自身は描画しない)
+    GroupControl,
     /// 未対応のオブジェクト(読込データを保持するだけ)
     Other,
 }
 
 impl ObjectKind {
-    pub const CREATABLE: [ObjectKind; 5] =
-        [ObjectKind::Text, ObjectKind::Shape, ObjectKind::Image, ObjectKind::Video, ObjectKind::Audio];
+    pub const CREATABLE: [ObjectKind; 6] =
+        [ObjectKind::Text, ObjectKind::Shape, ObjectKind::Image, ObjectKind::Video, ObjectKind::Audio, ObjectKind::GroupControl];
 
     pub fn source_filter(self) -> Option<&'static str> {
         Some(match self {
@@ -31,6 +33,7 @@ impl ObjectKind {
             ObjectKind::Text => registry::TEXT,
             ObjectKind::Shape => registry::SHAPE,
             ObjectKind::Audio => registry::AUDIO_FILE,
+            ObjectKind::GroupControl => registry::GROUP_CONTROL,
             ObjectKind::Other => return None,
         })
     }
@@ -42,6 +45,7 @@ impl ObjectKind {
             registry::TEXT => ObjectKind::Text,
             registry::SHAPE => ObjectKind::Shape,
             registry::AUDIO_FILE => ObjectKind::Audio,
+            registry::GROUP_CONTROL => ObjectKind::GroupControl,
             _ => ObjectKind::Other,
         }
     }
@@ -93,8 +97,11 @@ impl TimelineObject {
         if let Some(src) = kind.source_filter().and_then(Filter::new) {
             filters.push(src);
         }
-        let output = if kind.is_audio() { registry::STANDARD_PLAY } else { registry::STANDARD_DRAW };
-        filters.push(Filter::new(output).expect("組み込みフィルタ"));
+        // 制御オブジェクトは自身を描画しないので標準描画を持たない
+        if kind != ObjectKind::GroupControl {
+            let output = if kind.is_audio() { registry::STANDARD_PLAY } else { registry::STANDARD_DRAW };
+            filters.push(Filter::new(output).expect("組み込みフィルタ"));
+        }
         Self {
             id: ObjectId(0),
             layer,

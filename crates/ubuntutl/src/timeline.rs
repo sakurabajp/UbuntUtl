@@ -102,6 +102,7 @@ fn kind_color(kind: ObjectKind) -> Color32 {
         ObjectKind::Text => Color32::from_rgb(170, 110, 60),
         ObjectKind::Shape => Color32::from_rgb(140, 90, 170),
         ObjectKind::Audio => Color32::from_rgb(80, 150, 80),
+        ObjectKind::GroupControl => Color32::from_rgb(150, 150, 60),
         ObjectKind::Other => Color32::from_rgb(110, 110, 110),
     }
 }
@@ -507,7 +508,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
 fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
     let at = app.timeline.context_at;
     ui.menu_button("ここに追加", |ui| {
-        for kind in [ObjectKind::Text, ObjectKind::Shape] {
+        for kind in [ObjectKind::Text, ObjectKind::Shape, ObjectKind::GroupControl] {
             if ui.button(kind.label()).clicked() {
                 let (f, l) = at.unwrap_or((app.frame, 0));
                 app.add_object(kind, f, Some(l), None);

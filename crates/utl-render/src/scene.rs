@@ -228,7 +228,7 @@ pub(crate) fn build(comp: &mut Compositor, project: &Project, frame: Frame, medi
                     }
                 }
             }
-            ObjectKind::Audio | ObjectKind::Other => continue,
+            ObjectKind::Audio | ObjectKind::GroupControl | ObjectKind::Other => continue,
         };
         if !ready {
             continue;
