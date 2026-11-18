@@ -323,6 +323,88 @@ impl Project {
         })
     }
 
+    // ------------------------------------------------------------ レイヤー・素材の一括操作
+
+    /// レイヤー `at` に空のレイヤーを挿入する(`at` 以降を 1 つ下へずらす)。最下段にオブジェクトがあれば失敗
+    pub fn insert_layer(&mut self, at: u32) -> bool {
+        if at >= MAX_LAYERS || self.objects.iter().any(|o| o.layer + 1 >= MAX_LAYERS && o.layer >= at) {
+            return false;
+        }
+        for o in self.objects.iter_mut().filter(|o| o.layer >= at) {
+            o.layer += 1;
+        }
+        self.layers = std::mem::take(&mut self.layers)
+            .into_iter()
+            .filter(|(l, _)| *l + 1 < MAX_LAYERS || *l < at)
+            .map(|(l, st)| (if l >= at { l + 1 } else { l }, st))
+            .collect();
+        true
+    }
+
+    /// レイヤー `at` をオブジェクトごと削除し、下のレイヤーを 1 つ上へ詰める。削除したオブジェクト数を返す
+    pub fn delete_layer(&mut self, at: u32) -> usize {
+        let before = self.objects.len();
+        self.objects.retain(|o| o.layer != at);
+        for o in self.objects.iter_mut().filter(|o| o.layer > at) {
+            o.layer -= 1;
+        }
+        self.layers = std::mem::take(&mut self.layers)
+            .into_iter()
+            .filter(|(l, _)| *l != at)
+            .map(|(l, st)| (if l > at { l - 1 } else { l }, st))
+            .collect();
+        before - self.objects.len()
+    }
+
+    /// `ids` を削除し、同じレイヤーでその後ろにあるオブジェクトを、削除した長さだけ前へ詰める
+    pub fn ripple_delete(&mut self, ids: &[ObjectId]) -> usize {
+        let mut removed: Vec<TimelineObject> = ids.iter().filter_map(|id| self.remove(*id)).collect();
+        // 後ろのものから詰めると、前のものの位置計算に影響しない
+        removed.sort_by_key(|o| std::cmp::Reverse(o.start));
+        for gone in &removed {
+            let len = gone.len();
+            for o in self.objects.iter_mut().filter(|o| o.layer == gone.layer && o.start > gone.end) {
+                o.move_to(o.start - len);
+            }
+        }
+        removed.len()
+    }
+
+    /// 全シーンのオブジェクト(書き換え用)
+    pub fn all_objects_mut(&mut self) -> impl Iterator<Item = &mut TimelineObject> {
+        self.objects.iter_mut().chain(self.stored.values_mut().flat_map(|s| s.objects.iter_mut()))
+    }
+
+    /// 全シーンで使われている素材ファイル(動画・画像・音声)
+    pub fn media_paths(&self) -> std::collections::BTreeSet<String> {
+        self.views()
+            .flat_map(|v| v.objects.iter())
+            .filter(|o| o.kind().uses_file())
+            .filter_map(|o| match o.source().and_then(|f| f.get("file")) {
+                Some(crate::Value::Path(p)) if !p.is_empty() => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 全シーンで、素材ファイル `from` を `to` に置き換える。置き換えた数を返す
+    pub fn replace_media_path(&mut self, from: &str, to: &str) -> usize {
+        let mut n = 0;
+        for o in self.all_objects_mut() {
+            if !o.kind().uses_file() {
+                continue;
+            }
+            if let Some(f) = o.source_mut()
+                && let Some(crate::Value::Path(p)) = f.get_mut("file")
+                && p == from
+            {
+                *p = to.to_string();
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// `at` で分割する。成功すれば右側の ID を返す。
     pub fn split(&mut self, id: ObjectId, at: Frame) -> Option<ObjectId> {
         let (left, right) = self.get(id)?.split_at(at)?;
@@ -366,6 +448,49 @@ mod tests {
         let b = p.split(a, 15).unwrap();
         assert_eq!(p.get(a).unwrap().end, 14);
         assert_eq!(p.get(b).unwrap().start, 15);
+    }
+
+    #[test]
+    fn layer_operations() {
+        let mut p = Project::new(ProjectSettings::default());
+        let a = p.add(TimelineObject::new(ObjectKind::Text, 0, 0, 9));
+        let b = p.add(TimelineObject::new(ObjectKind::Text, 2, 0, 9));
+        p.update_layer(2, |l| l.name = "B".into());
+        assert!(p.insert_layer(1));
+        assert_eq!((p.get(a).unwrap().layer, p.get(b).unwrap().layer), (0, 3));
+        assert_eq!(p.layers.get(&3).unwrap().name, "B");
+        assert_eq!(p.delete_layer(0), 1);
+        assert!(p.get(a).is_none());
+        assert_eq!(p.get(b).unwrap().layer, 2);
+        assert!(p.layers.contains_key(&2) && !p.layers.contains_key(&3));
+        // 最下段にオブジェクトがあると挿入できない
+        p.add(TimelineObject::new(ObjectKind::Text, MAX_LAYERS - 1, 0, 9));
+        assert!(!p.insert_layer(0));
+
+        // 詰めて削除: 同じレイヤーの後ろだけが詰まる
+        let mut p = Project::new(ProjectSettings::default());
+        let x = p.add(TimelineObject::new(ObjectKind::Text, 0, 0, 9));
+        let y = p.add(TimelineObject::new(ObjectKind::Text, 0, 10, 19));
+        let z = p.add(TimelineObject::new(ObjectKind::Text, 0, 30, 39));
+        let other = p.add(TimelineObject::new(ObjectKind::Text, 1, 30, 39));
+        assert_eq!(p.ripple_delete(&[x, z]), 2);
+        assert_eq!(p.get(y).unwrap().start, 0);
+        assert_eq!(p.get(other).unwrap().start, 30);
+    }
+
+    #[test]
+    fn media_paths_across_scenes() {
+        let mut p = Project::new(ProjectSettings::default());
+        let mut v = TimelineObject::new(ObjectKind::Video, 0, 0, 9);
+        v.source_mut().unwrap().set("file", crate::Value::Path("/old/a.mp4".into()));
+        p.add(v.clone());
+        let s = p.add_scene().unwrap();
+        p.switch_scene(s);
+        p.add(v);
+        p.switch_scene(0);
+        assert_eq!(p.media_paths().into_iter().collect::<Vec<_>>(), vec!["/old/a.mp4".to_string()]);
+        assert_eq!(p.replace_media_path("/old/a.mp4", "/new/a.mp4"), 2);
+        assert!(p.media_paths().contains("/new/a.mp4") && p.media_paths().len() == 1);
     }
 
     #[test]

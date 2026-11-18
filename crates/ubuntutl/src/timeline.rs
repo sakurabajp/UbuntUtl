@@ -374,6 +374,15 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         let eye = Rect::from_center_size(Pos2::new(head.right() - 26.0, head.center().y), Vec2::splat(14.0));
         let lock = Rect::from_center_size(Pos2::new(head.right() - 9.0, head.center().y), Vec2::splat(14.0));
         if head.top() >= content.top() - 1.0 {
+            // 見出しのダブルクリックで名前を変更(表示・ロックのボタンより先に登録し、ボタンを優先させる)
+            let head_resp = ui.interact(head, ui.id().with(("layer_head", l)), Sense::click()).on_hover_text("ダブルクリックで名前を変更 / 右クリックでレイヤーの操作");
+            if head_resp.double_clicked() {
+                app.dialogs.layer_name = Some((l, state.name.clone()));
+            }
+            if head_resp.secondary_clicked() {
+                app.timeline.context_at = Some((app.frame, l));
+            }
+            head_resp.context_menu(|ui| context_menu(app, ui));
             let eye_resp = ui.interact(eye, ui.id().with(("layer_eye", l)), Sense::click()).on_hover_text(if state.hidden { "表示する" } else { "非表示にする(プレビュー・音声・出力から除外)" });
             let lock_resp = ui.interact(lock, ui.id().with(("layer_lock", l)), Sense::click()).on_hover_text(if state.locked { "ロックを解除" } else { "ロックする(選択・編集できなくする)" });
             if eye_resp.clicked() {
@@ -555,6 +564,28 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
     if ui.add_enabled(has_sel, egui::Button::new("削除")).clicked() {
         app.delete_selected();
         ui.close();
+    }
+    if ui.add_enabled(has_sel, egui::Button::new("削除して詰める (Shift+Delete)")).clicked() {
+        app.ripple_delete_selected();
+        ui.close();
+    }
+    if let Some((_, layer)) = at {
+        ui.separator();
+        ui.menu_button(format!("レイヤー {}", layer + 1), |ui| {
+            if ui.button("名前を変更…").clicked() {
+                let name = app.project.layers.get(&layer).map(|l| l.name.clone()).unwrap_or_default();
+                app.dialogs.layer_name = Some((layer, name));
+                ui.close();
+            }
+            if ui.button("ここにレイヤーを挿入").clicked() {
+                app.insert_layer(layer);
+                ui.close();
+            }
+            if ui.button("このレイヤーを削除(オブジェクトごと)").clicked() {
+                app.delete_layer(layer);
+                ui.close();
+            }
+        });
     }
 }
 

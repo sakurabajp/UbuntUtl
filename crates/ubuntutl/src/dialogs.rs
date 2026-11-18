@@ -11,6 +11,10 @@ pub struct DialogState {
     pub confirm: Option<(Pending, Option<PathBuf>)>,
     message: Option<(String, Vec<String>)>,
     settings: Option<ProjectSettings>,
+    /// 見つからない素材(再指定の画面)
+    pub missing: Option<Vec<String>>,
+    /// レイヤー名の変更(レイヤー, 編集中の名前)
+    pub layer_name: Option<(u32, String)>,
     /// シーンの設定(番号, 編集中の値)
     scene: Option<(u32, utl_core::SceneInfo)>,
     pub exo_export: bool,
@@ -40,7 +44,75 @@ pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
     message_dialog(app, ctx);
     settings_dialog(app, ctx);
     scene_dialog(app, ctx);
+    missing_dialog(app, ctx);
+    layer_name_dialog(app, ctx);
     exo_dialog(app, ctx);
+}
+
+fn missing_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some(list) = app.dialogs.missing.take() else { return };
+    let mut open = true;
+    let mut search = false;
+    let mut pick: Option<String> = None;
+    egui::Window::new("見つからない素材").open(&mut open).collapsible(false).default_width(560.0).show(ctx, |ui| {
+        ui.label(format!("{} 個の素材ファイルが見つかりません。移動した先のフォルダを指定すると、同じ名前のファイルを探して置き換えます。", list.len()));
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            for p in &list {
+                ui.horizontal(|ui| {
+                    if ui.small_button("指定…").on_hover_text("このファイルの代わりを選ぶ").clicked() {
+                        pick = Some(p.clone());
+                    }
+                    ui.label(p);
+                });
+            }
+        });
+        ui.add_space(6.0);
+        if ui.button("フォルダを指定して探す…").clicked() {
+            search = true;
+        }
+    });
+    if search {
+        if let Some(dir) = rfd::FileDialog::new().set_title("素材を探すフォルダ").pick_folder() {
+            app.relink_from(&dir);
+            return;
+        }
+    } else if let Some(from) = pick {
+        let name = from.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+        if let Some(to) = rfd::FileDialog::new().set_title(format!("{name} の代わりのファイル")).pick_file() {
+            app.relink_one(&from, &to);
+            return;
+        }
+    }
+    if open {
+        app.dialogs.missing = Some(list);
+    }
+}
+
+fn layer_name_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some((layer, mut name)) = app.dialogs.layer_name.take() else { return };
+    let mut open = true;
+    let mut apply = false;
+    egui::Window::new(format!("レイヤー {} の名前", layer + 1)).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let r = ui.text_edit_singleline(&mut name);
+        r.request_focus();
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            apply = true;
+        }
+        ui.weak("空にすると「Layer N」の表示に戻ります");
+        if ui.button("適用").clicked() {
+            apply = true;
+        }
+    });
+    if apply {
+        let current = app.project.layers.get(&layer).map(|l| l.name.clone()).unwrap_or_default();
+        if current != name {
+            app.begin_edit();
+            app.project.update_layer(layer, |l| l.name = name);
+        }
+    } else if open {
+        app.dialogs.layer_name = Some((layer, name));
+    }
 }
 
 fn scene_dialog(app: &mut UtlApp, ctx: &egui::Context) {

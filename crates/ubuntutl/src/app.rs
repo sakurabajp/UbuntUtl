@@ -1,7 +1,7 @@
 //! アプリケーション状態・メニュー・ショートカット・ファイル操作。
 
 use crate::settings::Settings;
-use crate::{autosave, dialogs, export_ui, fonts, preview, properties, proxy_ui, timeline};
+use crate::{autosave, dialogs, export_ui, fonts, media_files, preview, properties, proxy_ui, timeline};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -418,6 +418,108 @@ impl UtlApp {
         self.status = format!("{} 個のオブジェクトを削除しました", ids.len());
     }
 
+    /// 選択オブジェクトを削除し、同じレイヤーの後ろを詰める
+    pub fn ripple_delete_selected(&mut self) {
+        if self.selected_locked() {
+            return;
+        }
+        let ids = self.selected_ids();
+        // 詰める先のレイヤーがロックされていたら行わない
+        let layers: BTreeSet<u32> = ids.iter().filter_map(|id| self.project.get(*id)).map(|o| o.layer).collect();
+        if layers.iter().any(|&l| self.project.is_locked(l)) {
+            self.status = "ロックされたレイヤーは詰められません".into();
+            return;
+        }
+        if ids.is_empty() {
+            return;
+        }
+        self.single_edit();
+        let n = self.project.ripple_delete(&ids);
+        self.clear_selection();
+        self.status = format!("{n} 個のオブジェクトを削除して詰めました");
+    }
+
+    /// レイヤー `at` に空のレイヤーを挿入する
+    pub fn insert_layer(&mut self, at: u32) {
+        self.begin_edit();
+        if self.project.insert_layer(at) {
+            self.status = format!("レイヤー {} に挿入しました", at + 1);
+        } else {
+            self.status = "最下段のレイヤーにオブジェクトがあるため挿入できません".into();
+        }
+    }
+
+    /// レイヤー `at` をオブジェクトごと削除する
+    pub fn delete_layer(&mut self, at: u32) {
+        if self.project.is_locked(at) {
+            self.status = "ロックされたレイヤーは削除できません".into();
+            return;
+        }
+        self.begin_edit();
+        let n = self.project.delete_layer(at);
+        self.fix_selection();
+        self.status = format!("レイヤー {} を削除しました(オブジェクト {n} 個)", at + 1);
+    }
+
+    /// 見つからない素材があれば再指定の画面を出す(`quiet` なら無いときは何もしない)
+    pub fn check_missing_media(&mut self, quiet: bool) {
+        let lost = media_files::missing(&self.project);
+        if lost.is_empty() {
+            if !quiet {
+                self.status = "見つからない素材はありません".into();
+            }
+        } else {
+            self.dialogs.missing = Some(lost);
+        }
+    }
+
+    /// 見つからない素材を `dir` 以下から探して置き換える
+    pub fn relink_from(&mut self, dir: &Path) {
+        let mut p = self.project.clone();
+        let (fixed, still) = media_files::relink(&mut p, dir);
+        if fixed > 0 {
+            self.begin_edit();
+            self.project = p;
+            self.media.clear_errors();
+        }
+        self.status = format!("{fixed} 個の素材を見つけました(残り {} 個)", still.len());
+        self.dialogs.missing = (!still.is_empty()).then_some(still);
+    }
+
+    /// 素材 `from` を `to` に差し替える
+    pub fn relink_one(&mut self, from: &str, to: &Path) {
+        self.begin_edit();
+        let n = self.project.replace_media_path(from, &to.to_string_lossy());
+        self.media.clear_errors();
+        self.status = format!("{n} 個のオブジェクトの素材を差し替えました");
+        let still = media_files::missing(&self.project);
+        self.dialogs.missing = (!still.is_empty()).then_some(still);
+    }
+
+    /// 素材をフォルダにまとめ、プロジェクトもそこへ保存する
+    pub fn collect_media(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().set_title("素材とプロジェクトをまとめるフォルダ").pick_folder() else { return };
+        let mut p = self.project.clone();
+        let result = media_files::collect(&mut p, &dir.join("素材"));
+        match result {
+            Ok((copied, lost)) => {
+                let stem = self.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| "project".into(), |s| s.to_string_lossy().into_owned());
+                self.begin_edit();
+                self.project = p;
+                self.media.clear_errors();
+                if self.save_to(&dir.join(format!("{stem}.{}", native::EXTENSION))) {
+                    self.status = format!("素材 {copied} 個をコピーし、{} に保存しました", dir.display());
+                }
+                if !lost.is_empty() {
+                    let mut lines = vec!["次の素材は見つからなかったためコピーしていません:".to_string()];
+                    lines.extend(lost);
+                    self.dialogs.show_message("素材の収集", lines);
+                }
+            }
+            Err(e) => self.dialogs.show_message("素材を収集できませんでした", vec![e]),
+        }
+    }
+
     pub fn add_midpoint(&mut self, id: ObjectId, frame: Frame) {
         if self.project.get(id).is_some_and(|o| self.project.is_locked(o.layer)) {
             self.status = "ロックされたレイヤーのオブジェクトは編集できません".into();
@@ -647,6 +749,7 @@ impl UtlApp {
                 if !loaded.warnings.is_empty() {
                     self.dialogs.show_message("読み込み時の警告", loaded.warnings);
                 }
+                self.check_missing_media(true);
             }
             Err(e) => self.dialogs.show_message("読み込みに失敗しました", vec![format!("{}: {e}", path.display())]),
         }
@@ -793,6 +896,9 @@ impl UtlApp {
         if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
             self.select_all();
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::SHIFT, Key::Delete))) {
+            self.ripple_delete_selected();
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::G))) {
             self.set_group(false);
         }
@@ -885,6 +991,15 @@ impl UtlApp {
                 }
                 if ui.add_enabled(self.still_job.is_none(), egui::Button::new("現在のフレームを画像で保存…")).clicked() {
                     self.save_still();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("見つからない素材を探す…").clicked() {
+                    self.check_missing_media(false);
+                    ui.close();
+                }
+                if ui.button("素材を収集して保存…").on_hover_text("使っている素材を 1 つのフォルダにコピーし、プロジェクトもそこへ保存します").clicked() {
+                    self.collect_media();
                     ui.close();
                 }
                 ui.separator();
