@@ -596,6 +596,36 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
         app.ripple_delete_selected();
         ui.close();
     }
+    ui.separator();
+    if ui.add_enabled(has_sel, egui::Button::new("プリセットとして保存…")).clicked() {
+        let name = app.selected.and_then(|id| app.project.get(id)).map(|o| o.display_name()).unwrap_or_default();
+        app.dialogs.preset_name = Some(name.chars().take(30).collect());
+        ui.close();
+    }
+    let list = crate::presets::list(&crate::presets::default_dir());
+    if !list.is_empty() {
+        ui.menu_button("プリセットを追加", |ui| {
+            for (name, path) in &list {
+                if ui.button(name).clicked() {
+                    if let Some((f, _)) = at {
+                        app.seek(f);
+                    }
+                    app.add_preset(path);
+                    ui.close();
+                }
+            }
+        });
+        ui.add_enabled_ui(has_sel, |ui| {
+            ui.menu_button("選択中に装飾を適用", |ui| {
+                for (name, path) in &list {
+                    if ui.button(name).clicked() {
+                        app.apply_preset_style(path);
+                        ui.close();
+                    }
+                }
+            })
+        });
+    }
     if let Some((_, layer)) = at {
         ui.separator();
         ui.menu_button(format!("レイヤー {}", layer + 1), |ui| {

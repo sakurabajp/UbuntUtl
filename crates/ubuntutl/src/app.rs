@@ -1,7 +1,7 @@
 //! アプリケーション状態・メニュー・ショートカット・ファイル操作。
 
 use crate::settings::Settings;
-use crate::{autosave, dialogs, export_ui, fonts, keyboard, media_files, preview, properties, proxy_ui, timeline};
+use crate::{autosave, dialogs, export_ui, fonts, keyboard, media_files, presets, preview, properties, proxy_ui, timeline};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -303,19 +303,124 @@ impl UtlApp {
         if self.clipboard.is_empty() {
             return;
         }
-        let base_start = self.clipboard.iter().map(|o| o.start).min().unwrap_or(0);
-        let base_layer = self.clipboard.iter().map(|o| o.layer).min().unwrap_or(0);
-        let at = self.frame;
-        let Some(top) = self.project.find_paste_layer(&self.clipboard, at) else {
-            self.status = "貼り付ける場所がありません".into();
+        if let Some(ids) = self.insert_objects(self.clipboard.clone(), self.frame) {
+            self.status = format!("{} 個のオブジェクトを貼り付けました", ids.len());
+        }
+    }
+
+    /// 選択中のオブジェクトをプリセット `name` として保存する
+    pub fn save_preset(&mut self, name: &str) {
+        let objs: Vec<TimelineObject> = self.selected_ids().iter().filter_map(|id| self.project.get(*id).cloned()).collect();
+        self.status = match presets::save(&presets::default_dir(), name, &objs, &self.project.settings) {
+            Ok(p) => format!("プリセットを保存しました: {}", p.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()),
+            Err(e) => format!("プリセットを保存できませんでした: {e}"),
+        };
+    }
+
+    /// プリセットを現在フレームに追加する
+    pub fn add_preset(&mut self, path: &Path) {
+        match presets::load(path) {
+            Ok(objs) => {
+                if let Some(ids) = self.insert_objects(objs, self.frame) {
+                    self.status = format!("プリセットを追加しました({} 個のオブジェクト)", ids.len());
+                }
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    /// 選択中のオブジェクトに、プリセットの装飾を適用する(内容・長さ・位置はそのまま)
+    pub fn apply_preset_style(&mut self, path: &Path) {
+        let preset = match presets::load(path) {
+            Ok(objs) if objs.len() == 1 => objs.into_iter().next().unwrap(),
+            Ok(_) => {
+                self.status = "複数のオブジェクトのプリセットは、装飾の適用には使えません(追加してください)".into();
+                return;
+            }
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        if self.selected_locked() {
             return;
+        }
+        let ids = self.selected_ids();
+        let targets: Vec<ObjectId> = ids.iter().copied().filter(|id| self.project.get(*id).is_some_and(|o| o.kind() == preset.kind())).collect();
+        if targets.is_empty() {
+            self.status = format!("{}のプリセットです。同じ種類のオブジェクトを選んでください", preset.kind().label());
+            return;
+        }
+        self.single_edit();
+        for id in &targets {
+            if let Some(o) = self.project.get_mut(*id) {
+                presets::apply_style(o, &preset);
+            }
+        }
+        let skipped = ids.len() - targets.len();
+        self.status = if skipped > 0 {
+            format!("{} 個に装飾を適用しました(種類の違う {skipped} 個はそのまま)", targets.len())
+        } else {
+            format!("{} 個に装飾を適用しました", targets.len())
+        };
+    }
+
+    fn preset_menu(&mut self, ui: &mut egui::Ui) {
+        let has_sel = !self.selection.is_empty();
+        if ui.add_enabled(has_sel, egui::Button::new("選択中のオブジェクトを保存…")).on_hover_text("複数選ぶと、位置関係ごと 1 つのプリセットになります(字幕 + フィルタオブジェクトなど)").clicked() {
+            let name = self.selected.and_then(|id| self.project.get(id)).map(|o| o.display_name()).unwrap_or_default();
+            self.dialogs.preset_name = Some(name.chars().take(30).collect());
+            ui.close();
+        }
+        ui.separator();
+        let list = presets::list(&presets::default_dir());
+        if list.is_empty() {
+            ui.weak("保存したプリセットはありません");
+        }
+        for (name, path) in list {
+            ui.menu_button(&name, |ui| {
+                if ui.button("現在フレームに追加").clicked() {
+                    self.add_preset(&path);
+                    ui.close();
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("選択中のオブジェクトに装飾を適用")).on_hover_text("テキストなどの内容・長さ・位置は残して、装飾と効果だけを置き換えます").clicked() {
+                    self.apply_preset_style(&path);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("削除").clicked() {
+                    self.status = match std::fs::remove_file(&path) {
+                        Ok(()) => format!("プリセット「{name}」を削除しました"),
+                        Err(e) => format!("削除できませんでした: {e}"),
+                    };
+                    ui.close();
+                }
+            });
+        }
+        ui.separator();
+        if ui.button("保存先のフォルダを開く").clicked() {
+            let dir = presets::default_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+            ui.close();
+        }
+    }
+
+    /// `objs` を相対位置を保ったまま、先頭が `at` になるよう空いているレイヤーに置いて選択する
+    /// (貼り付け・プリセットの追加)。置けなければ None
+    pub fn insert_objects(&mut self, objs: Vec<TimelineObject>, at: Frame) -> Option<Vec<ObjectId>> {
+        let base_start = objs.iter().map(|o| o.start).min()?;
+        let base_layer = objs.iter().map(|o| o.layer).min()?;
+        let Some(top) = self.project.find_paste_layer(&objs, at) else {
+            self.status = "置ける場所がありません".into();
+            return None;
         };
         self.single_edit();
         // グループ番号は新しく振り直す(元のグループと混ざらないように)
         let mut next_group = self.project.objects().iter().filter_map(|o| o.group).max().unwrap_or(0) + 1;
         let mut remap = std::collections::HashMap::new();
         let mut new_ids = Vec::new();
-        for o in self.clipboard.clone() {
+        for o in objs {
             let mut n = o.clone();
             n.layer = o.layer - base_layer + top;
             n.move_to(o.start - base_start + at);
@@ -329,7 +434,7 @@ impl UtlApp {
         }
         self.clear_selection();
         self.add_to_selection(new_ids.iter().copied());
-        self.status = format!("{} 個のオブジェクトを貼り付けました", new_ids.len());
+        Some(new_ids)
     }
 
     /// 選択中のオブジェクトを 1 つのグループにする / グループを解除する
@@ -1118,6 +1223,7 @@ impl UtlApp {
                     }
                 }
             });
+            ui.menu_button("プリセット", |ui| self.preset_menu(ui));
             ui.menu_button("プロキシ", |ui| self.proxy_menu(ui));
             ui.menu_button("設定", |ui| {
                 if ui.button("プロジェクト設定…").clicked() {

@@ -13,6 +13,8 @@ pub struct DialogState {
     settings: Option<ProjectSettings>,
     /// 見つからない素材(再指定の画面)
     pub missing: Option<Vec<String>>,
+    /// プリセットの名前の入力
+    pub preset_name: Option<String>,
     /// レイヤー名の変更(レイヤー, 編集中の名前)
     pub layer_name: Option<(u32, String)>,
     /// シーンの設定(番号, 編集中の値)
@@ -46,6 +48,7 @@ pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
     scene_dialog(app, ctx);
     missing_dialog(app, ctx);
     layer_name_dialog(app, ctx);
+    preset_name_dialog(app, ctx);
     exo_dialog(app, ctx);
 }
 
@@ -86,6 +89,33 @@ fn missing_dialog(app: &mut UtlApp, ctx: &egui::Context) {
     }
     if open {
         app.dialogs.missing = Some(list);
+    }
+}
+
+fn preset_name_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some(mut name) = app.dialogs.preset_name.take() else { return };
+    let mut open = true;
+    let mut apply = false;
+    let exists = crate::presets::list(&crate::presets::default_dir()).iter().any(|(n, _)| *n == name.trim());
+    egui::Window::new("プリセットとして保存").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        ui.label("名前");
+        let r = ui.text_edit_singleline(&mut name);
+        r.request_focus();
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            apply = true;
+        }
+        if exists {
+            ui.colored_label(egui::Color32::from_rgb(255, 180, 80), "同じ名前のプリセットを上書きします");
+        }
+        ui.weak(format!("選択中の {} 個のオブジェクトを、位置関係ごと保存します", app.selection.len()));
+        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("保存")).clicked() {
+            apply = true;
+        }
+    });
+    if apply && !name.trim().is_empty() {
+        app.save_preset(name.trim());
+    } else if open {
+        app.dialogs.preset_name = Some(name);
     }
 }
 

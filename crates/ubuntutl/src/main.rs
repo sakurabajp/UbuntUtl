@@ -12,6 +12,7 @@ mod export_ui;
 mod fonts;
 mod keyboard;
 mod media_files;
+mod presets;
 mod preview;
 mod properties;
 mod proxy_ui;
