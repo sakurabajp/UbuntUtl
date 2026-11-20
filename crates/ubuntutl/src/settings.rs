@@ -63,6 +63,10 @@ pub struct Settings {
     pub hw_decode: bool,
     /// キーボード操作モード(マウスをほとんど使わずに編集する)
     pub keyboard_mode: bool,
+    /// プレビューのグリッド・セーフエリア
+    pub preview_grid: bool,
+    pub grid_size: u32,
+    pub preview_safe: bool,
     /// 最近使ったファイル(新しい順)
     pub recent: Vec<PathBuf>,
 }
@@ -82,6 +86,9 @@ impl Default for Settings {
             proxy_height: utl_media::proxy::DEFAULT_HEIGHT,
             hw_decode: true,
             keyboard_mode: false,
+            preview_grid: false,
+            grid_size: 100,
+            preview_safe: false,
             recent: Vec::new(),
         }
     }
@@ -165,6 +172,9 @@ impl Settings {
         pv.push("proxy_height", self.proxy_height.to_string());
         pv.push("hw_decode", if self.hw_decode { "1" } else { "0" });
         pv.push("keyboard_mode", if self.keyboard_mode { "1" } else { "0" });
+        pv.push("grid", if self.preview_grid { "1" } else { "0" });
+        pv.push("grid_size", self.grid_size.to_string());
+        pv.push("safe_area", if self.preview_safe { "1" } else { "0" });
         doc.sections.push(pv);
 
         let mut rc = Section::new("recent");
@@ -200,6 +210,9 @@ impl Settings {
             s.use_proxy = pv.get("use_proxy").is_none_or(|v| v.trim() != "0");
             s.hw_decode = pv.get("hw_decode").is_none_or(|v| v.trim() != "0");
             s.keyboard_mode = pv.get("keyboard_mode").is_some_and(|v| v.trim() == "1");
+            s.preview_grid = pv.get("grid").is_some_and(|v| v.trim() == "1");
+            s.grid_size = pv.get("grid_size").and_then(|v| v.trim().parse().ok()).unwrap_or(s.grid_size).clamp(4, 2000);
+            s.preview_safe = pv.get("safe_area").is_some_and(|v| v.trim() == "1");
             s.proxy_height = pv.get("proxy_height").and_then(|v| v.trim().parse().ok()).unwrap_or(s.proxy_height).clamp(144, 2160);
         }
         if let Some(rc) = doc.section("recent") {
@@ -229,6 +242,9 @@ mod tests {
         s.proxy_height = 360;
         s.hw_decode = false;
         s.keyboard_mode = true;
+        s.preview_grid = true;
+        s.grid_size = 64;
+        s.preview_safe = true;
         s.recent = vec!["/tmp/a.utl".into(), "/tmp/b c.exo".into()];
         assert_eq!(Settings::from_ini(&s.to_ini()), s);
         // 壊れた・空の設定ファイルでも既定値で起動できる

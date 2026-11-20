@@ -121,13 +121,98 @@ impl GpuPreview {
     }
 }
 
+/// プレビューの表示倍率とスクロール
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PreviewView {
+    /// 画面の物理ピクセルに対する倍率(1.0 = 等倍)。None なら全体が収まる大きさ
+    pub zoom: Option<f32>,
+    /// 中央からのずれ(画面のポイント)
+    pub pan: Vec2,
+}
+
+pub const ZOOM_LEVELS: [f32; 6] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+
+/// 表示倍率から、画面上の映像の位置と「1 シーンピクセルあたりの画面ポイント」を求める
+pub fn layout(avail: Rect, (w, h): (f32, f32), pixels_per_point: f32, view: &PreviewView) -> (Rect, f32) {
+    let fit = ((avail.width() - 16.0) / w).min((avail.height() - 16.0) / h).max(0.01);
+    let k = view.zoom.map_or(fit, |z| (z / pixels_per_point).max(0.001));
+    let pan = if view.zoom.is_some() { view.pan } else { Vec2::ZERO };
+    (Rect::from_center_size(avail.center() + pan, Vec2::new(w * k, h * k)), k)
+}
+
+/// 表示倍率の操作: Ctrl+ホイールで拡大縮小(ポインタの位置を固定)、中ボタンのドラッグでスクロール
+fn handle_view(app: &mut UtlApp, ui: &egui::Ui, resp: &egui::Response, avail: Rect, size: (f32, f32)) {
+    let ppp = ui.ctx().pixels_per_point();
+    if resp.hovered() {
+        let (zoom, ctrl) = ui.input(|i| (i.zoom_delta(), i.modifiers.command));
+        if ctrl && zoom != 1.0 {
+            let (screen, k) = layout(avail, size, ppp, &app.preview_view);
+            let current = k * ppp;
+            let next = (current * zoom).clamp(0.05, 16.0);
+            if let Some(p) = resp.hover_pos() {
+                // ポインタの下のシーン座標が動かないよう、ずれを直す
+                let scene = (p - screen.min) / k;
+                let new_k = next / ppp;
+                let new_min = p - scene * new_k;
+                let new_center = new_min + Vec2::new(size.0, size.1) * new_k / 2.0;
+                app.preview_view.pan = new_center - avail.center();
+            }
+            app.preview_view.zoom = Some(next);
+        }
+    }
+    if resp.dragged_by(egui::PointerButton::Middle) {
+        if app.preview_view.zoom.is_none() {
+            let (_, k) = layout(avail, size, ppp, &app.preview_view);
+            app.preview_view.zoom = Some(k * ppp);
+        }
+        app.preview_view.pan += resp.drag_delta();
+    }
+}
+
+/// グリッドとセーフエリア(シーン座標で描く)
+fn draw_guides(painter: &egui::Painter, screen: Rect, k: f32, (w, h): (f32, f32), grid: Option<f32>, safe: bool) {
+    if let Some(step) = grid.filter(|s| *s * k >= 4.0) {
+        let line = Stroke::new(1.0, Color32::from_white_alpha(40));
+        // 中心から外へ
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let mut d = step;
+        while d <= w.max(h) / 2.0 {
+            for x in [cx - d, cx + d] {
+                if (0.0..=w).contains(&x) {
+                    painter.vline(screen.min.x + x * k, screen.y_range(), line);
+                }
+            }
+            for y in [cy - d, cy + d] {
+                if (0.0..=h).contains(&y) {
+                    painter.hline(screen.x_range(), screen.min.y + y * k, line);
+                }
+            }
+            d += step;
+        }
+        let axis = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 200, 255, 110));
+        painter.vline(screen.center().x, screen.y_range(), axis);
+        painter.hline(screen.x_range(), screen.center().y, axis);
+    }
+    if safe {
+        // アクションセーフ 90%・タイトルセーフ 80%
+        for (ratio, color) in [(0.9, Color32::from_rgba_unmultiplied(255, 220, 80, 120)), (0.8, Color32::from_rgba_unmultiplied(255, 120, 80, 140))] {
+            painter.rect_stroke(
+                Rect::from_center_size(screen.center(), screen.size() * ratio),
+                0.0,
+                Stroke::new(1.0, color),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+}
+
 pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     let avail = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(avail, Sense::click_and_drag());
     let (sw, sh) = app.project.scene_size();
     let (w, h) = (sw.max(1) as f32, sh.max(1) as f32);
-    let k = ((avail.width() - 16.0) / w).min((avail.height() - 16.0) / h).max(0.01);
-    let screen = Rect::from_center_size(avail.center(), Vec2::new(w * k, h * k));
+    handle_view(app, ui, &resp, avail, (w, h));
+    let (screen, k) = layout(avail, (w, h), ui.ctx().pixels_per_point(), &app.preview_view);
     let painter = ui.painter_at(avail);
     let playing = app.is_playing();
     let quality = app.settings.preview_quality;
@@ -163,6 +248,8 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     };
     let tex = gpu.texture_id();
     painter.image(tex, screen, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    let grid = app.settings.preview_grid.then_some(app.settings.grid_size as f32);
+    draw_guides(&painter, screen, k, (w, h), grid, app.settings.preview_safe);
 
     handle_input(app, ui, &resp, screen, k, &report.bounds);
 
@@ -323,6 +410,20 @@ fn handle_input(app: &mut UtlApp, ui: &egui::Ui, resp: &egui::Response, screen: 
 #[cfg(test)]
 mod tests {
     use super::{inside, LastRender, Project, RenderReport};
+    use eframe::egui::{Pos2, Rect, Vec2};
+
+    #[test]
+    fn view_layout() {
+        let avail = Rect::from_min_size(Pos2::ZERO, Vec2::new(1016.0, 616.0));
+        // 全体表示: 1000x600 の枠に 1920x1080 が収まる
+        let (screen, k) = super::layout(avail, (1920.0, 1080.0), 1.0, &super::PreviewView::default());
+        assert!((k - 1000.0 / 1920.0).abs() < 1e-6 && (screen.center() - avail.center()).length() < 1e-3);
+        // 等倍(画面の倍率 2 なら 1 シーンピクセル = 0.5 ポイント)、ずれ付き
+        let view = super::PreviewView { zoom: Some(1.0), pan: Vec2::new(30.0, -10.0) };
+        let (screen, k) = super::layout(avail, (1920.0, 1080.0), 2.0, &view);
+        assert_eq!(k, 0.5);
+        assert_eq!(screen.center(), avail.center() + Vec2::new(30.0, -10.0));
+    }
 
     #[test]
     fn reuse_last_render() {

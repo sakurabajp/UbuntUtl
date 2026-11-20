@@ -2,7 +2,7 @@
 
 use crate::settings::Settings;
 use crate::{autosave, dialogs, export_ui, fonts, keyboard, media_files, presets, preview, properties, proxy_ui, timeline};
-use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
+use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, Vec2};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,6 +63,8 @@ pub struct UtlApp {
     /// GPU 合成プレビュー(wgpu が使えない場合は None)
     pub gpu: Option<preview::GpuPreview>,
     pub preview_drag: Option<preview::PreviewDrag>,
+    /// プレビューの表示倍率とスクロール
+    pub preview_view: preview::PreviewView,
     pub audio_library: Arc<AudioLibrary>,
     /// 音声出力(デバイスが無い場合は None。そのときは無音で実時間クロックを使う)
     audio: Option<AudioEngine>,
@@ -114,6 +116,7 @@ impl UtlApp {
             media,
             gpu,
             preview_drag: None,
+            preview_view: preview::PreviewView::default(),
             audio_library,
             audio,
             settings: settings.clone(),
@@ -1474,7 +1477,27 @@ impl UtlApp {
             let (w, h) = self.project.scene_size();
             ui.label(format!("{w}x{h}  {:.3}fps  {}Hz", rate.fps(), s.audio_rate));
             ui.separator();
-            ui.label("プレビュー");
+            // 表示倍率(Ctrl+ホイールでも変えられる。中ボタンのドラッグでスクロール)
+            let zoom_text = self.preview_view.zoom.map_or_else(|| "全体".to_string(), |z| format!("{:.0}%", z * 100.0));
+            egui::ComboBox::from_id_salt("preview_zoom").selected_text(zoom_text).width(60.0).show_ui(ui, |ui| {
+                if ui.selectable_label(self.preview_view.zoom.is_none(), "全体").clicked() {
+                    self.preview_view = preview::PreviewView::default();
+                }
+                for z in preview::ZOOM_LEVELS {
+                    if ui.selectable_label(self.preview_view.zoom == Some(z), format!("{:.0}%", z * 100.0)).clicked() {
+                        self.preview_view = preview::PreviewView { zoom: Some(z), pan: Vec2::ZERO };
+                    }
+                }
+            })
+            .response
+            .on_hover_text("表示倍率(Ctrl+ホイールで拡大縮小、中ボタンのドラッグでスクロール)");
+            ui.toggle_value(&mut self.settings.preview_grid, "グリッド").on_hover_text("中心から一定間隔の線(間隔は右の数値)");
+            if self.settings.preview_grid {
+                ui.add(egui::DragValue::new(&mut self.settings.grid_size).range(4..=2000).suffix("px"));
+            }
+            ui.toggle_value(&mut self.settings.preview_safe, "セーフ").on_hover_text("アクションセーフ(90%)とタイトルセーフ(80%)の枠");
+            ui.separator();
+            ui.label("画質");
             let current = self.gpu.as_ref().map_or(1.0, |g| g.current_scale);
             let text = match self.settings.preview_quality {
                 crate::settings::PreviewQuality::Auto => format!("自動 ({:.0}%)", current * 100.0),
