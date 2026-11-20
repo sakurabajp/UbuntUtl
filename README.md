@@ -131,6 +131,8 @@ FFmpeg が無い環境では、`crates/utl-media/Cargo.toml` の `default = ["ff
   Intel GPU では `sudo apt install intel-media-va-driver-non-free`(または `intel-media-va-driver`)が必要です。
   環境変数 `UTL_HWDEC=off` で無効化、`UTL_VAAPI_DEVICE=/dev/dri/renderD129` でデバイスを指定できます。
 - 複数の動画は並列にデコードし、何も変わっていないときはプレビューを合成し直しません。
+- HDR(PQ / HLG)や BT.2020 の動画は、自動で SDR に変換して表示・出力します(基準の白 203nit を白として明るさを合わせます)。
+- 10 分を超える音声は、デコード結果をディスク(`~/.cache/ubuntutl/audio`)に置いて使い、メモリを節約します。
 
 ## 動画ファイルの出力
 

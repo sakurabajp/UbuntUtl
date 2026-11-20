@@ -167,7 +167,8 @@ impl AudioConverter {
 
 /// SwsContext は Send でないが、1 スレッドからしか同時に触らないので移動は安全
 /// (変換器, 入力フォーマット, 幅, 高さ, 色空間の係数, リミテッドレンジか)
-struct Scaler(ff::software::scaling::Context, ff::format::Pixel, u32, u32, i32, bool);
+/// (変換器, 入力フォーマット, 幅, 高さ, 色空間の係数, リミテッドレンジか, 出力フォーマット)
+struct Scaler(ff::software::scaling::Context, ff::format::Pixel, u32, u32, i32, bool, ff::format::Pixel);
 // SAFETY: SwsContext はスレッドローカルな状態を持たず、FfmpegVideo は &mut 経由でのみ使われる
 unsafe impl Send for Scaler {}
 
@@ -186,6 +187,8 @@ pub struct FfmpegVideo {
     /// 1 フレームの長さ(秒)
     pub(crate) frame_dur: f64,
     scaler: Option<Scaler>,
+    /// HDR / 広色域の素材を SDR にする変換器(必要になったら作る)
+    hdr: Option<crate::hdr::HdrConverter>,
     /// 最後に返したフレーム
     last: Option<Decoded>,
     /// デコーダが最後に出力したフレームの時刻(返していないものも含む)
@@ -282,6 +285,7 @@ impl FfmpegVideo {
             stream_tb: tb,
             frame_dur,
             scaler: None,
+            hdr: None,
             last: None,
             cursor: None,
             eof: false,
@@ -339,40 +343,67 @@ impl FfmpegVideo {
     fn convert(&mut self, frame: &ff::frame::Video, pts_secs: f64) -> Result<VideoFrame, MediaError> {
         let (w, h, fmt) = (frame.width(), frame.height(), frame.format());
         let (coef, limited) = yuv_colorspace(frame);
-        let needs_new = !matches!(&self.scaler, Some(Scaler(_, f, sw, sh, c, l)) if *f == fmt && *sw == w && *sh == h && *c == coef && *l == limited);
+        // HDR(PQ・HLG)や広色域(BT.2020)は、16bit の RGB にしてから SDR に変換する
+        let hdr = hdr_kind(frame);
+        let target = if hdr.is_some() { ff::format::Pixel::RGB48LE } else { ff::format::Pixel::RGBA };
+        let needs_new = !matches!(&self.scaler, Some(Scaler(_, f, sw, sh, c, l, t)) if *f == fmt && *sw == w && *sh == h && *c == coef && *l == limited && *t == target);
         if needs_new {
-            let ctx = ff::software::scaling::Context::get(
-                fmt,
-                w,
-                h,
-                ff::format::Pixel::RGBA,
-                w,
-                h,
-                ff::software::scaling::Flags::BILINEAR,
-            )
-            .map_err(|e| MediaError::Decode(format!("色変換の初期化に失敗: {e}")))?;
+            let ctx = ff::software::scaling::Context::get(fmt, w, h, target, w, h, ff::software::scaling::Flags::BILINEAR)
+                .map_err(|e| MediaError::Decode(format!("色変換の初期化に失敗: {e}")))?;
             // 既定の BT.601 ではなく、素材の色空間・レンジで RGB(フルレンジ)に変換する
             // SAFETY: 有効な SwsContext に係数を設定する
             unsafe {
                 let c = ff::ffi::sws_getCoefficients(coef);
                 ff::ffi::sws_setColorspaceDetails(ctx.as_ptr() as *mut _, c, i32::from(!limited), c, 1, 0, 1 << 16, 1 << 16);
             }
-            self.scaler = Some(Scaler(ctx, fmt, w, h, coef, limited));
+            self.scaler = Some(Scaler(ctx, fmt, w, h, coef, limited, target));
         }
-        let mut rgba = ff::frame::Video::empty();
+        let mut rgb = ff::frame::Video::empty();
         let Scaler(scaler, ..) = self.scaler.as_mut().unwrap();
-        scaler.run(frame, &mut rgba).map_err(|e| MediaError::Decode(e.to_string()))?;
+        scaler.run(frame, &mut rgb).map_err(|e| MediaError::Decode(e.to_string()))?;
 
-        // stride を詰めてコピー
-        let stride = rgba.stride(0);
-        let row = (w * 4) as usize;
-        let data = rgba.data(0);
-        let mut out = Vec::with_capacity(row * h as usize);
-        for y in 0..h as usize {
-            out.extend_from_slice(&data[y * stride..y * stride + row]);
+        let stride = rgb.stride(0);
+        let data = rgb.data(0);
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        match hdr {
+            None => {
+                // stride を詰めてコピー
+                let row = (w * 4) as usize;
+                for y in 0..h as usize {
+                    out.extend_from_slice(&data[y * stride..y * stride + row]);
+                }
+            }
+            Some((transfer, wide)) => {
+                if !self.hdr.as_ref().is_some_and(|c| c.transfer() == transfer && c.wide() == wide) {
+                    self.hdr = Some(crate::hdr::HdrConverter::new(transfer, wide));
+                }
+                let conv = self.hdr.as_ref().unwrap();
+                for y in 0..h as usize {
+                    let line = &data[y * stride..y * stride + w as usize * 6];
+                    for px in line.chunks_exact(6) {
+                        let c = |i: usize| u16::from_le_bytes([px[i], px[i + 1]]);
+                        let [r, g, b] = conv.pixel(c(0), c(2), c(4));
+                        out.extend_from_slice(&[r, g, b, 255]);
+                    }
+                }
+            }
         }
         Ok(VideoFrame::new(w, h, pts_secs, out))
     }
+}
+
+/// HDR / 広色域の素材なら (伝達特性, BT.2020 か)。普通の SDR(BT.709 / 601)なら None
+fn hdr_kind(frame: &ff::frame::Video) -> Option<(crate::hdr::Transfer, bool)> {
+    use crate::hdr::Transfer;
+    use ff::color::{Primaries, TransferCharacteristic as Trc};
+    let wide = frame.color_primaries() == Primaries::BT2020;
+    let transfer = match frame.color_transfer_characteristic() {
+        Trc::SMPTE2084 => Transfer::Pq,
+        Trc::ARIB_STD_B67 => Transfer::Hlg,
+        _ if wide => Transfer::Sdr,
+        _ => return None,
+    };
+    Some((transfer, wide))
 }
 
 /// YUV フレームの色空間(swscale の係数番号)と、リミテッドレンジかどうか。

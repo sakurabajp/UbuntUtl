@@ -101,11 +101,14 @@ impl Writer {
         if global_header {
             enc.set_flags(ff::codec::Flags::GLOBAL_HEADER);
         }
-        // SAFETY: 未オープンのエンコーダに色情報を設定する。範囲は常にリミテッドで出力する
+        // SAFETY: 未オープンのエンコーダに色情報を設定する。範囲は常にリミテッドで出力する。
+        // HDR・広色域の素材は伝達特性と色域も引き継ぐ(プロキシでも同じように SDR へ変換されるように)
         unsafe {
             let p = enc.as_mut_ptr();
             (*p).colorspace = color_space_of(coef);
             (*p).color_range = ff::ffi::AVColorRange::AVCOL_RANGE_MPEG;
+            (*p).color_trc = (*first.as_ptr()).color_trc;
+            (*p).color_primaries = (*first.as_ptr()).color_primaries;
         }
         let mut opts = ff::Dictionary::new();
         if codec.name() == "libx264" {

@@ -13,6 +13,8 @@ mod ffmpeg;
 #[cfg(feature = "ffmpeg")]
 mod hw;
 #[cfg(feature = "ffmpeg")]
+mod hdr;
+#[cfg(feature = "ffmpeg")]
 pub mod proxy;
 mod server;
 
