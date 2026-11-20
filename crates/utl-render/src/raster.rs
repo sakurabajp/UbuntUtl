@@ -6,6 +6,9 @@
 use cosmic_text::{Align, Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight};
 use utl_core::Color;
 
+/// まだ表示しない文字に付ける印(cosmic-text の glyph metadata)
+const HIDDEN: usize = 1;
+
 /// テクスチャの最大辺(wgpu の既定上限)
 pub const MAX_SIZE: u32 = 8192;
 
@@ -64,6 +67,9 @@ pub struct TextStyle {
     pub align: i64,
     pub spacing_x: f32,
     pub spacing_y: f32,
+    /// 表示速度(1 秒あたりの文字数。0 なら一度に表示)と、オブジェクト先頭からの時刻(秒)
+    pub speed: f32,
+    pub time: f32,
 }
 
 pub struct TextRasterizer {
@@ -89,7 +95,7 @@ impl TextRasterizer {
 
     pub fn render(&mut self, s: &TextStyle) -> Option<RasterImage> {
         let spans = parse_spans(s);
-        if spans.iter().all(|sp| sp.text.trim().is_empty()) || s.size < 1.0 {
+        if spans.iter().all(|sp| sp.hidden || sp.text.trim().is_empty()) || s.size < 1.0 {
             return None;
         }
         // 装飾の幅は、いちばん大きい文字に合わせる
@@ -140,8 +146,13 @@ impl TextRasterizer {
         // Windows のフォント名(MS UI Gothic 等)が無い場合はシステムの既定サンセリフ
         let family = if self.has_family(&sp.font) { Family::Name(&sp.font) } else { Family::SansSerif };
         let c = if decoration_color { sp.color2 } else { sp.color };
-        let mut attrs =
-            Attrs::new().family(family).metrics(metrics).letter_spacing(letter_spacing / sp.size).color(CtColor::rgb(c.r, c.g, c.b));
+        // まだ表示しない文字は印を付け、描くときに飛ばす(配置は変えない)
+        let mut attrs = Attrs::new()
+            .family(family)
+            .metrics(metrics)
+            .letter_spacing(letter_spacing / sp.size)
+            .color(CtColor::rgb(c.r, c.g, c.b))
+            .metadata(if sp.hidden { HIDDEN } else { 0 });
         if sp.bold {
             attrs = attrs.weight(Weight::BOLD);
         }
@@ -155,25 +166,32 @@ impl TextRasterizer {
         if vertical { self.vertical_rgba(s, spans, pad, deco) } else { self.horizontal_rgba(s, spans, pad, deco) }
     }
 
-    /// バッファの文字を、RGBA(幅 w)の (ox, oy) の位置に、文字ごとの色で描く
+    /// バッファの文字を、RGBA(幅 w)の (ox, oy) の位置に、文字ごとの色で描く。
+    /// まだ表示しない文字(metadata = HIDDEN)は描かない(配置には残る)
     fn draw_rgba(&mut self, buffer: &mut Buffer, img: &mut [u8], w: u32, h: u32, ox: i32, oy: i32) {
-        buffer.draw(&mut self.fonts, &mut self.cache, CtColor::rgb(255, 255, 255), |x, y, gw, gh, c| {
-            let a = c.a();
-            if a == 0 {
-                return;
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        let white = CtColor::rgb(255, 255, 255);
+        let mut glyphs = Vec::new();
+        for run in buffer.layout_runs() {
+            for g in run.glyphs.iter().filter(|g| g.metadata != HIDDEN) {
+                glyphs.push((g.physical((0.0, run.line_y), 1.0), g.color_opt.unwrap_or(white)));
             }
-            for yy in 0..gh as i32 {
-                for xx in 0..gw as i32 {
-                    let (px, py) = (x + xx + ox, y + yy + oy);
-                    if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                        let i = ((py as u32 * w + px as u32) * 4) as usize;
-                        if a > img[i + 3] {
-                            img[i..i + 4].copy_from_slice(&[c.r(), c.g(), c.b(), a]);
-                        }
+        }
+        for (phys, color) in glyphs {
+            self.cache.with_pixels(&mut self.fonts, phys.cache_key, color, |x, y, c| {
+                let a = c.a();
+                if a == 0 {
+                    return;
+                }
+                let (px, py) = (phys.x + x + ox, phys.y + y + oy);
+                if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                    let i = ((py as u32 * w + px as u32) * 4) as usize;
+                    if a > img[i + 3] {
+                        img[i..i + 4].copy_from_slice(&[c.r(), c.g(), c.b(), a]);
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     /// 横書き(余白 `pad` 付き)
@@ -277,55 +295,162 @@ pub struct Span {
     pub italic: bool,
     pub color: Color,
     pub color2: Color,
+    /// まだ表示しない文字(表示速度)。配置はそのままで、描かない
+    pub hidden: bool,
 }
 
-/// AviUtl のテキスト制御文字を解釈して、書式ごとの範囲に分ける。
+/// 消去(<c>)で区切ったページ: (表示を始める時刻, [(文字, 書式, 表示される時刻)])
+type Page = (f32, Vec<(char, Span, f32)>);
+
+/// 時間に関わる制御文字
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Timing {
+    /// `<rN>` 表示速度(1 秒あたりの文字数)。`<r>` は元の速度に戻す(None)
+    Speed(Option<f32>),
+    /// `<wN>` 文字数ぶん待つ・`<w*N>` 秒待つ
+    WaitChars(f32),
+    WaitSecs(f32),
+    /// `<c>` 消去(待ってから、それまでの文字を消して先頭から表示し直す)
+    Clear { chars: f32, secs: f32 },
+    /// `<pX,Y>` 位置(未対応。取り除くだけ)
+    Position,
+}
+
+fn timing_tag(tag: &str) -> Option<Timing> {
+    let mut chars = tag.chars();
+    let first = chars.next()?;
+    let args = chars.as_str().trim();
+    let num = |v: &str| v.trim().parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+    match first {
+        'r' if args.is_empty() => Some(Timing::Speed(None)),
+        'r' => Some(Timing::Speed(Some(num(args)?))),
+        'w' => match args.strip_prefix('*') {
+            Some(v) => Some(Timing::WaitSecs(num(v)?)),
+            None => Some(Timing::WaitChars(num(args)?)),
+        },
+        'c' if args.is_empty() => Some(Timing::Clear { chars: 0.0, secs: 0.0 }),
+        'c' => match args.strip_prefix('*') {
+            Some(v) => Some(Timing::Clear { chars: 0.0, secs: num(v)? }),
+            None => Some(Timing::Clear { chars: num(args)?, secs: 0.0 }),
+        },
+        'p' if !args.is_empty() && args.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '+' | '-')) => Some(Timing::Position),
+        _ => None,
+    }
+}
+
+/// AviUtl のテキスト制御文字を解釈して、書式ごとの範囲に分ける(`s.time` 秒の時点の表示)。
 /// - `<#RRGGBB>` 文字色、`<#RRGGBB,RRGGBB>` 文字色と装飾色、`<#>` 元の色に戻す
 /// - `<sN>` 大きさ、`<sN,フォント>`、`<sN,フォント,B|I|BI>`(大きさは省略可)、`<s>` 元に戻す
-/// - `<rN>`(表示速度)・`<wN>`(待機)・`<cN>`(消去)・`<pX,Y>`(位置)は未対応で、表示もしない
+/// - 表示速度(`s.speed` 文字/秒、0 なら一度に表示)と `<rN>`(速度の変更)・`<wN>` / `<w*N>`(待機)・
+///   `<c>` / `<cN>` / `<c*N>`(待ってから消去し、先頭から表示し直す)。まだ表示しない文字は `hidden`
+/// - `<pX,Y>`(位置)は未対応で、取り除くだけ
 /// - それ以外の `<…>` はそのまま文字として表示する
 pub fn parse_spans(s: &TextStyle) -> Vec<Span> {
-    let base = Span { text: String::new(), size: s.size, font: s.font.clone(), bold: s.bold, italic: s.italic, color: s.color, color2: s.color2 };
+    let base = Span {
+        text: String::new(),
+        size: s.size,
+        font: s.font.clone(),
+        bold: s.bold,
+        italic: s.italic,
+        color: s.color,
+        color2: s.color2,
+        hidden: false,
+    };
+    let base_speed = s.speed.max(0.0);
+    let mut speed = base_speed;
     let mut cur = base.clone();
-    let mut out: Vec<Span> = Vec::new();
-    let mut text = String::new();
-    let flush = |out: &mut Vec<Span>, text: &mut String, cur: &Span| {
-        if !text.is_empty() {
-            out.push(Span { text: std::mem::take(text), ..cur.clone() });
+    // ページ(<c> で区切る): (表示を始める時刻, [(文字, 書式, 表示される時刻)])
+    let mut pages: Vec<Page> = vec![(0.0, Vec::new())];
+    let mut t = 0.0f32;
+    let advance = |t: &mut f32, chars: f32, speed: f32| {
+        if speed > 0.0 {
+            *t += chars / speed;
+        }
+    };
+    let push_text = |pages: &mut Vec<Page>, t: &mut f32, text: &str, cur: &Span, speed: f32| {
+        for c in text.chars() {
+            pages.last_mut().unwrap().1.push((c, cur.clone(), *t));
+            if c != '\n' && c != '\r' {
+                advance(t, 1.0, speed);
+            }
         }
     };
     let mut rest = s.text.as_str();
     while let Some(i) = rest.find('<') {
-        text.push_str(&rest[..i]);
+        push_text(&mut pages, &mut t, &rest[..i], &cur, speed);
         let after = &rest[i + 1..];
-        match after.find('>').and_then(|j| apply_tag(&after[..j], &base, &cur).map(|next| (j, next))) {
-            Some((j, next)) => {
-                if next != cur {
-                    flush(&mut out, &mut text, &cur);
-                    cur = next;
+        let Some(j) = after.find('>') else {
+            push_text(&mut pages, &mut t, "<", &cur, speed);
+            rest = after;
+            continue;
+        };
+        let tag = &after[..j];
+        if let Some(next) = apply_tag(tag, &base, &cur) {
+            cur = next;
+        } else if let Some(timing) = timing_tag(tag) {
+            match timing {
+                Timing::Speed(v) => speed = v.unwrap_or(base_speed),
+                Timing::WaitChars(n) => advance(&mut t, n, speed),
+                Timing::WaitSecs(secs) => t += secs,
+                Timing::Clear { chars, secs } => {
+                    advance(&mut t, chars, speed);
+                    t += secs;
+                    pages.push((t, Vec::new()));
                 }
-                rest = &after[j + 1..];
+                Timing::Position => {}
             }
-            None => {
-                text.push('<');
-                rest = after;
+        } else {
+            push_text(&mut pages, &mut t, "<", &cur, speed);
+            rest = after;
+            continue;
+        }
+        rest = &after[j + 1..];
+    }
+    push_text(&mut pages, &mut t, rest, &cur, speed);
+
+    // いま表示しているページの文字を、書式と表示の有無ごとにまとめる
+    let (_, page) = pages.iter().rev().find(|(start, _)| *start <= s.time + 1e-4).unwrap_or(&pages[0]);
+    let mut out: Vec<Span> = Vec::new();
+    for (c, style, at) in page {
+        let hidden = *at > s.time + 1e-4;
+        match out.last_mut() {
+            Some(last) if last.hidden == hidden && Span { text: String::new(), hidden, ..style.clone() } == Span { text: String::new(), ..last.clone() } => {
+                last.text.push(*c);
             }
+            _ => out.push(Span { text: c.to_string(), hidden, ..style.clone() }),
         }
     }
-    text.push_str(rest);
-    flush(&mut out, &mut text, &cur);
     if out.is_empty() {
         out.push(base);
     }
     out
 }
 
+/// 表示速度や待機・消去の制御文字があり、時刻によって見た目が変わるか
+pub fn is_timed(text: &str, speed: f32) -> bool {
+    speed > 0.0 || {
+        let mut rest = text;
+        let mut found = false;
+        while let Some(i) = rest.find('<') {
+            let after = &rest[i + 1..];
+            let Some(j) = after.find('>') else { break };
+            if matches!(timing_tag(&after[..j]), Some(Timing::WaitSecs(_) | Timing::Clear { .. } | Timing::Speed(Some(_)))) {
+                found = true;
+                break;
+            }
+            rest = &after[j + 1..];
+        }
+        found
+    }
+}
+
 /// テキスト中の制御文字の認識結果(入力欄の下に表示して、書き間違いに気付けるようにする)
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TagReport {
-    /// 色(`<#…>`)・大きさ/フォント(`<s…>`)・未対応で取り除いたもの(`<r>` など)の数
+    /// 色(`<#…>`)・大きさ/フォント(`<s…>`)・時間(`<r>` `<w>` `<c>`)・未対応で取り除いたもの(`<p>`)の数
     pub colors: usize,
     pub sizes: usize,
+    pub timing: usize,
     pub ignored: usize,
     /// 制御文字に見えるが解釈できなかったもの(`<#zz>` など)
     pub invalid: Vec<String>,
@@ -334,19 +459,20 @@ pub struct TagReport {
 }
 
 pub fn tag_report(text: &str) -> TagReport {
-    let base = Span { text: String::new(), size: 34.0, font: String::new(), bold: false, italic: false, color: Color::WHITE, color2: Color::default() };
+    let base = Span { text: String::new(), size: 34.0, font: String::new(), bold: false, italic: false, color: Color::WHITE, color2: Color::default(), hidden: false };
     let mut r = TagReport::default();
     let mut rest = text;
     while let Some(i) = rest.find('<') {
         let after = &rest[i + 1..];
         let Some(j) = after.find('>') else { break };
         let tag = &after[..j];
-        match apply_tag(tag, &base, &base) {
-            Some(_) if tag.starts_with('#') => r.colors += 1,
-            Some(_) if tag.starts_with('s') => r.sizes += 1,
-            Some(_) => r.ignored += 1,
-            None if tag.starts_with('#') || tag.starts_with('s') => r.invalid.push(format!("<{tag}>")),
-            None => {}
+        match (apply_tag(tag, &base, &base), timing_tag(tag)) {
+            (Some(_), _) if tag.starts_with('#') => r.colors += 1,
+            (Some(_), _) => r.sizes += 1,
+            (None, Some(Timing::Position)) => r.ignored += 1,
+            (None, Some(_)) => r.timing += 1,
+            (None, None) if tag.starts_with('#') || tag.starts_with('s') => r.invalid.push(format!("<{tag}>")),
+            (None, None) => {}
         }
         rest = &after[j + 1..];
     }
@@ -405,14 +531,6 @@ fn apply_tag(tag: &str, base: &Span, cur: &Span) -> Option<Span> {
             next.bold = st.contains('B');
             next.italic = st.contains('I');
         }
-        return Some(next);
-    }
-    // 表示速度・待機・消去・位置: 書式は変えず、文字としても出さない
-    let mut chars = tag.chars();
-    let first = chars.next()?;
-    let args = chars.as_str();
-    let numeric = !args.is_empty() || first == 'c';
-    if matches!(first, 'r' | 'w' | 'c' | 'p') && numeric && args.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '+' | '-' | '*')) {
         return Some(next);
     }
     None
@@ -640,6 +758,8 @@ mod tests {
             align,
             spacing_x: 0.0,
             spacing_y: 0.0,
+            speed: 0.0,
+            time: 0.0,
         };
         // 横書き 1 行は横長、縦書き 1 列は縦長
         let h = r.render(&style(0, 0, "あいうえお")).unwrap();
@@ -691,6 +811,8 @@ mod tests {
             align: 0,
             spacing_x: 0.0,
             spacing_y: 0.0,
+            speed: 0.0,
+            time: 0.0,
         }
     }
 
@@ -709,8 +831,11 @@ mod tests {
         assert_eq!((sp[0].color, sp[0].color2, sp[0].size, sp[0].font.as_str(), sp[0].bold, sp[0].italic), (red, blue, 40.0, "Noto Sans", true, true));
         assert_eq!((sp[1].size, sp[1].font.as_str(), sp[1].bold), (60.0, "G", true));
         // 未対応の制御文字は消え、制御文字でないものはそのまま
-        let text: String = parse_spans(&plain("a<r10>b<w5>c<c>d<p+10,-5>e <b>f<#zz>g<s1x>h<")).iter().map(|s| s.text.clone()).collect();
-        assert_eq!(text, "abcde <b>f<#zz>g<s1x>h<");
+        // (<c> は消去なので、十分に時間が経つとそれより後だけが残る)
+        let mut late = plain("a<r10>b<w5>c<c>d<p+10,-5>e <b>f<#zz>g<s1x>h<");
+        late.time = 100.0;
+        let text: String = parse_spans(&late).iter().map(|s| s.text.clone()).collect();
+        assert_eq!(text, "de <b>f<#zz>g<s1x>h<");
         // 制御文字だけのテキストは描かない
         let mut r = TextRasterizer::new();
         assert!(r.render(&plain("<#ff0000><s80>")).is_none());
@@ -736,9 +861,65 @@ mod tests {
     }
 
     #[test]
+    fn display_speed_and_timing_tags() {
+        let shown = |text: &str, speed: f32, time: f32| -> String {
+            let mut st = plain(text);
+            st.speed = speed;
+            st.time = time;
+            parse_spans(&st).iter().filter(|s| !s.hidden).map(|s| s.text.clone()).collect()
+        };
+        let all = |text: &str, speed: f32, time: f32| -> String {
+            let mut st = plain(text);
+            st.speed = speed;
+            st.time = time;
+            parse_spans(&st).iter().map(|s| s.text.clone()).collect()
+        };
+        // 表示速度 10 文字/秒: 0.25 秒で 3 文字(0, 0.1, 0.2 秒に表示)。配置用に残りも(非表示で)持つ
+        assert_eq!(shown("あいうえお", 10.0, 0.25), "あいう");
+        assert_eq!(all("あいうえお", 10.0, 0.25), "あいうえお");
+        assert_eq!(shown("あいうえお", 0.0, 0.0), "あいうえお");
+        // <r> で途中から速度を変える(最初は一度に、「う」から 1 文字/秒)
+        assert_eq!(shown("あい<r1>うえお", 0.0, 1.5), "あいうえ");
+        // <w*1> で 1 秒待つ / <w2> で 2 文字ぶん(速度 10 なら 0.2 秒)待つ
+        assert_eq!(shown("あい<w*1>うえ", 0.0, 0.5), "あい");
+        assert_eq!(shown("あい<w*1>うえ", 0.0, 1.0), "あいうえ");
+        assert_eq!(shown("あ<w2>い", 10.0, 0.25), "あ");
+        assert_eq!(shown("あ<w2>い", 10.0, 0.3), "あい");
+        // <c*1>: 1 秒後に消して、続きを最初から
+        assert_eq!(all("一枚目<c*1>二枚目", 0.0, 0.5), "一枚目");
+        assert_eq!(all("一枚目<c*1>二枚目", 0.0, 1.0), "二枚目");
+        // 書式は時間で変わらない
+        let mut st = plain("あ<#ff0000>い");
+        st.speed = 1.0;
+        st.time = 5.0;
+        assert_eq!(parse_spans(&st)[1].color, Color { r: 255, g: 0, b: 0 });
+        // 時刻で見た目が変わるか
+        assert!(!is_timed("あ<#ff0000>い", 0.0));
+        assert!(is_timed("あい", 5.0) && is_timed("あ<w*1>い", 0.0) && is_timed("あ<c>い<r3>", 0.0));
+        // まだ何も表示しない時刻は描かない
+        let mut r = TextRasterizer::new();
+        let mut st = plain("<w*1>あい");
+        assert!(r.render(&st).is_none());
+        st.time = 1.0;
+        assert!(r.render(&st).is_some());
+        // 表示中と全部表示の画像は同じ大きさ(文字が増えても位置がずれない)
+        let mut part = plain("あいうえお");
+        part.speed = 10.0;
+        part.time = 0.0;
+        let a = r.render(&part).unwrap();
+        part.time = 10.0;
+        let b = r.render(&part).unwrap();
+        assert_eq!((a.width, a.height, a.pivot), (b.width, b.height, b.pivot));
+        // 描かれる文字は時刻とともに増える
+        let ink = |img: &RasterImage| img.rgba.chunks(4).filter(|p| p[3] > 128).count();
+        assert!(ink(&a) * 3 < ink(&b), "{} vs {}", ink(&a), ink(&b));
+        assert!(ink(&a) > 0);
+    }
+
+    #[test]
     fn tag_report_finds_mistakes() {
         let r = tag_report("a<#ff0000>b<s80>c<s>d<#>e<r5>f<#zz>g＜＃ｆｆ００００＞h<＃ff0000>i<sみ>");
-        assert_eq!((r.colors, r.sizes, r.ignored), (2, 2, 1));
+        assert_eq!((r.colors, r.sizes, r.timing, r.ignored), (2, 2, 1, 0));
         assert_eq!(r.invalid, vec!["<#zz>".to_string(), "<sみ>".to_string()]);
         assert_eq!(r.fullwidth, vec!["＜＃ｆｆ００００＞".to_string(), "<＃ff0000>".to_string()]);
         assert_eq!(tag_report("普通の文字 <b> 1 < 2"), TagReport::default());
@@ -790,6 +971,8 @@ mod tests {
             align: 4,
             spacing_x: 0.0,
             spacing_y: 0.0,
+            speed: 0.0,
+            time: 0.0,
         };
         let img = r.render(&style).unwrap();
         assert!(img.width > 100 && img.height > 80, "{}x{}", img.width, img.height);

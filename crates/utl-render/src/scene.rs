@@ -221,9 +221,15 @@ fn effects_of(v: &VisibleObject) -> Vec<Effect> {
     out
 }
 
-fn text_style(v: &VisibleObject) -> TextStyle {
+fn text_style(v: &VisibleObject, fps: f64) -> TextStyle {
+    let text = src_value(v, "text").and_then(Value::as_str).unwrap_or("").to_string();
+    let speed = num(v, "表示速度", 0.0).max(0.0) as f32;
+    // 時刻で見た目が変わらないテキストは時刻 0 として、テクスチャのキャッシュを効かせる
+    let time = if crate::raster::is_timed(&text, speed) { v.local_frame as f32 / fps.max(1.0) as f32 } else { 0.0 };
     TextStyle {
-        text: src_value(v, "text").and_then(Value::as_str).unwrap_or("").to_string(),
+        speed,
+        time,
+        text,
         // サイズの変化ごとに作り直すので、整数に丸めてキャッシュを効かせる
         size: num(v, "サイズ", 34.0).round() as f32,
         font: src_value(v, "font").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -251,6 +257,7 @@ fn text_key(s: &TextStyle) -> u64 {
         s.align,
         s.spacing_x.to_bits(),
         s.spacing_y.to_bits(),
+        (s.speed.to_bits(), s.time.to_bits()),
     ))
 }
 
@@ -411,7 +418,7 @@ pub(crate) fn build(
         let mut background = false;
         let ready = match v.object.kind() {
             ObjectKind::Text => {
-                let style = text_style(&v);
+                let style = text_style(&v, project.settings.rate.fps());
                 comp.upload(slot, text_key(&style), |r| r.render(&style))
             }
             ObjectKind::Shape => {

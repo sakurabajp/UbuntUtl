@@ -256,10 +256,11 @@ fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, seg: usize, value: &
                     r.scroll_to_me(None);
                 }
                 ui.weak("制御文字: <#ff0000> 色 / <#ff0000,000000> 色と装飾色 / <#> 戻す / <s80> 大きさ / <s80,フォント,B> / <s> 戻す");
+                ui.weak("時間: <r10> 表示速度(文字/秒) / <w2> 2 文字ぶん待つ / <w*1> 1 秒待つ / <c> 消して最初から(<c*1> は 1 秒後)");
                 // 認識した制御文字と、書き間違いの指摘
                 let r = utl_render::raster::tag_report(s);
-                if r.colors + r.sizes + r.ignored > 0 {
-                    ui.weak(format!("認識した制御文字: 色 {} / 大きさ {} / 未対応で無視 {}", r.colors, r.sizes, r.ignored));
+                if r.colors + r.sizes + r.timing + r.ignored > 0 {
+                    ui.weak(format!("認識した制御文字: 色 {} / 大きさ {} / 時間 {} / 未対応で無視(<p>){}", r.colors, r.sizes, r.timing, r.ignored));
                 }
                 let warn = egui::Color32::from_rgb(255, 170, 80);
                 if !r.fullwidth.is_empty() {
