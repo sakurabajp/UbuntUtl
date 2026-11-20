@@ -46,6 +46,8 @@ pub struct TimelineState {
     /// 表示されているフレーム数・レイヤー数(キーボード操作で選んだものを見える位置へスクロールするため)
     pub view_frames: f32,
     pub view_layers: f32,
+    /// 動画・画像のサムネイル((ファイル, 時刻 ms) → テクスチャ)
+    thumbs: std::collections::HashMap<(String, i64), egui::TextureHandle>,
 }
 
 impl Default for TimelineState {
@@ -62,6 +64,7 @@ impl Default for TimelineState {
             rubber: None,
             view_frames: 300.0,
             view_layers: 8.0,
+            thumbs: Default::default(),
         }
     }
 }
@@ -238,7 +241,13 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         let snap = Snap::new(app, &moving, snapping, SNAP_PX / geo.ppf);
         let mut snapped = None;
         match drag {
-            Drag::Seek => app.seek(f.max(0.0).round() as Frame),
+            Drag::Seek => {
+                let target = f.max(0.0).round() as Frame;
+                if target != app.frame {
+                    app.seek(target);
+                    app.scrub_audio();
+                }
+            }
             Drag::Move { id, grab_frame, grab_layer } => {
                 if let Some(o) = app.project.get(id) {
                     let len = o.end - o.start;
@@ -428,6 +437,14 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     // オブジェクト
     let obj_painter = painter.with_clip_rect(content);
     let (view_f0, view_f1) = (geo.frame_at(content.left()), geo.frame_at(content.right()));
+    let visible = |o: &utl_core::TimelineObject| {
+        !(o.layer < first_layer || o.layer >= last_layer || (o.end + 1) as f64 <= view_f0 || o.start as f64 >= view_f1)
+    };
+    // 見えている動画・画像のサムネイル(作るのに app を書き換えるので、描く前にまとめて用意する)
+    let thumb_targets: Vec<utl_core::TimelineObject> =
+        app.project.objects().iter().filter(|o| visible(o) && matches!(o.kind(), ObjectKind::Video | ObjectKind::Image)).cloned().collect();
+    let thumbs: std::collections::HashMap<ObjectId, egui::TextureHandle> =
+        thumb_targets.iter().filter_map(|o| thumbnail(app, ui.ctx(), o).map(|t| (o.id, t))).collect();
     for o in app.project.objects() {
         if o.layer < first_layer || o.layer >= last_layer || (o.end + 1) as f64 <= view_f0 || o.start as f64 >= view_f1 {
             continue;
@@ -465,13 +482,24 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                 Stroke::NONE,
             ));
         }
+        // 動画・画像は先頭のサムネイルを左端に出す(幅に余裕があるときだけ)
+        let mut label_x = r.left().max(content.left()) + 4.0;
+        if let Some(tex) = thumbs.get(&o.id) {
+            let th = r.height() - 4.0;
+            let tw = th * tex.aspect_ratio();
+            if r.width() > tw * 2.5 {
+                let tr = Rect::from_min_size(Pos2::new(r.left() + 2.0, r.top() + 2.0), Vec2::new(tw, th));
+                obj_painter.with_clip_rect(r.intersect(content)).image(tex.id(), tr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                label_x = label_x.max(tr.right() + 4.0);
+            }
+        }
         let label_painter = obj_painter.with_clip_rect(r.intersect(content).shrink(2.0));
         let label = match o.group {
             Some(g) => format!("[G{g}] {}", o.display_name()),
             None => o.display_name(),
         };
         label_painter.text(
-            Pos2::new(r.left().max(content.left()) + 4.0, r.center().y),
+            Pos2::new(label_x, r.center().y),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(12.0),
@@ -502,6 +530,21 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
             visuals.weak_text_color(),
         );
         f += step;
+    }
+
+    // マーカー(ルーラーに三角と名前、タイムラインに細い線)
+    for (&m, name) in app.project.markers.range(view_f0.max(0.0) as Frame..=view_f1.max(0.0) as Frame) {
+        let x = geo.x_of(m as f64);
+        let color = Color32::from_rgb(120, 220, 140);
+        ruler_painter.add(egui::Shape::convex_polygon(
+            vec![Pos2::new(x - 5.0, ruler.bottom() - 9.0), Pos2::new(x + 5.0, ruler.bottom() - 9.0), Pos2::new(x, ruler.bottom())],
+            color,
+            Stroke::NONE,
+        ));
+        if !name.is_empty() {
+            ruler_painter.text(Pos2::new(x + 6.0, ruler.bottom() - 2.0), Align2::LEFT_BOTTOM, name, FontId::proportional(11.0), color);
+        }
+        painter.with_clip_rect(content).vline(x, content.y_range(), Stroke::new(1.0, color.gamma_multiply(0.5)));
     }
 
     // 範囲選択の矩形
@@ -597,6 +640,29 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
         ui.close();
     }
     ui.separator();
+    let marker_at = at.map(|(f, _)| f).unwrap_or(app.frame);
+    let near = app.project.markers.keys().copied().find(|&m| m.abs_diff(marker_at) <= 2);
+    match near {
+        Some(m) => {
+            if ui.button("マーカーの名前を変更…").clicked() {
+                app.dialogs.marker_name = Some((m, app.project.markers.get(&m).cloned().unwrap_or_default()));
+                ui.close();
+            }
+            if ui.button("マーカーを削除").clicked() {
+                app.single_edit_pub();
+                app.project.markers.remove(&m);
+                ui.close();
+            }
+        }
+        None => {
+            if ui.button("ここにマーカーを追加 (M)").clicked() {
+                app.single_edit_pub();
+                app.project.toggle_marker(marker_at);
+                ui.close();
+            }
+        }
+    }
+    ui.separator();
     if ui.add_enabled(has_sel, egui::Button::new("エイリアスとして保存…")).clicked() {
         let name = app.selected.and_then(|id| app.project.get(id)).map(|o| o.display_name()).unwrap_or_default();
         app.dialogs.preset_name = Some(name.chars().take(30).collect());
@@ -666,6 +732,7 @@ impl Snap {
         if enabled {
             targets.push(0);
             targets.push(app.frame as i64);
+            targets.extend(app.project.markers.keys().map(|&m| m as i64));
             for o in app.project.objects() {
                 if ignore.contains(&o.id) {
                     continue;
@@ -689,6 +756,50 @@ impl Snap {
 }
 
 /// 音声オブジェクトに波形を描く(1 ピクセル列ごとに、その範囲のピークの最大を縦線で)
+/// オブジェクト先頭のサムネイル。まだ無ければデコードを頼み、届いたら小さなテクスチャにする
+fn thumbnail(app: &mut UtlApp, ctx: &egui::Context, o: &utl_core::TimelineObject) -> Option<egui::TextureHandle> {
+    use utl_core::Value;
+    let src = o.source()?;
+    let path = src.get("file").and_then(Value::as_str).filter(|p| !p.is_empty())?.to_string();
+    let secs = if o.kind() == ObjectKind::Video {
+        let fps = app.media.probe(std::path::Path::new(&path)).map_or(30.0, |i| i.fps()).max(1.0);
+        let pos = src.get("再生位置").and_then(Value::as_f64).unwrap_or(1.0);
+        ((pos - 1.0) / fps).max(0.0)
+    } else {
+        0.0
+    };
+    let key = (path.clone(), (secs * 1000.0).round() as i64);
+    if let Some(t) = app.timeline.thumbs.get(&key) {
+        return Some(t.clone());
+    }
+    if app.media.error(std::path::Path::new(&path)).is_some() {
+        return None;
+    }
+    // サムネイル用のスロット(プレビューのデコーダと混ざらないように)
+    let slot = key.0.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)) | (1 << 62);
+    let f = app.media.get(slot, std::path::Path::new(&path), secs).filter(|f| (f.time - secs).abs() < 0.2 || o.kind() == ObjectKind::Image)?;
+    // 高さ 40px 程度に縮小する(近傍の画素を取る)
+    let th = 40u32.min(f.height.max(1));
+    let tw = ((f.width as f32 * th as f32 / f.height.max(1) as f32).round() as u32).max(1);
+    let mut px = Vec::with_capacity((tw * th * 4) as usize);
+    for y in 0..th {
+        let sy = (y * f.height / th).min(f.height - 1);
+        for x in 0..tw {
+            let sx = (x * f.width / tw).min(f.width - 1);
+            let i = ((sy * f.width + sx) * 4) as usize;
+            px.extend_from_slice(&f.rgba[i..i + 4]);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &px);
+    let tex = ctx.load_texture(format!("thumb:{}:{}", key.0, key.1), image, egui::TextureOptions::LINEAR);
+    // 古いものから捨てて、数を抑える
+    if app.timeline.thumbs.len() > 256 {
+        app.timeline.thumbs.clear();
+    }
+    app.timeline.thumbs.insert(key, tex.clone());
+    Some(tex)
+}
+
 fn draw_waveform(app: &UtlApp, o: &utl_core::TimelineObject, geo: &Geo, painter: &egui::Painter, visible: Rect) {
     use utl_core::Value;
     let Some(src) = o.source() else { return };

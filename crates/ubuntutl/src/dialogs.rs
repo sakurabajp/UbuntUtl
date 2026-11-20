@@ -13,6 +13,8 @@ pub struct DialogState {
     settings: Option<ProjectSettings>,
     /// 見つからない素材(再指定の画面)
     pub missing: Option<Vec<String>>,
+    /// マーカーの名前の変更(フレーム, 編集中の名前)
+    pub marker_name: Option<(utl_core::Frame, String)>,
     /// エイリアスの名前の入力
     pub preset_name: Option<String>,
     /// レイヤー名の変更(レイヤー, 編集中の名前)
@@ -49,6 +51,7 @@ pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
     missing_dialog(app, ctx);
     layer_name_dialog(app, ctx);
     preset_name_dialog(app, ctx);
+    marker_name_dialog(app, ctx);
     exo_dialog(app, ctx);
 }
 
@@ -89,6 +92,30 @@ fn missing_dialog(app: &mut UtlApp, ctx: &egui::Context) {
     }
     if open {
         app.dialogs.missing = Some(list);
+    }
+}
+
+fn marker_name_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some((frame, mut name)) = app.dialogs.marker_name.take() else { return };
+    let mut open = true;
+    let mut apply = false;
+    egui::Window::new(format!("マーカー({} フレーム)の名前", frame + 1)).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let r = ui.text_edit_singleline(&mut name);
+        r.request_focus();
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            apply = true;
+        }
+        if ui.button("適用").clicked() {
+            apply = true;
+        }
+    });
+    if apply {
+        if app.project.markers.get(&frame) != Some(&name) {
+            app.begin_edit();
+            app.project.markers.insert(frame, name);
+        }
+    } else if open {
+        app.dialogs.marker_name = Some((frame, name));
     }
 }
 

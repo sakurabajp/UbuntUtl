@@ -97,6 +97,8 @@ pub struct Project {
     scenes: BTreeMap<u32, SceneInfo>,
     /// 編集中でないシーンの中身(Root を含む)
     stored: BTreeMap<u32, StoredScene>,
+    /// マーカー(フレーム → 名前。名前は空でもよい)。プロジェクト全体で共通
+    pub markers: BTreeMap<Frame, String>,
 }
 
 impl Project {
@@ -109,7 +111,23 @@ impl Project {
             current: 0,
             scenes: BTreeMap::new(),
             stored: BTreeMap::new(),
+            markers: BTreeMap::new(),
         }
+    }
+
+    /// `frame` のマーカーを付ける / 外す。付けたら true
+    pub fn toggle_marker(&mut self, frame: Frame) -> bool {
+        if self.markers.remove(&frame).is_some() {
+            false
+        } else {
+            self.markers.insert(frame, String::new());
+            true
+        }
+    }
+
+    /// `frame` より前(dir < 0)/ 後(dir > 0)の最も近いマーカー
+    pub fn neighbor_marker(&self, frame: Frame, dir: i32) -> Option<Frame> {
+        if dir < 0 { self.markers.range(..frame).next_back().map(|(f, _)| *f) } else { self.markers.range(frame + 1..).next().map(|(f, _)| *f) }
     }
 
     // ------------------------------------------------------------ シーン
@@ -448,6 +466,18 @@ mod tests {
         let b = p.split(a, 15).unwrap();
         assert_eq!(p.get(a).unwrap().end, 14);
         assert_eq!(p.get(b).unwrap().start, 15);
+    }
+
+    #[test]
+    fn markers() {
+        let mut p = Project::new(ProjectSettings::default());
+        assert!(p.toggle_marker(30));
+        assert!(p.toggle_marker(90));
+        assert_eq!(p.neighbor_marker(60, 1), Some(90));
+        assert_eq!(p.neighbor_marker(60, -1), Some(30));
+        assert_eq!(p.neighbor_marker(30, -1), None);
+        assert!(!p.toggle_marker(30));
+        assert_eq!(p.markers.len(), 1);
     }
 
     #[test]

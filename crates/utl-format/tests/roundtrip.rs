@@ -139,6 +139,8 @@ fn scenes_and_3d_roundtrip() {
     p.add(TimelineObject::new(ObjectKind::SceneAudio, 12, 0, 29));
     // シーン 1 を編集中の状態で保存する
     p.switch_scene(s1);
+    p.toggle_marker(0);
+    p.markers.insert(299, "サビ\n前".into());
 
     let text = native::to_string(&p);
     assert!(text.contains("[utl]\nversion=1\nscene=1\n"));
@@ -152,6 +154,7 @@ fn scenes_and_3d_roundtrip() {
     assert_eq!(q.scene_ids(), vec![0, 1, 3]);
     assert_eq!(q.scene_name(1), "オープ\nニング");
     assert_eq!(q.scene_info(3), p.scene_info(3));
+    assert_eq!(q.markers, p.markers);
     for index in [0, 1, 3] {
         let (a, b) = (p.with_scene(index), q.with_scene(index));
         assert_eq!(normalized(&a), normalized(&b), "シーン {index}");

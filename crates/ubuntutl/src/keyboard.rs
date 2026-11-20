@@ -352,9 +352,14 @@ impl UtlApp {
         // ←→: フレーム移動(Shift で 10 フレーム)
         for (key, d) in [(Key::ArrowLeft, -1i64), (Key::ArrowRight, 1)] {
             if let Some(m) = any(ctx, key) {
-                let k = if m.shift { 10 } else { 1 };
-                self.seek((self.frame as i64 + d * k).max(0) as Frame);
-                self.reveal_selected();
+                if m.command {
+                    // Ctrl+←→ は前後のマーカーへ
+                    self.jump_marker(d as i32);
+                } else {
+                    let k = if m.shift { 10 } else { 1 };
+                    self.seek((self.frame as i64 + d * k).max(0) as Frame);
+                    self.reveal_selected();
+                }
                 ctx.input_mut(|i| i.consume_key(m, key));
             }
         }
@@ -513,6 +518,7 @@ pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
                     ("Insert", "現在フレームにテキストを追加して入力"),
                     ("Enter", "プロパティへ"),
                     ("S / P / Delete", "分割 / 中間点 / 削除"),
+                    ("M / Ctrl + ← →", "マーカーを付ける・外す / 前後のマーカーへ"),
                     ("Esc", "選択を解除"),
                     ("", ""),
                     ("【プロパティ】", ""),

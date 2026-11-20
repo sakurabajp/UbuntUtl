@@ -79,6 +79,8 @@ pub struct UtlApp {
     pub proxies: proxy_ui::ProxyManager,
     /// キーボード操作モードの状態
     pub keyboard: keyboard::KeyboardState,
+    /// スクラブの音を止める時刻
+    scrub_until: Option<Instant>,
     /// システムのフォント一覧(起動時に別スレッドで読み込む。読み終わるまでは空)
     pub fonts: Arc<std::sync::OnceLock<Vec<utl_render::raster::FontFamily>>>,
     /// 静止画の保存(バックグラウンド)
@@ -126,6 +128,7 @@ impl UtlApp {
             export: export_ui::ExportState::default(),
             proxies: proxy_ui::ProxyManager::default(),
             keyboard: keyboard::KeyboardState::default(),
+            scrub_until: None,
             still_job: None,
             fonts: {
                 let fonts = Arc::new(std::sync::OnceLock::new());
@@ -858,6 +861,48 @@ impl UtlApp {
         }
     }
 
+    /// 現在フレームのマーカーを付ける / 外す
+    pub fn toggle_marker(&mut self) {
+        self.single_edit();
+        let f = self.frame;
+        self.status = if self.project.toggle_marker(f) { format!("マーカーを付けました({} フレーム)", f + 1) } else { "マーカーを外しました".into() };
+    }
+
+    /// 前後のマーカーへ移動する
+    pub fn jump_marker(&mut self, dir: i32) {
+        match self.project.neighbor_marker(self.frame, dir) {
+            Some(f) => {
+                self.seek(f);
+                self.reveal_selected();
+            }
+            None => self.status = "その方向にマーカーはありません".into(),
+        }
+    }
+
+    /// タイムラインのドラッグで位置を動かしたとき、その位置の音を短く鳴らす(スクラブ)
+    pub fn scrub_audio(&mut self) {
+        if self.is_playing() || !self.settings.scrub {
+            return;
+        }
+        let Some(audio) = &self.audio else { return };
+        audio.play(Arc::new(self.project.clone()), self.project.settings.rate.frame_to_secs(self.frame));
+        self.scrub_until = Some(Instant::now() + std::time::Duration::from_millis(90));
+    }
+
+    fn tick_scrub(&mut self, ctx: &egui::Context) {
+        let Some(until) = self.scrub_until else { return };
+        if Instant::now() >= until {
+            if !self.is_playing()
+                && let Some(audio) = &self.audio
+            {
+                audio.stop();
+            }
+            self.scrub_until = None;
+        } else {
+            ctx.request_repaint_after(until - Instant::now());
+        }
+    }
+
     fn tick_playback(&mut self, ctx: &egui::Context) {
         let Some(pb) = &mut self.playback else { return };
         // 再生中の編集を音声にも反映する
@@ -1081,8 +1126,9 @@ impl UtlApp {
             (
                 p(Key::Space),
                 p(Key::Delete),
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
+                // Ctrl+←→ はマーカーへの移動に使う
+                i.key_pressed(Key::ArrowLeft) && !i.modifiers.command,
+                i.key_pressed(Key::ArrowRight) && !i.modifiers.command,
                 p(Key::Home),
                 p(Key::End),
                 p(Key::S),
@@ -1113,6 +1159,15 @@ impl UtlApp {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
             self.select_all();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::ArrowLeft))) {
+            self.jump_marker(-1);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::ArrowRight))) {
+            self.jump_marker(1);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::M)) {
+            self.toggle_marker();
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::SHIFT, Key::Delete))) {
             self.ripple_delete_selected();
@@ -1316,6 +1371,7 @@ impl UtlApp {
                     ui.close();
                 }
                 ui.separator();
+                ui.checkbox(&mut self.settings.scrub, "スクラブ再生").on_hover_text("タイムラインの位置をドラッグしたとき、その位置の音を短く鳴らします");
                 ui.checkbox(&mut self.settings.keyboard_mode, "キーボード操作モード (F2)")
                     .on_hover_text("マウスをほとんど使わずに編集するモード。Tab でタイムライン ⇔ プロパティ、F1 で操作の一覧");
                 ui.checkbox(&mut self.settings.hw_decode, "ハードウェアデコード (VA-API)")
@@ -1567,6 +1623,7 @@ impl eframe::App for UtlApp {
         self.handle_shortcuts(ctx);
         self.warm_audio_clips();
         self.tick_playback(ctx);
+        self.tick_scrub(ctx);
         self.poll_still(ctx);
         if let Some(m) = self.proxies.tick(ctx, &self.project, &self.media, self.settings.use_proxy, self.settings.proxy_height) {
             self.status = m;

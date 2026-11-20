@@ -116,6 +116,14 @@ pub(crate) fn project_to_doc(project: &Project, flavor: &Flavor, warnings: &mut 
 
     match flavor {
         Flavor::Native => {
+            // マーカー(フレームは 1 始まり)
+            if !project.markers.is_empty() {
+                let mut sec = Section::new("markers");
+                for (f, name) in &project.markers {
+                    sec.push((f + 1).to_string(), escape_text(name));
+                }
+                doc.sections.push(sec);
+            }
             // Root 以外のシーン: [scene.N] に設定、[scene.N.番号] などに中身
             for index in project.scene_ids().into_iter().filter(|&i| i != 0) {
                 let (Some(info), Some(view)) = (project.scene_info(index), project.view(index)) else { continue };
@@ -258,6 +266,15 @@ pub(crate) fn doc_to_project(doc: &Document, flavor: &Flavor, warnings: &mut Vec
     read_scene(&mut project, doc.sections.iter().map(|sec| (sec.name.as_str(), sec)), flavor, warnings)?;
 
     if let Flavor::Native = flavor {
+        if let Some(sec) = doc.section("markers") {
+            for (k, v) in &sec.entries {
+                if let Ok(f) = k.trim().parse::<u64>()
+                    && f >= 1
+                {
+                    project.markers.insert(f - 1, unescape_text(v));
+                }
+            }
+        }
         // Root 以外のシーン
         for sec in &doc.sections {
             let Some(index) = sec.name.strip_prefix("scene.").and_then(|n| n.parse::<u32>().ok()) else { continue };
