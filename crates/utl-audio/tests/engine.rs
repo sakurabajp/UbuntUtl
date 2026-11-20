@@ -67,3 +67,58 @@ fn decode_and_mix_file() {
     let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(peak > 0.05, "peak={peak}");
 }
+
+/// 長い素材はディスクのキャッシュ(i16)に置き、メモリ上と同じ音になる。2 回目はデコードせずに使う
+#[test]
+fn long_audio_disk_cache() {
+    use utl_core::{ObjectKind, TimelineObject, Value};
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("utl_audio_cache");
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("utl_long_sine.wav");
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=300:sample_rate=48000:duration=3"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return;
+    }
+    let wait = |c: &utl_audio::AudioClip| {
+        let t0 = Instant::now();
+        while !c.is_complete() && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // 1 秒より長いものをキャッシュに置く設定
+    let cached = Arc::new(AudioLibrary::new(utl_media::default_backend(), 48000).with_disk_cache(1.0, Some(dir.clone())));
+    let memory = Arc::new(AudioLibrary::new(utl_media::default_backend(), 48000).with_disk_cache(1e9, None));
+    let (a, b) = (cached.clip(&path), memory.clip(&path));
+    wait(&a);
+    wait(&b);
+    assert!(a.is_cached_on_disk() && !b.is_cached_on_disk());
+    assert!((a.duration_secs() - 3.0).abs() < 0.05, "{}", a.duration_secs());
+    assert!(dir.read_dir().unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "done")));
+
+    let mut p = Project::new(ProjectSettings::default());
+    let mut o = TimelineObject::new(ObjectKind::Audio, 0, 0, 89);
+    o.source_mut().unwrap().set("file", Value::Path(path.to_string_lossy().into_owned()));
+    p.add(o);
+    let mut x = vec![0.0f32; 4800 * 2];
+    let mut y = vec![0.0f32; 4800 * 2];
+    utl_audio::mix(&p, &cached, 1.2, 48000, &mut x, true);
+    utl_audio::mix(&p, &memory, 1.2, 48000, &mut y, true);
+    let diff = x.iter().zip(&y).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(diff < 1e-3, "i16 にしても音は同じ: 差 {diff}");
+    assert!(x.iter().fold(0.0f32, |m, v| m.max(v.abs())) > 0.05);
+    assert_eq!(a.peaks().unwrap().len(), b.peaks().unwrap().len());
+
+    // 別のライブラリ(=次に開いたとき): キャッシュがあれば、すぐに完成済み
+    let again = Arc::new(AudioLibrary::new(utl_media::default_backend(), 48000).with_disk_cache(1.0, Some(dir.clone())));
+    let c = again.clip(&path);
+    assert!(c.is_complete() && c.is_cached_on_disk());
+    assert!((c.duration_secs() - 3.0).abs() < 0.05);
+    let mut z = vec![0.0f32; 4800 * 2];
+    utl_audio::mix(&p, &again, 1.2, 48000, &mut z, true);
+    assert_eq!(x, z);
+    let _ = std::fs::remove_dir_all(&dir);
+}

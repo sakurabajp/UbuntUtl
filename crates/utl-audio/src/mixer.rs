@@ -1,6 +1,6 @@
 //! ミキサー。プロジェクトの音声オブジェクトをステレオに合成する。
 
-use crate::library::{AudioClip, AudioLibrary};
+use crate::library::{AudioClip, AudioLibrary, Samples};
 use std::path::Path;
 use std::sync::Arc;
 use utl_core::object::segment_of;
@@ -95,18 +95,18 @@ impl AudioFx {
 }
 
 /// 線形補間でサンプルを読む(範囲外は無音)
-fn sample_at(samples: &[f32], pos: f64) -> (f32, f32) {
+fn sample_at(samples: Samples, pos: f64) -> (f32, f32) {
     if pos < 0.0 {
         return (0.0, 0.0);
     }
     let i = pos.floor() as usize;
     let frac = (pos - i as f64) as f32;
-    let frames = samples.len() / 2;
+    let frames = samples.frames();
     if i >= frames {
         return (0.0, 0.0);
     }
-    let (l0, r0) = (samples[i * 2], samples[i * 2 + 1]);
-    let (l1, r1) = if i + 1 < frames { (samples[i * 2 + 2], samples[i * 2 + 3]) } else { (l0, r0) };
+    let (l0, r0) = samples.get(i);
+    let (l1, r1) = if i + 1 < frames { samples.get(i + 1) } else { (l0, r0) };
     (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
 }
 
@@ -187,7 +187,7 @@ fn mix_scene(
                 let v = voice(project, o, clip);
                 let fx = AudioFx::of(o);
                 v.clip.read(blocking, |samples| {
-                    let clip_frames = samples.len() / 2;
+                    let clip_frames = samples.frames();
                     let clip_dur = clip_frames as f64 / v.clip.rate as f64;
                     for i in 0..frames {
                         let t = start_secs + i as f64 * dt;

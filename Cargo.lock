@@ -3730,6 +3730,7 @@ name = "utl-audio"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "memmap2",
  "utl-core",
  "utl-media",
 ]

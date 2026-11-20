@@ -1482,6 +1482,18 @@ impl UtlApp {
             ui.close();
         }
         ui.weak(format!("保存先: {}", self.proxies.dir.display()));
+        ui.separator();
+        // 長い音声(10 分を超えるもの)のキャッシュ
+        let audio_dir = crate::settings::cache_dir().join("audio");
+        let audio_mb = std::fs::read_dir(&audio_dir)
+            .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum::<u64>())
+            .unwrap_or(0) as f64
+            / 1_048_576.0;
+        if ui.button(format!("長い音声のキャッシュを削除 ({audio_mb:.0} MB)")).on_hover_text("10 分を超える音声は、デコードした結果をここに置いて使い回します(消しても、次に使うときに作り直します)").clicked() {
+            let removed = std::fs::read_dir(&audio_dir).map(|rd| rd.flatten().filter(|e| std::fs::remove_file(e.path()).is_ok()).count()).unwrap_or(0);
+            self.status = format!("音声のキャッシュを削除しました({removed} 個のファイル)");
+            ui.close();
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
