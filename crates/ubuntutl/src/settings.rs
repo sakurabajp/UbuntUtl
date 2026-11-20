@@ -52,7 +52,7 @@ pub struct Settings {
     pub export_audio: bool,
     pub export_encoder: utl_media::VideoEncoder,
     /// 出力形式(None = 連番 PNG)
-    pub export_format: Option<utl_media::OutputFormat>,
+    pub export_format: crate::export_ui::ExportKind,
     pub export_transparent: bool,
     pub preview_quality: PreviewQuality,
     /// プレビューでプロキシを使う
@@ -75,7 +75,7 @@ impl Default for Settings {
             export_preset: "medium".into(),
             export_audio: true,
             export_encoder: utl_media::VideoEncoder::X264,
-            export_format: Some(utl_media::OutputFormat::Mp4),
+            export_format: crate::export_ui::ExportKind::Video(utl_media::OutputFormat::Mp4),
             export_transparent: false,
             preview_quality: PreviewQuality::Auto,
             use_proxy: true,
@@ -155,7 +155,7 @@ impl Settings {
         ex.push("preset", self.export_preset.clone());
         ex.push("audio", if self.export_audio { "1" } else { "0" });
         ex.push("encoder", self.export_encoder.key());
-        ex.push("format", self.export_format.map_or("png", utl_media::OutputFormat::key));
+        ex.push("format", self.export_format.key());
         ex.push("transparent", if self.export_transparent { "1" } else { "0" });
         doc.sections.push(ex);
 
@@ -192,11 +192,7 @@ impl Settings {
             }
             s.export_audio = ex.get("audio").is_none_or(|v| v.trim() != "0");
             s.export_encoder = ex.get("encoder").and_then(utl_media::VideoEncoder::parse).unwrap_or(s.export_encoder);
-            s.export_format = match ex.get("format").map(str::trim) {
-                Some("png") => None,
-                Some(v) => utl_media::OutputFormat::parse(v).or(s.export_format),
-                None => s.export_format,
-            };
+            s.export_format = ex.get("format").and_then(crate::export_ui::ExportKind::parse).unwrap_or(s.export_format);
             s.export_transparent = ex.get("transparent").is_some_and(|v| v.trim() == "1");
         }
         if let Some(pv) = doc.section("preview") {
@@ -226,7 +222,7 @@ mod tests {
         s.export_preset = "slow".into();
         s.export_audio = false;
         s.export_encoder = utl_media::VideoEncoder::Vaapi;
-        s.export_format = None;
+        s.export_format = crate::export_ui::ExportKind::Wav;
         s.export_transparent = true;
         s.preview_quality = PreviewQuality::Half;
         s.use_proxy = false;

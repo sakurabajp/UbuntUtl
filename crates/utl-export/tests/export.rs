@@ -225,7 +225,7 @@ fn still_png() {
     background(&mut p, 0, 4, "ff0000");
     background(&mut p, 5, 9, "00ff00");
     let out = tmp("still.png");
-    assert_eq!(utl_export::export_still(device, queue, &p, 6, &out).unwrap(), (64, 32));
+    assert_eq!(utl_export::export_still(device, queue, &p, 6, &out, false).unwrap(), (64, 32));
     let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).unwrap()));
     let mut reader = decoder.read_info().unwrap();
     let mut buf = vec![0; reader.output_buffer_size().unwrap()];
@@ -290,7 +290,7 @@ fn transparent_outputs_and_video_alpha() {
     let vid = q.add(v);
     let corner = |q: &Project| {
         let out = tmp("alpha_still.png");
-        utl_export::export_still(device.clone(), queue.clone(), q, 3, &out).unwrap();
+        utl_export::export_still(device.clone(), queue.clone(), q, 3, &out, false).unwrap();
         let mut r = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).unwrap())).read_info().unwrap();
         let mut b = vec![0; r.output_buffer_size().unwrap()];
         r.next_frame(&mut b).unwrap();
@@ -299,4 +299,48 @@ fn transparent_outputs_and_video_alpha() {
     assert_ne!(corner(&q), [0, 0, 255], "既定ではアルファを読まない(不透明)");
     q.get_mut(vid).unwrap().source_mut().unwrap().set("アルファチャンネルを読み込む", Value::Bool(true));
     assert_eq!(corner(&q), [0, 0, 255]);
+}
+
+/// 音声だけの書き出し(WAV)と、透過付きの一枚絵
+#[test]
+fn wav_and_transparent_still() {
+    let _gpu = serial();
+    let Ok((device, queue)) = headless_gpu() else { return };
+    let sine = tmp("wav_sine.wav");
+    if !ffmpeg(&["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2"], &sine) {
+        return;
+    }
+    let mut p = Project::new(ProjectSettings { width: 64, height: 64, rate: FrameRate::new(30, 1), ..Default::default() });
+    let mut a = TimelineObject::new(ObjectKind::Audio, 0, 0, 59);
+    a.source_mut().unwrap().set("file", Value::Path(sine.to_string_lossy().into_owned()));
+    p.add(a);
+    let out = tmp("audio_only.wav");
+    let mut opts = ExportOptions::whole(&p);
+    opts.start = 15;
+    opts.end = 44;
+    let report = export(device.clone(), queue.clone(), &p, &out, &opts, &ExportProgress::default()).unwrap();
+    assert_eq!(report.frames, 30);
+    // 1 秒(48000 サンプル)の 16bit ステレオ
+    let bytes = std::fs::read(&out).unwrap();
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(bytes.len(), 44 + 48000 * 4);
+    let info = utl_media::default_backend().probe(&out).unwrap();
+    assert!(info.has_audio && !info.has_video);
+    let peak = bytes[44..].chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap();
+    assert!(peak > 2000, "peak={peak}");
+
+    // 透過付きの一枚絵: 背景なしなら角は透明
+    let mut q = Project::new(ProjectSettings { width: 64, height: 64, ..Default::default() });
+    let mut o = TimelineObject::new(ObjectKind::Shape, 0, 0, 9);
+    o.source_mut().unwrap().set("サイズ", Value::Track(Track::fixed(20.0)));
+    q.add(o);
+    let png_out = tmp("still_alpha.png");
+    for (transparent, corner_alpha) in [(true, 0u8), (false, 255)] {
+        utl_export::export_still(device.clone(), queue.clone(), &q, 0, &png_out, transparent).unwrap();
+        let mut r = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png_out).unwrap())).read_info().unwrap();
+        let mut b = vec![0; r.output_buffer_size().unwrap()];
+        r.next_frame(&mut b).unwrap();
+        assert_eq!(b[3], corner_alpha);
+        assert_eq!(b[((32 * 64 + 32) * 4 + 3) as usize], 255);
+    }
 }

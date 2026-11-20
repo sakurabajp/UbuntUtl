@@ -1131,7 +1131,11 @@ impl UtlApp {
                     ui.close();
                 }
                 if ui.add_enabled(self.still_job.is_none(), egui::Button::new("現在のフレームを画像で保存…")).clicked() {
-                    self.save_still();
+                    self.save_still(false);
+                    ui.close();
+                }
+                if ui.add_enabled(self.still_job.is_none(), egui::Button::new("現在のフレームを画像で保存(背景を透過)…")).clicked() {
+                    self.save_still(true);
                     ui.close();
                 }
                 ui.separator();
@@ -1244,7 +1248,7 @@ impl UtlApp {
     }
 
     /// 現在のフレームを PNG で保存する(プレビューと同じ、編集中のシーンを原寸で)
-    pub fn save_still(&mut self) {
+    pub fn save_still(&mut self, transparent: bool) {
         let Some((device, queue)) = self.gpu.as_ref().map(|g| g.device_queue()) else {
             self.status = "GPU を初期化できていないため保存できません".into();
             return;
@@ -1261,7 +1265,7 @@ impl UtlApp {
             path.set_extension("png");
         }
         let (project, frame, out) = (self.project.clone(), self.frame, path.clone());
-        let handle = std::thread::spawn(move || utl_export::export_still(device, queue, &project, frame, &out));
+        let handle = std::thread::spawn(move || utl_export::export_still(device, queue, &project, frame, &out, transparent));
         self.still_job = Some((handle, path));
         self.status = "画像を保存しています…".into();
     }

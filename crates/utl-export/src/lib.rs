@@ -96,6 +96,79 @@ fn temp_path(path: &Path, format: OutputFormat) -> PathBuf {
     path.with_file_name(format!(".{stem}.part.{}", format.extension()))
 }
 
+/// 出力先が音声だけ(拡張子 .wav)か
+fn is_wav(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+}
+
+/// 範囲の音声を WAV(16bit ステレオ・プロジェクトのサンプリングレート)で書き出す。書き出したフレーム数を返す
+fn export_wav(project: &Project, path: &Path, opts: &ExportOptions, progress: &ExportProgress) -> Result<u64, String> {
+    use std::io::Write;
+    let rate = project.settings.rate;
+    let audio_rate = project.settings.audio_rate.max(8000);
+    let total = opts.end - opts.start + 1;
+    progress.total.store(total, Ordering::Relaxed);
+    progress.done.store(0, Ordering::Relaxed);
+    let cancelled = || progress.cancel.load(Ordering::Relaxed);
+
+    progress.set_phase("音声を読み込み中");
+    let library = Arc::new(AudioLibrary::new(utl_media::default_backend(), audio_rate));
+    for p in audio_paths(project) {
+        let clip = library.clip(&p);
+        while !clip.is_complete() {
+            if cancelled() {
+                return Err("中断しました".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let s0 = (rate.frame_to_secs(opts.start) * audio_rate as f64).round() as u64;
+    let s1 = (rate.frame_to_secs(opts.end + 1) * audio_rate as f64).round() as u64;
+    let samples = s1 - s0;
+    let data_bytes = samples * 4;
+    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut w = std::io::BufWriter::new(file);
+    let io = |e: std::io::Error| e.to_string();
+    // RIFF / WAVE ヘッダ(PCM 16bit ステレオ)
+    w.write_all(b"RIFF").map_err(io)?;
+    w.write_all(&((36 + data_bytes) as u32).to_le_bytes()).map_err(io)?;
+    w.write_all(b"WAVEfmt ").map_err(io)?;
+    w.write_all(&16u32.to_le_bytes()).map_err(io)?;
+    w.write_all(&1u16.to_le_bytes()).map_err(io)?;
+    w.write_all(&2u16.to_le_bytes()).map_err(io)?;
+    w.write_all(&audio_rate.to_le_bytes()).map_err(io)?;
+    w.write_all(&(audio_rate * 4).to_le_bytes()).map_err(io)?;
+    w.write_all(&4u16.to_le_bytes()).map_err(io)?;
+    w.write_all(&16u16.to_le_bytes()).map_err(io)?;
+    w.write_all(b"data").map_err(io)?;
+    w.write_all(&(data_bytes as u32).to_le_bytes()).map_err(io)?;
+
+    progress.set_phase("書き出し中");
+    // 1 秒ずつミックスする
+    let chunk = u64::from(audio_rate);
+    let mut buf = Vec::new();
+    let mut pos = s0;
+    while pos < s1 {
+        if cancelled() {
+            return Err("中断しました".into());
+        }
+        let n = chunk.min(s1 - pos);
+        buf.resize((n * 2) as usize, 0.0f32);
+        utl_audio::mix(project, &library, pos as f64 / audio_rate as f64, audio_rate, &mut buf, true);
+        let mut bytes = Vec::with_capacity(buf.len() * 2);
+        for v in &buf {
+            bytes.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+        }
+        w.write_all(&bytes).map_err(io)?;
+        pos += n;
+        let done = ((pos - s0) as f64 / samples.max(1) as f64 * total as f64) as u64;
+        progress.done.store(done.min(total), Ordering::Relaxed);
+    }
+    w.flush().map_err(io)?;
+    Ok(total)
+}
+
 /// 出力先が連番 PNG か(拡張子 .png)
 fn is_png(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
@@ -157,6 +230,19 @@ pub fn export(
     }
     if opts.end < opts.start {
         return Err("書き出す範囲が不正です".into());
+    }
+    if is_wav(path) {
+        let tmp = path.with_file_name(format!(".{}.part.wav", path.file_stem().map_or("audio".into(), |s| s.to_string_lossy())));
+        return match export_wav(project, &tmp, opts, progress) {
+            Ok(frames) => {
+                std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(ExportReport { frames, video_encoder: "wav".into(), elapsed: started.elapsed(), warnings: Vec::new() })
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        };
     }
     if is_png(path) {
         // 連番 PNG は直接書き、失敗・中断したら書いた分を消す
@@ -319,10 +405,19 @@ fn run(
 
 /// 編集中のシーンの `frame` を合成して PNG(RGBA・sRGB)で保存する(プレビューと同じ絵)。
 /// 動画素材は正確なフレームを待ってから合成する
-pub fn export_still(device: wgpu::Device, queue: wgpu::Queue, project: &Project, frame: Frame, path: &Path) -> Result<(u32, u32), String> {
+/// `transparent` なら背景を透過した PNG にする
+pub fn export_still(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    project: &Project,
+    frame: Frame,
+    path: &Path,
+    transparent: bool,
+) -> Result<(u32, u32), String> {
     let root = project;
     let media = FrameServer::new(utl_media::default_backend());
     let mut comp = Compositor::new(device, queue);
+    comp.transparent_output = transparent;
     let started = Instant::now();
     loop {
         let report = comp.render(root, frame, &media);

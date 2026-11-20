@@ -22,7 +22,7 @@ pub struct ExportForm {
     audio: bool,
     encoder: VideoEncoder,
     /// 動画の形式。None なら連番 PNG
-    format: Option<OutputFormat>,
+    format: ExportKind,
     transparent: bool,
 }
 
@@ -36,14 +36,68 @@ impl Default for ExportForm {
             preset: "medium".into(),
             audio: true,
             encoder: VideoEncoder::X264,
-            format: Some(OutputFormat::Mp4),
+            format: ExportKind::Video(OutputFormat::Mp4),
             transparent: false,
         }
     }
 }
 
-fn format_label(f: Option<OutputFormat>) -> &'static str {
-    f.map_or("連番 PNG(透過可・音声なし)", OutputFormat::label)
+/// 出力の種類(動画・連番 PNG・音声のみ)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    Video(OutputFormat),
+    Png,
+    Wav,
+}
+
+impl ExportKind {
+    pub const ALL: [ExportKind; 5] = [
+        ExportKind::Video(OutputFormat::Mp4),
+        ExportKind::Video(OutputFormat::MovProRes),
+        ExportKind::Video(OutputFormat::WebmVp9),
+        ExportKind::Png,
+        ExportKind::Wav,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportKind::Video(f) => f.label(),
+            ExportKind::Png => "連番 PNG(透過可・音声なし)",
+            ExportKind::Wav => "音声のみ(WAV)",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportKind::Video(f) => f.extension(),
+            ExportKind::Png => "png",
+            ExportKind::Wav => "wav",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        self.extension()
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.key() == s.trim())
+    }
+
+    pub fn supports_alpha(self) -> bool {
+        match self {
+            ExportKind::Video(f) => f.supports_alpha(),
+            ExportKind::Png => true,
+            ExportKind::Wav => false,
+        }
+    }
+
+    pub fn has_video(self) -> bool {
+        self != ExportKind::Wav
+    }
+}
+
+fn format_label(f: ExportKind) -> &'static str {
+    f.label()
 }
 
 pub struct ExportJob {
@@ -106,12 +160,12 @@ fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
         egui::Grid::new("export_form").num_columns(2).show(ui, |ui| {
             ui.label("形式");
             egui::ComboBox::from_id_salt("format").selected_text(format_label(form.format)).show_ui(ui, |ui| {
-                for f in OutputFormat::ALL.map(Some).into_iter().chain([None]) {
+                for f in ExportKind::ALL {
                     ui.selectable_value(&mut form.format, f, format_label(f));
                 }
             });
             ui.end_row();
-            let alpha_ok = form.format.is_none_or(OutputFormat::supports_alpha);
+            let alpha_ok = form.format.supports_alpha();
             ui.label("背景");
             ui.add_enabled(alpha_ok, egui::Checkbox::new(&mut form.transparent, "透過する(アルファチャンネル付き)"))
                 .on_disabled_hover_text("MP4 は透過に対応していません(MOV・WebM・連番 PNG を選んでください)");
@@ -147,7 +201,7 @@ fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
             });
             ui.end_row();
             ui.label("エンコーダ");
-            ui.add_enabled_ui(form.format == Some(OutputFormat::Mp4), |ui| egui::ComboBox::from_id_salt("encoder").selected_text(form.encoder.label()).show_ui(ui, |ui| {
+            ui.add_enabled_ui(form.format == ExportKind::Video(OutputFormat::Mp4), |ui| egui::ComboBox::from_id_salt("encoder").selected_text(form.encoder.label()).show_ui(ui, |ui| {
                 for e in VideoEncoder::ALL {
                     ui.selectable_value(&mut form.encoder, e, e.label());
                 }
@@ -156,7 +210,7 @@ fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
             .on_hover_text("ハードウェアエンコーダは速い代わりに、同じ画質設定でもファイルが大きくなりがちです。使えない環境では x264 で書き出します(MP4 のみ)"));
             ui.end_row();
             ui.label("音声");
-            ui.checkbox(&mut form.audio, "含める");
+            ui.add_enabled(form.format.has_video(), egui::Checkbox::new(&mut form.audio, "含める"));
             ui.end_row();
         });
         ui.add_space(6.0);
@@ -184,7 +238,7 @@ fn start_job(app: &mut UtlApp) {
         .as_ref()
         .and_then(|p| p.file_stem())
         .map_or_else(|| "untitled".into(), |s| s.to_string_lossy().into_owned());
-    let ext = app.export.form.format.map_or("png", OutputFormat::extension);
+    let ext = app.export.form.format.extension();
     let filter = format_label(app.export.form.format);
     let Some(mut path) = rfd::FileDialog::new().add_filter(filter, &[ext]).set_file_name(format!("{stem}.{ext}")).save_file() else {
         return;
@@ -203,8 +257,11 @@ fn start_job(app: &mut UtlApp) {
     opts.preset = f.preset.clone();
     opts.audio = f.audio;
     opts.encoder = f.encoder;
-    opts.format = f.format.unwrap_or(OutputFormat::Mp4);
-    opts.transparent = f.transparent && f.format.is_none_or(OutputFormat::supports_alpha);
+    opts.format = match f.format {
+        ExportKind::Video(v) => v,
+        _ => OutputFormat::Mp4,
+    };
+    opts.transparent = f.transparent && f.format.supports_alpha();
     app.settings.export_encoder = f.encoder;
     app.settings.export_format = f.format;
     app.settings.export_transparent = f.transparent;
