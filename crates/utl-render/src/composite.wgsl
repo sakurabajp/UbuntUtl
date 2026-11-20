@@ -15,7 +15,11 @@ struct Draw {
 @group(2) @binding(0) var mask_tex: texture_2d<f32>;
 @group(2) @binding(1) var backdrop_tex: texture_2d<f32>;
 
+// clip: 1 = マスクの形で切り抜く / 2 = マスクの形を抜く(反転。部分フィルタ)
 fn apply_mask(c: vec4<f32>, pos: vec4<f32>) -> vec4<f32> {
+    if d.clip > 1.5 {
+        return c * (1.0 - textureLoad(mask_tex, vec2<i32>(pos.xy), 0).a);
+    }
     if d.clip > 0.5 {
         return c * textureLoad(mask_tex, vec2<i32>(pos.xy), 0).a;
     }

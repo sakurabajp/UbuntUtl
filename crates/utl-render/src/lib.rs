@@ -718,6 +718,18 @@ impl Compositor {
     /// 描画項目を `size` のキャンバスで合成し、`dst`(Rgba8UnormSrgb)へ書き出して GPU に送る。
     /// `alpha` が false なら黒背景に重ねた不透明な画像、true ならストレートアルファの画像にする
     fn encode_items(&mut self, items: &[DrawItem], size: (u32, u32), dst: &wgpu::TextureView, alpha: bool) {
+        // フィルタ効果の予定(オブジェクトの分は合成の前に作ってある)。
+        // フィルタオブジェクト・部分フィルタの、キャンバスの写しにかける処理も同じ予定に積んでおき、その順番が来たら記録する
+        let mut plan = std::mem::take(&mut self.fx_plan);
+        let object_passes = plan.passes.len();
+        let mut canvas_fx = HashMap::new();
+        for (i, item) in items.iter().enumerate().filter(|(_, it)| !it.canvas_effects.is_empty()) {
+            let src = make_target(&self.device, "utl-canvas-copy", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_DST);
+            let first = plan.passes.len();
+            let out = self.fx.plan(&self.device, &mut plan, &src, false, true, &item.canvas_effects);
+            canvas_fx.insert(i, (src, out, first..plan.passes.len()));
+        }
+
         // 描画パラメータをまとめて転送。マスクとして描く分は、切り抜き・合成モード無しの写しを末尾に足す
         let mut uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
         let mut mask_uniform = HashMap::new();
@@ -727,6 +739,22 @@ impl Compositor {
             {
                 e.insert(uniforms.len());
                 uniforms.push(DrawUniform { clip: 0.0, mode: 0.0, ..items[m].uniform });
+            }
+        }
+        // 部分フィルタ: 効果をかけた写し(余白付き)をキャンバスにぴったり重ねて、マスクの形で描く
+        let mut partial_uniform = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            if let (Some(_), Some((_, out, _))) = (item.mask, canvas_fx.get(&i)) {
+                let (px, py) = (out.pad.0 as f32 / size.0 as f32, out.pad.1 as f32 / size.1 as f32);
+                let (x0, y0, x1, y1) = (-px, -py, 1.0 + px, 1.0 + py);
+                let matrix = [
+                    [2.0 * (x1 - x0), 0.0, 0.0, 0.0],
+                    [0.0, -2.0 * (y1 - y0), 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [2.0 * x0 - 1.0, 1.0 - 2.0 * y0, 0.5, 1.0],
+                ];
+                partial_uniform.insert(i, uniforms.len());
+                uniforms.push(DrawUniform { matrix, opacity: 1.0, clip: item.uniform.clip, mode: 0.0, opaque: 0.0 });
             }
         }
         let n = uniforms.len() as u64;
@@ -746,17 +774,6 @@ impl Compositor {
 
         let targets = self.take_targets(size);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("utl-render") });
-        // フィルタ効果を先に処理する
-        let mut plan = std::mem::take(&mut self.fx_plan);
-        let object_passes = plan.passes.len();
-        // フィルタオブジェクト: キャンバスの写しにかける処理も同じ予定に積んでおき、その順番が来たら記録する
-        let mut canvas_fx = HashMap::new();
-        for (i, item) in items.iter().enumerate().filter(|(_, it)| !it.canvas_effects.is_empty()) {
-            let src = make_target(&self.device, "utl-canvas-copy", size, CANVAS_FORMAT, wgpu::TextureUsages::COPY_DST);
-            let first = plan.passes.len();
-            let out = self.fx.plan(&self.device, &mut plan, &src, false, true, &item.canvas_effects);
-            canvas_fx.insert(i, (src, out, first..plan.passes.len()));
-        }
         self.fx.upload(&self.device, &self.queue, &plan);
         self.fx.encode_range(&self.device, &mut encoder, &plan, 0..object_passes);
 
@@ -795,6 +812,35 @@ impl Compositor {
                 drop(pass);
                 encoder.copy_texture_to_texture(targets.canvas.as_image_copy(), src.as_image_copy(), extent);
                 self.fx.encode_range(&self.device, &mut encoder, &plan, range.clone());
+                if let (Some(m), Some(&u)) = (item.mask, partial_uniform.get(&i)) {
+                    // 部分フィルタ: 形のマスクを描き、効果をかけた写しをその形(または形の外)だけ重ねる
+                    if let Some(mask_bg) = source(&items[m]) {
+                        let mut mp = begin(&mut encoder, &mask_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), "utl-mask");
+                        mp.set_pipeline(&self.pipelines[&(Some(BlendMode::Normal), items[m].premul)]);
+                        mp.set_bind_group(0, &self.draw_bind_group, &[(mask_uniform[&m] as u64 * self.uniform_stride) as u32]);
+                        mp.set_bind_group(1, mask_bg, &[]);
+                        mp.set_bind_group(2, &self.aux_dummy_bind_group, &[]);
+                        mp.draw(0..4, 0..1);
+                    }
+                    let filtered = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("utl-partial"),
+                        layout: &self.texture_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&out.texture.create_view(&Default::default())),
+                            },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        ],
+                    });
+                    pass = begin(&mut encoder, &canvas_view, wgpu::LoadOp::Load, "utl-composite");
+                    pass.set_pipeline(&self.pipelines[&(Some(BlendMode::Normal), true)]);
+                    pass.set_bind_group(0, &self.draw_bind_group, &[(u as u64 * self.uniform_stride) as u32]);
+                    pass.set_bind_group(1, &filtered, &[]);
+                    pass.set_bind_group(2, &targets.aux_bind_group, &[]);
+                    pass.draw(0..4, 0..1);
+                    continue;
+                }
                 // 効果で広がった余白は捨て、キャンバスと同じ範囲を書き戻す
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {

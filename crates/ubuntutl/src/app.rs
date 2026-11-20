@@ -1346,6 +1346,14 @@ impl UtlApp {
                             ui.close();
                         }
                     }
+                    ui.separator();
+                    ui.weak("音声(上のレイヤーの音にかける)");
+                    for def in utl_core::registry::effects(true) {
+                        if ui.button(def.name).clicked() {
+                            self.add_filter_object(def.name, self.frame, None);
+                            ui.close();
+                        }
+                    }
                 });
                 for kind in ObjectKind::CREATABLE {
                     if ui.button(kind.label()).clicked() {

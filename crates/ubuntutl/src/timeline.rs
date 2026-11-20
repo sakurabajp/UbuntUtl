@@ -116,6 +116,8 @@ fn kind_color(kind: ObjectKind) -> Color32 {
         ObjectKind::SceneAudio => Color32::from_rgb(60, 140, 110),
         ObjectKind::FilterObject => Color32::from_rgb(120, 120, 160),
         ObjectKind::SceneChange => Color32::from_rgb(160, 100, 140),
+        ObjectKind::TimeControl => Color32::from_rgb(170, 130, 60),
+        ObjectKind::PrevObject | ObjectKind::PartialFilter => Color32::from_rgb(120, 120, 160),
         ObjectKind::Other => Color32::from_rgb(110, 110, 110),
     }
 }
@@ -579,6 +581,9 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
             ObjectKind::Scene,
             ObjectKind::SceneAudio,
             ObjectKind::SceneChange,
+            ObjectKind::TimeControl,
+            ObjectKind::PartialFilter,
+            ObjectKind::PrevObject,
             ObjectKind::GroupControl,
             ObjectKind::Camera,
         ] {
@@ -589,7 +594,7 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
             }
         }
         ui.menu_button("フィルタオブジェクト", |ui| {
-            for def in utl_core::registry::effects(false) {
+            for def in utl_core::registry::effects(false).chain(utl_core::registry::effects(true)) {
                 if ui.button(def.name).clicked() {
                     let (f, l) = at.unwrap_or((app.frame, 0));
                     app.add_filter_object(def.name, f, Some(l));

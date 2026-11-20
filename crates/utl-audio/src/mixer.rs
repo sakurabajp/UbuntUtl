@@ -132,7 +132,7 @@ pub(crate) fn mix_with(
 ) {
     out.fill(0.0);
     let scene = project.current_view();
-    mix_scene(project, &scene, resolve, start_secs, out_rate, out, blocking, &mut vec![scene.index]);
+    mix_scene(project, &scene, resolve, start_secs, out_rate, out, blocking, &mut vec![scene.index], None);
     for s in out.iter_mut() {
         *s = s.clamp(-1.0, 1.0);
     }
@@ -161,13 +161,17 @@ fn mix_scene(
     out: &mut [f32],
     blocking: bool,
     stack: &mut Vec<u32>,
+    layer_limit: Option<u32>,
 ) {
     let frames = out.len() / 2;
     let dt = 1.0 / out_rate as f64;
     let end_secs = start_secs + frames as f64 * dt;
     let rate = project.settings.rate;
 
-    for o in scene.objects {
+    // 音声のフィルタオブジェクトは「それより上のレイヤーの音」にかかるので、レイヤー順に混ぜる
+    let mut objects: Vec<&TimelineObject> = scene.objects.iter().filter(|o| layer_limit.is_none_or(|l| o.layer < l)).collect();
+    objects.sort_by_key(|o| o.layer);
+    for o in objects {
         if !o.audio || scene.is_hidden(o.layer) {
             continue;
         }
@@ -244,7 +248,7 @@ fn mix_scene(
                     tmp.clear();
                     tmp.resize(n * 2, 0.0);
                     stack.push(index);
-                    mix_scene(project, &sub, resolve, sub_t, out_rate, &mut tmp, blocking, stack);
+                    mix_scene(project, &sub, resolve, sub_t, out_rate, &mut tmp, blocking, stack, None);
                     stack.pop();
                     for k in 0..n {
                         let lk = local + k as f64 * dt;
@@ -254,6 +258,35 @@ fn mix_scene(
                         out[(i + k) * 2 + 1] += tmp[k * 2 + 1] * gr * fade;
                     }
                     i += n;
+                }
+            }
+            ObjectKind::FilterObject => {
+                // 音声のフィルタオブジェクト: ここまでに混ぜた(上のレイヤーの)音に、この区間だけ効果をかける
+                let fx = AudioFx::of(o);
+                let (o_start, o_end) = (rate.frame_to_secs(o.start), rate.frame_to_secs(o.end + 1));
+                let i0 = (((o_start - start_secs) / dt).ceil().max(0.0) as usize).min(frames);
+                let i1 = (((o_end - start_secs) / dt).ceil().max(0.0) as usize).min(frames);
+                if i0 >= i1 {
+                    continue;
+                }
+                // ディレイ: 上のレイヤーの音を、遅らせた時刻でもう一度混ぜて重ねる
+                for &(delay, gain) in &fx.delays {
+                    let mut tmp = vec![0.0f32; out.len()];
+                    mix_scene(project, scene, resolve, start_secs - delay, out_rate, &mut tmp, blocking, stack, Some(o.layer));
+                    for i in i0..i1 {
+                        let local = start_secs + i as f64 * dt - o_start;
+                        if local >= delay {
+                            out[i * 2] += tmp[i * 2] * gain;
+                            out[i * 2 + 1] += tmp[i * 2 + 1] * gain;
+                        }
+                    }
+                }
+                if !fx.fades.is_empty() {
+                    for i in i0..i1 {
+                        let k = fx.fade(start_secs + i as f64 * dt - o_start, o_end - o_start);
+                        out[i * 2] *= k;
+                        out[i * 2 + 1] *= k;
+                    }
                 }
             }
             _ => {}
@@ -384,6 +417,37 @@ mod tests {
             o.add_effect(f);
         });
         assert!((at(&p, &lib, 1.25).0 - 0.125).abs() < 1e-3, "遅延より前は元の音だけ");
+        assert!((at(&p, &lib, 1.75).0 - (0.375 + 0.0625)).abs() < 1e-3, "{:?}", at(&p, &lib, 1.75));
+    }
+
+    #[test]
+    fn audio_filter_object() {
+        // レイヤー 0 の ramp(1〜3 秒)に、レイヤー 1 の音量フェードのフィルタオブジェクト(1〜2 秒、イン 0.5 秒)
+        let (mut p, lib) = setup(|_| {});
+        let mut f = Filter::new("音量フェード").unwrap();
+        f.set("イン", Value::Track(Track::fixed(0.5)));
+        f.set("アウト", Value::Track(Track::fixed(0.0)));
+        let fo = TimelineObject::new_filter_object(f, 1, 10, 19);
+        assert!(fo.audio && fo.kind() == ObjectKind::FilterObject);
+        p.add(fo);
+        // 1.25 秒: 素材 0.25 秒目(0.125)× フェード 0.5
+        assert!((at(&p, &lib, 1.25).0 - 0.0625).abs() < 1e-3, "{:?}", at(&p, &lib, 1.25));
+        // フィルタオブジェクトの外(2.5 秒)は元のまま
+        assert!((at(&p, &lib, 2.5).0 - 0.75).abs() < 1e-3);
+        // 上のレイヤーにだけかかる: フィルタより下(レイヤー 2)の音は弱まらない
+        let (mut q, lib) = setup(|o| o.layer = 2);
+        let mut f = Filter::new("音量フェード").unwrap();
+        f.set("イン", Value::Track(Track::fixed(0.5)));
+        q.add(TimelineObject::new_filter_object(f, 1, 10, 19));
+        assert!((at(&q, &lib, 1.25).0 - 0.125).abs() < 1e-3);
+
+        // ディレイのフィルタオブジェクト(500ms・50%)
+        let (mut p, lib) = setup(|_| {});
+        let mut d = Filter::new("音声ディレイ").unwrap();
+        d.set("遅延時間", Value::Track(Track::fixed(500.0)));
+        d.set("強さ", Value::Track(Track::fixed(50.0)));
+        p.add(TimelineObject::new_filter_object(d, 1, 10, 29));
+        // 1.75 秒: 元(0.375)+ 1.25 秒の音(0.125)× 0.5
         assert!((at(&p, &lib, 1.75).0 - (0.375 + 0.0625)).abs() < 1e-3, "{:?}", at(&p, &lib, 1.75));
     }
 

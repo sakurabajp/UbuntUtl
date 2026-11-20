@@ -455,7 +455,13 @@ pub(crate) fn build(
     let (pw, ph) = (f64::from(scene.width.max(1)), f64::from(scene.height.max(1)));
 
     let limit = nest.layer_limit;
-    for v in visible_objects_in(scene, frame).into_iter().filter(|v| limit.is_none_or(|l| v.object.layer < l)) {
+    let visible: Vec<VisibleObject> = visible_objects_in(scene, frame).into_iter().filter(|v| limit.is_none_or(|l| v.object.layer < l)).collect();
+    // 直前オブジェクト: その効果を 1 つ上のレイヤーのオブジェクトに足す
+    let mut prev_fx: std::collections::HashMap<u32, Vec<Effect>> = std::collections::HashMap::new();
+    for v in visible.iter().filter(|v| v.object.kind() == ObjectKind::PrevObject && v.object.layer > 0) {
+        prev_fx.entry(v.object.layer - 1).or_default().extend(effects_of(v));
+    }
+    for v in visible {
         // 同じシーンが複数のシーンオブジェクトから使われても、テクスチャ・デコーダが混ざらないようにする
         let slot = if nest.salt == 0 { v.object.id.0 } else { hash_of((nest.salt, v.object.id.0)) };
         // フィルタオブジェクト: ここまでに描いたキャンバス全体に効果をかける(効果の大きさはキャンバスの縮小率に合わせる)
@@ -465,6 +471,36 @@ pub(crate) fn build(
                 items.push(DrawItem::canvas_filter(slot, effects));
                 layers.push(v.object.layer);
             }
+            continue;
+        }
+        // 部分フィルタ: 形(円・四角)の中だけ(反転なら外だけ)、ここまでのキャンバスに効果をかける
+        if v.object.kind() == ObjectKind::PartialFilter {
+            let effects: Vec<Effect> = effects_of(&v).into_iter().map(|e| e.scaled(ps)).collect();
+            if !effects.is_empty() {
+                let shape = if num(&v, "type", 0.0) as i64 == 1 { 2 } else { 1 };
+                let region = hash_of((slot, "region"));
+                let style = ShapeStyle { kind: shape, size: 512.0, aspect: 0.0, line_width: 4000.0, color: Color::WHITE };
+                comp.upload(region, shape as u64, |_| render_shape(&style));
+                let size = num(&v, "サイズ", 200.0).max(1.0);
+                let a = (num(&v, "縦横比", 0.0) / 100.0).clamp(-1.0, 1.0);
+                let (w, h) = (size * (1.0 - a.max(0.0)), size * (1.0 + a.min(0.0)));
+                let matrix = utl_core::Camera::default().clip(pw, ph)
+                    * Mat4::translate(num(&v, "X", 0.0), num(&v, "Y", 0.0), 0.0)
+                    * Mat4::rot_z(num(&v, "回転", 0.0))
+                    * Mat4::scale(w, h, 1.0)
+                    * Mat4::translate(-0.5, -0.5, 0.0);
+                let m = items.len();
+                items.push(item_at(region, matrix, 1.0, None, true));
+                layers.push(v.object.layer);
+                let mut item = DrawItem::canvas_filter(slot, effects);
+                item.mask = Some(m);
+                item.uniform.clip = if flag(&v, "マスクの反転") { 2.0 } else { 1.0 };
+                items.push(item);
+                layers.push(v.object.layer);
+            }
+            continue;
+        }
+        if v.object.kind() == ObjectKind::PrevObject {
             continue;
         }
         let mut background = false;
@@ -595,6 +631,9 @@ pub(crate) fn build(
             | ObjectKind::GroupControl
             | ObjectKind::Camera
             | ObjectKind::FilterObject
+            | ObjectKind::TimeControl
+            | ObjectKind::PrevObject
+            | ObjectKind::PartialFilter
             | ObjectKind::Other => continue,
         };
         if !ready {
@@ -605,8 +644,15 @@ pub(crate) fn build(
         // フィルタ効果(背景には適用しない)
         // 縮小されたテクスチャでは、ピクセル単位の効果の大きさも同じ比率で縮める
         let k = tex.scale;
-        let effects: Vec<Effect> =
-            if background { Vec::new() } else { effects_of(&v).into_iter().map(|e| e.scaled(1.0 / k)).collect() };
+        let effects: Vec<Effect> = if background {
+            Vec::new()
+        } else {
+            let mut all = effects_of(&v);
+            if let Some(extra) = prev_fx.get(&v.object.layer) {
+                all.extend(extra.iter().cloned());
+            }
+            all.into_iter().map(|e| e.scaled(1.0 / k)).collect()
+        };
         let (img_w, img_h, pivot, premul) = if effects.is_empty() {
             (tex.width as f32 * k, tex.height as f32 * k, [tex.pivot[0] * k, tex.pivot[1] * k], false)
         } else {

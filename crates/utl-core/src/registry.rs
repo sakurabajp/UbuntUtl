@@ -134,6 +134,12 @@ pub const CAMERA_CONTROL: &str = "カメラ制御";
 pub const SCENE: &str = "シーン";
 pub const SCENE_AUDIO: &str = "シーン(音声)";
 pub const SCENE_CHANGE: &str = "シーンチェンジ";
+pub const TIME_CONTROL: &str = "時間制御";
+pub const PREV_OBJECT: &str = "直前オブジェクト";
+pub const PARTIAL_FILTER: &str = "部分フィルタ";
+
+/// 部分フィルタの形
+pub const PARTIAL_SHAPES: [&str; 2] = ["円", "四角形"];
 
 /// テキストの揃え位置(`align` の値の順。AviUtl の表記)。9 以降は縦書き
 pub const TEXT_ALIGNS: [&str; 18] = [
@@ -173,6 +179,7 @@ pub fn choices(filter: &str, key: &str) -> Option<&'static [&'static str]> {
         (TEXT, "type") => &TEXT_DECORATIONS,
         (SHAPE, "type") => &SHAPE_TYPES,
         (SCENE_CHANGE, "type") => &SCENE_CHANGE_TYPES,
+        (PARTIAL_FILTER, "type") => &PARTIAL_SHAPES,
         ("グラデーション", "type") => &GRADIENT_SHAPES,
         _ => return None,
     })
@@ -300,6 +307,34 @@ static FILTERS: &[FilterDef] = &[
         role: FilterRole::Source,
         audio: false,
         params: &[int("type", 0, 8, "0"), flag("反転", "0")],
+    },
+    // 注: 時間制御・直前オブジェクト・部分フィルタのパラメータ名は AviUtl の記憶に基づく(未検証)
+    FilterDef {
+        name: TIME_CONTROL,
+        role: FilterRole::Source,
+        audio: false,
+        params: &[
+            // 下のレイヤーを、この値のフレーム(この制御の先頭を 1 とする)で描く
+            tr("位置", 1, -99_999.0, 99_999.0, "1.0"),
+            tr("繰り返し", 0, 1.0, 1000.0, "1"),
+            tr("コマ落ち", 0, 1.0, 1000.0, "1"),
+            int("対象レイヤー数", 0, 100, "0"),
+        ],
+    },
+    FilterDef { name: PREV_OBJECT, role: FilterRole::Source, audio: false, params: &[] },
+    FilterDef {
+        name: PARTIAL_FILTER,
+        role: FilterRole::Source,
+        audio: false,
+        params: &[
+            tr("X", 1, -99_999.0, 99_999.0, "0.0"),
+            tr("Y", 1, -99_999.0, 99_999.0, "0.0"),
+            tr("回転", 2, -3600.0, 3600.0, "0.00"),
+            tr("サイズ", 0, 0.0, 4000.0, "200"),
+            tr("縦横比", 1, -100.0, 100.0, "0.0"),
+            int("type", 0, 1, "0"),
+            flag("マスクの反転", "0"),
+        ],
     },
     // ---- オブジェクト本体(音声) ----
     FilterDef {

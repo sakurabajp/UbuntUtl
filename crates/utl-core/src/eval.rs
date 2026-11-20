@@ -107,6 +107,29 @@ pub fn transform_at(obj: &TimelineObject, frame: Frame) -> Transform {
     t
 }
 
+/// 時間制御 `tc` が、オブジェクト `o` に効くか(下のレイヤーで、対象レイヤー数の範囲。0 なら下の全て)
+fn time_control_targets(tc: &TimelineObject, o: &TimelineObject) -> bool {
+    let count = tc.source().and_then(|s| s.get("対象レイヤー数")).and_then(crate::Value::as_f64).unwrap_or(0.0) as u32;
+    tc.layer < o.layer && (count == 0 || o.layer <= tc.layer + count)
+}
+
+/// 時間制御 `tc` の下のレイヤーを描くフレーム。「位置」はこの制御の先頭を 1 とするフレーム番号。
+/// 繰り返しは「位置」の動きを制御の長さの中で何回くり返すか、コマ落ちは何フレームごとに絵を変えるか
+pub fn time_control_frame(tc: &TimelineObject, frame: Frame) -> Frame {
+    let Some(src) = tc.source() else { return frame };
+    let n = |key: &str, d: f64, at: f64| tc.number(src, key, at).unwrap_or(d);
+    let len = (tc.end - tc.start + 1) as f64;
+    let elapsed = (frame.saturating_sub(tc.start)) as f64;
+    let repeat = n("繰り返し", 1.0, frame as f64).max(1.0).round();
+    let at = tc.start as f64 + (elapsed * repeat) % len;
+    let mut pos = n("位置", elapsed + 1.0, at);
+    let drop = n("コマ落ち", 1.0, frame as f64).max(1.0).round();
+    if drop > 1.0 {
+        pos = ((pos - 1.0) / drop).floor() * drop + 1.0;
+    }
+    (tc.start as f64 + pos - 1.0).round().max(0.0) as Frame
+}
+
 /// グループ制御の座標変換(グループの座標 → 外側の座標)
 fn group_matrix(gc: &TimelineObject, frame: Frame) -> Mat4 {
     let Some(src) = gc.source() else { return Mat4::IDENTITY };
@@ -229,12 +252,22 @@ pub fn visible_objects_in<'a>(scene: &SceneView<'a>, frame: Frame) -> Vec<Visibl
     let active = |o: &&TimelineObject| o.contains(frame) && !scene.is_hidden(o.layer);
     let controls: Vec<&TimelineObject> =
         scene.objects.iter().filter(active).filter(|o| o.kind() == ObjectKind::GroupControl).collect();
+    let time_controls: Vec<&TimelineObject> =
+        scene.objects.iter().filter(active).filter(|o| o.kind() == ObjectKind::TimeControl).collect();
     let mut v: Vec<_> = scene
         .objects
         .iter()
-        .filter(active)
-        .filter(|o| !o.audio && !o.kind().is_control())
-        .map(|o| {
+        .filter(|o| !o.audio && !o.kind().is_control() && !scene.is_hidden(o.layer))
+        .filter_map(|o| {
+            // 時間制御の下のレイヤーは、その時間制御が示すフレームで描く
+            let frame = time_controls
+                .iter()
+                .filter(|tc| time_control_targets(tc, o))
+                .max_by_key(|tc| tc.layer)
+                .map_or(frame, |tc| time_control_frame(tc, frame));
+            o.contains(frame).then_some((o, frame))
+        })
+        .map(|(o, frame)| {
             let mut own = transform_at(o, frame);
             let (vx, vy, vz) = vibration_offset(o, frame);
             own.x += vx;
@@ -358,6 +391,49 @@ mod tests {
         // 目標レイヤー 4(レイヤー 3 のオブジェクト)の位置 = 原点
         assert_eq!(cam.target, [0.0; 3]);
         assert!(v.iter().filter(|x| x.object.id != a).all(|x| x.camera == Camera::default()));
+    }
+
+    #[test]
+    fn time_control() {
+        let t = |v: f64| Value::Track(Track::fixed(v));
+        let mut p = Project::new(ProjectSettings::default());
+        // レイヤー 1: 0〜99 で X が 0 → 99 と動く図形。レイヤー 0: 20〜39 の時間制御
+        let mut shape = TimelineObject::new(ObjectKind::Shape, 1, 0, 99);
+        shape.filters.last_mut().unwrap().set("X", Value::Track(Track::new(0.0, 99.0, crate::Motion::Linear)));
+        let s = p.add(shape);
+        let tc = TimelineObject::new(ObjectKind::TimeControl, 0, 20, 39);
+        // 既定は「1 → 長さ」なので、そのままの速さ
+        assert_eq!(time_control_frame(&tc, 25), 25);
+        let tcid = p.add(tc);
+        let x_at = |p: &Project, f: Frame| visible_objects(p, f).iter().find(|v| v.object.id == s).map(|v| v.transform.x);
+        assert_eq!(x_at(&p, 25), Some(25.0));
+        // 位置を 5 に固定すると、制御の間は 24 フレーム目(20 + 5 - 1)で止まる
+        p.get_mut(tcid).unwrap().source_mut().unwrap().set("位置", t(5.0));
+        assert_eq!(x_at(&p, 30), Some(24.0));
+        assert_eq!(x_at(&p, 45), Some(45.0), "制御の外は元のまま");
+        // 逆再生: 位置 20 → 1
+        p.get_mut(tcid).unwrap().source_mut().unwrap().set("位置", Value::Track(Track::new(20.0, 1.0, crate::Motion::Linear)));
+        assert_eq!(x_at(&p, 20), Some(39.0));
+        assert_eq!(x_at(&p, 39), Some(20.0));
+        // 繰り返し 2 回: 1 → 20 を 10 フレームで 2 周
+        let src = p.get_mut(tcid).unwrap().source_mut().unwrap();
+        src.set("位置", Value::Track(Track::new(1.0, 20.0, crate::Motion::Linear)));
+        src.set("繰り返し", t(2.0));
+        assert_eq!(x_at(&p, 20), Some(20.0));
+        assert_eq!(x_at(&p, 30), Some(20.0), "2 周目の先頭");
+        // コマ落ち 4: 4 フレームごとに絵が変わる
+        let src = p.get_mut(tcid).unwrap().source_mut().unwrap();
+        src.set("繰り返し", t(1.0));
+        src.set("コマ落ち", t(4.0));
+        assert_eq!(x_at(&p, 22), Some(20.0));
+        assert_eq!(x_at(&p, 25), Some(24.0));
+        // 時間制御の外のフレームに対応する場合、範囲外のオブジェクトは描かない
+        let mut q = Project::new(ProjectSettings::default());
+        q.add(TimelineObject::new(ObjectKind::Shape, 1, 50, 60));
+        let mut tc = TimelineObject::new(ObjectKind::TimeControl, 0, 0, 9);
+        tc.source_mut().unwrap().set("位置", t(100.0));
+        q.add(tc);
+        assert!(visible_objects(&q, 5).is_empty());
     }
 
     #[test]

@@ -28,12 +28,18 @@ pub enum ObjectKind {
     FilterObject,
     /// シーンチェンジ: 上のレイヤーの、直前の絵から直後の絵へ切り替える
     SceneChange,
+    /// 時間制御: 下のレイヤーのオブジェクトを、別の時刻で描く(止める・逆再生・繰り返し)
+    TimeControl,
+    /// 直前オブジェクト: 1 つ上のレイヤーのオブジェクトにフィルタ効果を足す
+    PrevObject,
+    /// 部分フィルタ: 上のレイヤーまでの合成結果の、指定した形の中だけにフィルタ効果をかける
+    PartialFilter,
     /// 未対応のオブジェクト(読込データを保持するだけ)
     Other,
 }
 
 impl ObjectKind {
-    pub const CREATABLE: [ObjectKind; 10] = [
+    pub const CREATABLE: [ObjectKind; 13] = [
         ObjectKind::Text,
         ObjectKind::Shape,
         ObjectKind::Image,
@@ -42,6 +48,9 @@ impl ObjectKind {
         ObjectKind::Scene,
         ObjectKind::SceneAudio,
         ObjectKind::SceneChange,
+        ObjectKind::TimeControl,
+        ObjectKind::PartialFilter,
+        ObjectKind::PrevObject,
         ObjectKind::GroupControl,
         ObjectKind::Camera,
     ];
@@ -58,6 +67,9 @@ impl ObjectKind {
             ObjectKind::Scene => registry::SCENE,
             ObjectKind::SceneAudio => registry::SCENE_AUDIO,
             ObjectKind::SceneChange => registry::SCENE_CHANGE,
+            ObjectKind::TimeControl => registry::TIME_CONTROL,
+            ObjectKind::PrevObject => registry::PREV_OBJECT,
+            ObjectKind::PartialFilter => registry::PARTIAL_FILTER,
             ObjectKind::FilterObject | ObjectKind::Other => return None,
         })
     }
@@ -74,6 +86,9 @@ impl ObjectKind {
             registry::SCENE => ObjectKind::Scene,
             registry::SCENE_AUDIO => ObjectKind::SceneAudio,
             registry::SCENE_CHANGE => ObjectKind::SceneChange,
+            registry::TIME_CONTROL => ObjectKind::TimeControl,
+            registry::PREV_OBJECT => ObjectKind::PrevObject,
+            registry::PARTIAL_FILTER => ObjectKind::PartialFilter,
             _ => ObjectKind::Other,
         }
     }
@@ -91,12 +106,17 @@ impl ObjectKind {
 
     /// 自身は描画せず、他のオブジェクトの写り方を変える制御オブジェクト
     pub fn is_control(self) -> bool {
-        matches!(self, ObjectKind::GroupControl | ObjectKind::Camera)
+        matches!(self, ObjectKind::GroupControl | ObjectKind::Camera | ObjectKind::TimeControl)
     }
 
     /// 自身の画像を持たない(標準描画を持たない)オブジェクト
     pub fn has_no_draw(self) -> bool {
-        self.is_control() || self == ObjectKind::SceneChange
+        self.is_control() || matches!(self, ObjectKind::SceneChange | ObjectKind::PrevObject | ObjectKind::PartialFilter)
+    }
+
+    /// 本体の後ろにフィルタ効果を足して使うオブジェクト(自身の画像は無い)
+    pub fn carries_effects(self) -> bool {
+        matches!(self, ObjectKind::FilterObject | ObjectKind::PrevObject | ObjectKind::PartialFilter)
     }
 
     pub fn uses_file(self) -> bool {
@@ -143,6 +163,13 @@ impl TimelineObject {
             let output = if kind.is_audio() { registry::STANDARD_PLAY } else { registry::STANDARD_DRAW };
             filters.push(Filter::new(output).expect("組み込みフィルタ"));
         }
+        // 時間制御は、そのままの速さで進む値(1 → 長さ)から始める
+        if kind == ObjectKind::TimeControl
+            && let Some(f) = filters.first_mut()
+        {
+            let len = (end.max(start) - start + 1) as f64;
+            f.set("位置", Value::Track(Track::new(1.0, len, Motion::Linear)));
+        }
         Self {
             id: ObjectId(0),
             layer,
@@ -163,9 +190,7 @@ impl TimelineObject {
         let Some(first) = self.filters.first() else { return ObjectKind::Other };
         match ObjectKind::from_filter_name(&first.name) {
             // 先頭がフィルタ効果なら(本体が無い)フィルタオブジェクト
-            ObjectKind::Other if !self.audio && first.def().is_some_and(|d| d.role == FilterRole::Effect && !d.audio) => {
-                ObjectKind::FilterObject
-            }
+            ObjectKind::Other if first.def().is_some_and(|d| d.role == FilterRole::Effect) => ObjectKind::FilterObject,
             k => k,
         }
     }
@@ -173,6 +198,8 @@ impl TimelineObject {
     /// フィルタ効果 `effect` 1 つだけのフィルタオブジェクト
     pub fn new_filter_object(effect: Filter, layer: u32, start: Frame, end: Frame) -> Self {
         let mut o = Self::new(ObjectKind::Other, layer, start, end);
+        // 音声のフィルタ効果なら、音声のフィルタオブジェクト(上のレイヤーの音声にかかる)
+        o.audio = effect.def().is_some_and(|d| d.audio);
         o.filters = vec![effect];
         o
     }

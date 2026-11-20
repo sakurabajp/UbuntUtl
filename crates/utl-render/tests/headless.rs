@@ -716,3 +716,54 @@ fn at_y(comp: &mut Compositor, media: &FrameServer, p: &Project, f: u64, x: u32,
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     px(&comp.read_output(), x, y)
 }
+
+/// 直前オブジェクト(1 つ上のレイヤーにだけ効果を足す)と、部分フィルタ(形の中だけ効果)
+#[test]
+fn prev_object_and_partial_filter() {
+    let _gpu = serial();
+    let mut p = Project::new(ProjectSettings { width: 160, height: 160, ..Default::default() });
+    let square = |p: &mut Project, layer: u32, x: f64, color: &str| {
+        let mut o = TimelineObject::new(ObjectKind::Shape, layer, 0, 9);
+        let src = o.source_mut().unwrap();
+        src.set("type", Value::Int(2));
+        src.set("サイズ", track(40.0));
+        src.set("color", Value::Color(Color::parse_hex(color).unwrap()));
+        o.filters.last_mut().unwrap().set("X", track(x));
+        p.add(o);
+    };
+    // レイヤー 0: 左の白、レイヤー 1: 右の白、レイヤー 2: 直前オブジェクト(反転 = 輝度反転)
+    square(&mut p, 0, -40.0, "ffffff");
+    square(&mut p, 1, 40.0, "ffffff");
+    let mut prev = TimelineObject::new(ObjectKind::PrevObject, 2, 0, 9);
+    let mut inv = utl_core::Filter::new("反転").unwrap();
+    inv.set("輝度反転", Value::Bool(true));
+    prev.add_effect(inv);
+    p.add(prev);
+    let Some(img) = render_pixels(&p) else { return };
+    assert_eq!(px(&img, 40, 80), [255, 255, 255], "2 つ上のレイヤーには効かない");
+    assert!(px(&img, 120, 80)[0] < 10, "1 つ上のレイヤーは反転して黒に {:?}", px(&img, 120, 80));
+
+    // 部分フィルタ: 赤い背景の中央の円(直径 60)だけ単色化(青)。反転なら円の外だけ
+    for invert in [false, true] {
+        let mut q = Project::new(ProjectSettings { width: 160, height: 160, ..Default::default() });
+        let mut bg = TimelineObject::new(ObjectKind::Shape, 0, 0, 9);
+        bg.source_mut().unwrap().set("type", Value::Int(0));
+        bg.source_mut().unwrap().set("color", Value::Color(Color::parse_hex("ff0000").unwrap()));
+        q.add(bg);
+        let mut pf = TimelineObject::new(ObjectKind::PartialFilter, 1, 0, 9);
+        pf.source_mut().unwrap().set("サイズ", track(60.0));
+        pf.source_mut().unwrap().set("マスクの反転", Value::Bool(invert));
+        let mut mono = utl_core::Filter::new("単色化").unwrap();
+        mono.set("color", Value::Color(Color::parse_hex("0000ff").unwrap()));
+        mono.set("輝度を保持する", Value::Bool(false));
+        pf.add_effect(mono);
+        q.add(pf);
+        let img = render_pixels(&q).unwrap();
+        let (center, corner) = (px(&img, 80, 80), px(&img, 5, 5));
+        if invert {
+            assert!(center[0] > 240 && corner[2] > 240, "反転: {center:?} {corner:?}");
+        } else {
+            assert!(center[2] > 240 && center[0] < 10 && corner[0] > 240, "{center:?} {corner:?}");
+        }
+    }
+}
