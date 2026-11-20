@@ -319,64 +319,116 @@ impl Nest {
     }
 }
 
-/// 全画面に画像を描く行列(`offset` は画面の幅・高さに対するずれ、`zoom` は中央を基準にした拡大率)
-fn full_screen(offset: [f64; 2], zoom: f64) -> Mat4 {
+/// 画面の (x0, y0)〜(x1, y1)(画面の幅・高さに対する割合)に画像を描く行列
+fn screen_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Mat4 {
     Mat4([
-        [2.0 * zoom, 0.0, 0.0, -zoom + 2.0 * offset[0]],
-        [0.0, -2.0 * zoom, 0.0, zoom - 2.0 * offset[1]],
+        [2.0 * (x1 - x0), 0.0, 0.0, 2.0 * x0 - 1.0],
+        [0.0, -2.0 * (y1 - y0), 0.0, 1.0 - 2.0 * y0],
         [0.0, 0.0, 0.0, 0.5],
         [0.0, 0.0, 0.0, 1.0],
     ])
 }
 
-fn full_item(slot: u64, offset: [f64; 2], zoom: f64, opacity: f64) -> DrawItem {
-    let uniform = DrawUniform { matrix: full_screen(offset, zoom).to_gpu(), opacity: opacity as f32, clip: 0.0, mode: 0.0, opaque: 0.0 };
-    DrawItem { slot, blend: Blend::Fixed(crate::BlendMode::Normal), mask: None, premul: false, uniform, canvas_effects: Vec::new() }
+/// 全画面に画像を描く行列(`offset` は画面の幅・高さに対するずれ、`zoom` は中央を基準にした拡大率)
+fn full_screen(offset: [f64; 2], zoom: f64) -> Mat4 {
+    let (x0, y0) = (0.5 - zoom / 2.0 + offset[0], 0.5 - zoom / 2.0 + offset[1]);
+    screen_rect(x0, y0, x0 + zoom, y0 + zoom)
 }
 
-/// シーンチェンジの描画項目(前の絵 `a`・後の絵 `b`。無い側は None)
-fn transition_items(kind: usize, reverse: bool, t: f64, a: Option<u64>, b: Option<u64>) -> Vec<DrawItem> {
+fn item_at(slot: u64, matrix: Mat4, opacity: f64, mask: Option<usize>, mask_only: bool) -> DrawItem {
+    let clip = if mask.is_some() { 1.0 } else { 0.0 };
+    let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: opacity as f32, clip, mode: 0.0, opaque: 0.0 };
+    DrawItem { slot, blend: Blend::Fixed(crate::BlendMode::Normal), mask, premul: false, uniform, canvas_effects: Vec::new(), mask_only }
+}
+
+/// シーンチェンジの描画項目(前の絵 `a`・後の絵 `b`。無い側は None)。
+/// ワイプは、マスク用の白い図形(描かない項目)で後の絵を切り抜く。`size` は画面の大きさ(px)
+#[allow(clippy::too_many_arguments)]
+fn transition_items(comp: &mut Compositor, slot: u64, kind: usize, reverse: bool, t: f64, a: Option<u64>, b: Option<u64>, size: (f64, f64)) -> Vec<DrawItem> {
     let mut v = Vec::new();
-    let mut push = |slot: Option<u64>, offset: [f64; 2], zoom: f64, opacity: f64| {
+    let push = |v: &mut Vec<DrawItem>, slot: Option<u64>, offset: [f64; 2], zoom: f64, opacity: f64| {
         if let Some(s) = slot
             && opacity > 0.0
             && zoom > 0.0
         {
-            v.push(full_item(s, offset, zoom, opacity));
+            v.push(item_at(s, full_screen(offset, zoom), opacity, None, false));
         }
     };
     let dir = if reverse { -1.0 } else { 1.0 };
+    // ワイプ: (下に描く絵, 切り抜いて上に描く絵, 見せる範囲の割合)
+    let (under, over, k) = if reverse { (b, a, 1.0 - t) } else { (a, b, t) };
     match kind {
         // フェードアウトイン: 前半で前の絵が消え、後半で後の絵が現れる
         1 => {
             if t < 0.5 {
-                push(a, [0.0; 2], 1.0, 1.0 - 2.0 * t);
+                push(&mut v, a, [0.0; 2], 1.0, 1.0 - 2.0 * t);
             } else {
-                push(b, [0.0; 2], 1.0, 2.0 * t - 1.0);
+                push(&mut v, b, [0.0; 2], 1.0, 2.0 * t - 1.0);
             }
         }
         // スライド: 前の絵が押し出され、後の絵が入ってくる(反転で逆向き)
         2 => {
-            push(a, [-t * dir, 0.0], 1.0, 1.0);
-            push(b, [(1.0 - t) * dir, 0.0], 1.0, 1.0);
+            push(&mut v, a, [-t * dir, 0.0], 1.0, 1.0);
+            push(&mut v, b, [(1.0 - t) * dir, 0.0], 1.0, 1.0);
         }
         3 => {
-            push(a, [0.0, -t * dir], 1.0, 1.0);
-            push(b, [0.0, (1.0 - t) * dir], 1.0, 1.0);
+            push(&mut v, a, [0.0, -t * dir], 1.0, 1.0);
+            push(&mut v, b, [0.0, (1.0 - t) * dir], 1.0, 1.0);
         }
         // ズーム: 後の絵が中央から広がる(反転で、前の絵が中央へ縮む)
         4 if reverse => {
-            push(b, [0.0; 2], 1.0, 1.0);
-            push(a, [0.0; 2], 1.0 - t, 1.0);
+            push(&mut v, b, [0.0; 2], 1.0, 1.0);
+            push(&mut v, a, [0.0; 2], 1.0 - t, 1.0);
         }
         4 => {
-            push(a, [0.0; 2], 1.0, 1.0);
-            push(b, [0.0; 2], t, 1.0);
+            push(&mut v, a, [0.0; 2], 1.0, 1.0);
+            push(&mut v, b, [0.0; 2], t, 1.0);
+        }
+        // ワイプ: 見せる範囲の形のマスク(白)で、上の絵を切り抜く
+        5..=8 => {
+            push(&mut v, under, [0.0; 2], 1.0, 1.0);
+            let Some(over) = over else { return v };
+            let white = hash_of((slot, "mask-white"));
+            let (mask_slot, matrix) = match kind {
+                // 左から(反転時は右から消える)
+                5 => {
+                    comp.upload(white, 1, |_| Some(RasterImage::solid(Color::WHITE)));
+                    (white, screen_rect(0.0, 0.0, k, 1.0))
+                }
+                6 => {
+                    comp.upload(white, 1, |_| Some(RasterImage::solid(Color::WHITE)));
+                    (white, screen_rect(0.0, 0.0, 1.0, k))
+                }
+                // 円: 中央から広がる円(画面の対角線まで)
+                7 => {
+                    let circle = hash_of((slot, "mask-circle"));
+                    let style = ShapeStyle { kind: 1, size: 512.0, aspect: 0.0, line_width: 4000.0, color: Color::WHITE };
+                    comp.upload(circle, 2, |_| render_shape(&style));
+                    let d = k * (size.0 * size.0 + size.1 * size.1).sqrt();
+                    let (rw, rh) = (d / size.0 / 2.0, d / size.1 / 2.0);
+                    (circle, screen_rect(0.5 - rw, 0.5 - rh, 0.5 + rw, 0.5 + rh))
+                }
+                // ブラインド: 横縞 10 本が上から太っていく
+                _ => {
+                    let stripes = hash_of((slot, "mask-blind"));
+                    let step = (k * 64.0).round() as u32;
+                    comp.upload(stripes, u64::from(step) + 10, |_| {
+                        let rgba = (0..640u32).flat_map(|y| if y % 64 < step { [255, 255, 255, 255] } else { [255, 255, 255, 0] }).collect();
+                        Some(RasterImage { width: 1, height: 640, rgba, pivot: [0.5, 320.0] })
+                    });
+                    (stripes, screen_rect(0.0, 0.0, 1.0, 1.0))
+                }
+            };
+            if k > 0.0 {
+                let m = v.len();
+                v.push(item_at(mask_slot, matrix, 1.0, None, true));
+                v.push(item_at(over, full_screen([0.0; 2], 1.0), 1.0, Some(m), false));
+            }
         }
         // クロスフェード
         _ => {
-            push(a, [0.0; 2], 1.0, 1.0);
-            push(b, [0.0; 2], 1.0, t);
+            push(&mut v, a, [0.0; 2], 1.0, 1.0);
+            push(&mut v, b, [0.0; 2], 1.0, t);
         }
     }
     v
@@ -532,7 +584,7 @@ pub(crate) fn build(
                 items.clear();
                 layers.clear();
                 let kind = num(&v, "type", 0.0).max(0.0) as usize;
-                for item in transition_items(kind, flag(&v, "反転"), t, a, b) {
+                for item in transition_items(comp, slot, kind, flag(&v, "反転"), t, a, b, (pw, ph)) {
                     items.push(item);
                     layers.push(v.object.layer);
                 }
@@ -606,7 +658,7 @@ pub(crate) fn build(
         let opacity = t.opacity * fade_factor(&v, project.settings.rate.fps());
         let opaque = if !premul && comp.textures.get(&slot).is_some_and(|t| t.opaque) { 1.0 } else { 0.0 };
         let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: opacity as f32, clip, mode, opaque };
-        items.push(DrawItem { slot, blend, mask, premul, uniform, canvas_effects: Vec::new() });
+        items.push(DrawItem { slot, blend, mask, premul, uniform, canvas_effects: Vec::new(), mask_only: false });
         layers.push(v.object.layer);
     }
     report.errors.dedup();

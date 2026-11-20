@@ -179,7 +179,17 @@ pub fn choices(filter: &str, key: &str) -> Option<&'static [&'static str]> {
 }
 
 /// シーンチェンジの種類(`type` の値の順)
-pub const SCENE_CHANGE_TYPES: [&str; 5] = ["クロスフェード", "フェードアウトイン", "スライド(左へ)", "スライド(上へ)", "ズーム"];
+pub const SCENE_CHANGE_TYPES: [&str; 9] = [
+    "クロスフェード",
+    "フェードアウトイン",
+    "スライド(左へ)",
+    "スライド(上へ)",
+    "ズーム",
+    "ワイプ(左から)",
+    "ワイプ(上から)",
+    "ワイプ(円)",
+    "ブラインド",
+];
 
 static FILTERS: &[FilterDef] = &[
     // ---- オブジェクト本体(映像) ----
@@ -289,7 +299,7 @@ static FILTERS: &[FilterDef] = &[
         name: SCENE_CHANGE,
         role: FilterRole::Source,
         audio: false,
-        params: &[int("type", 0, 4, "0"), flag("反転", "0")],
+        params: &[int("type", 0, 8, "0"), flag("反転", "0")],
     },
     // ---- オブジェクト本体(音声) ----
     FilterDef {

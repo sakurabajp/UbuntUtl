@@ -146,12 +146,14 @@ struct DrawItem {
     uniform: DrawUniform,
     /// 空でなければフィルタオブジェクト: 画像は描かず、ここまでのキャンバスにこの効果をかける
     canvas_effects: Vec<Effect>,
+    /// マスクとしてだけ使い、それ自体は描かない(シーンチェンジのワイプ)
+    mask_only: bool,
 }
 
 impl DrawItem {
     fn canvas_filter(slot: u64, effects: Vec<Effect>) -> Self {
         let uniform = DrawUniform { matrix: [[0.0; 4]; 4], opacity: 0.0, clip: 0.0, mode: 0.0, opaque: 0.0 };
-        Self { slot, blend: Blend::Fixed(BlendMode::Normal), mask: None, premul: false, uniform, canvas_effects: effects }
+        Self { slot, blend: Blend::Fixed(BlendMode::Normal), mask: None, premul: false, uniform, canvas_effects: effects, mask_only: false }
     }
 }
 
@@ -805,6 +807,9 @@ impl Compositor {
                     extent,
                 );
                 pass = begin(&mut encoder, &canvas_view, wgpu::LoadOp::Load, "utl-composite");
+                continue;
+            }
+            if item.mask_only {
                 continue;
             }
             let Some(bind_group) = source(item) else { continue };

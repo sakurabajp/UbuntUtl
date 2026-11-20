@@ -686,6 +686,29 @@ fn scene_change() {
     assert!(l[0] > 200 && l[2] < 10 && r[2] > 200 && r[0] < 10, "{l:?} {r:?}");
     // 下のレイヤー(中央の白い四角)は切り替えの影響を受けない
     assert_eq!(at_y(&mut comp, &media, &make(0), 14, 80, 80), [255, 255, 255]);
+
+    // ワイプ(左から): 途中では、左が後の絵(青)、右が前の絵(赤)。マスク自体は描かれない
+    let p = make(5);
+    let (l, r) = (at_y(&mut comp, &media, &p, 14, 10, 40), at_y(&mut comp, &media, &p, 14, 150, 40));
+    assert!(l[2] > 200 && l[0] < 10 && r[0] > 200 && r[2] < 10, "{l:?} {r:?}");
+    // ワイプ(上から)
+    let p = make(6);
+    let (top, bottom) = (at_y(&mut comp, &media, &p, 14, 40, 5), at_y(&mut comp, &media, &p, 14, 40, 155));
+    assert!(top[2] > 200 && bottom[0] > 200, "{top:?} {bottom:?}");
+    // ワイプ(円): 中心付近は後の絵、角は前の絵
+    let p = make(7);
+    let (c, corner) = (at_y(&mut comp, &media, &p, 14, 60, 60), at_y(&mut comp, &media, &p, 14, 2, 2));
+    assert!(c[2] > 200 && corner[0] > 200, "{c:?} {corner:?}");
+    // ブラインド: 同じ縞の中で、上の部分は後の絵、下の部分は前の絵
+    let p = make(8);
+    let (stripe_top, stripe_bottom) = (at_y(&mut comp, &media, &p, 14, 40, 1), at_y(&mut comp, &media, &p, 14, 40, 15));
+    assert!(stripe_top[2] > 200 && stripe_bottom[0] > 200, "{stripe_top:?} {stripe_bottom:?}");
+    // 反転したワイプ(左から): 前の絵が左に縮み、右から後の絵が見える
+    let mut p = make(5);
+    let sc = p.objects().iter().find(|o| o.kind() == ObjectKind::SceneChange).unwrap().id;
+    p.get_mut(sc).unwrap().source_mut().unwrap().set("反転", Value::Bool(true));
+    let (l, r) = (at_y(&mut comp, &media, &p, 14, 10, 40), at_y(&mut comp, &media, &p, 14, 150, 40));
+    assert!(l[0] > 200 && r[2] > 200, "{l:?} {r:?}");
 }
 
 fn at_y(comp: &mut Compositor, media: &FrameServer, p: &Project, f: u64, x: u32, y: u32) -> [u8; 3] {
