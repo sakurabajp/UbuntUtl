@@ -48,6 +48,9 @@ impl PreviewQuality {
 pub struct Settings {
     pub path_map: PathMap,
     pub export_crf: u8,
+    /// ビットレートで指定するか、その値(kbps)
+    pub export_use_bitrate: bool,
+    pub export_bitrate: u32,
     pub export_preset: String,
     pub export_audio: bool,
     pub export_encoder: utl_media::VideoEncoder,
@@ -78,6 +81,8 @@ impl Default for Settings {
         Self {
             path_map: PathMap::default(),
             export_crf: 20,
+            export_use_bitrate: false,
+            export_bitrate: 8000,
             export_preset: "medium".into(),
             export_audio: true,
             export_encoder: utl_media::VideoEncoder::X264,
@@ -162,6 +167,8 @@ impl Settings {
 
         let mut ex = Section::new("export");
         ex.push("crf", self.export_crf.to_string());
+        ex.push("use_bitrate", if self.export_use_bitrate { "1" } else { "0" });
+        ex.push("bitrate", self.export_bitrate.to_string());
         ex.push("preset", self.export_preset.clone());
         ex.push("audio", if self.export_audio { "1" } else { "0" });
         ex.push("encoder", self.export_encoder.key());
@@ -201,6 +208,8 @@ impl Settings {
         }
         if let Some(ex) = doc.section("export") {
             s.export_crf = ex.get("crf").and_then(|v| v.trim().parse().ok()).unwrap_or(s.export_crf).min(51);
+            s.export_use_bitrate = ex.get("use_bitrate").is_some_and(|v| v.trim() == "1");
+            s.export_bitrate = ex.get("bitrate").and_then(|v| v.trim().parse().ok()).unwrap_or(s.export_bitrate).clamp(100, 200_000);
             if let Some(p) = ex.get("preset").filter(|p| !p.trim().is_empty()) {
                 s.export_preset = p.trim().to_string();
             }
@@ -237,6 +246,8 @@ mod tests {
         s.path_map.rules.push(PathRule { linux: "/home/a/動画".into(), windows: "D:\\videos=1".into() });
         s.path_map.wine_fallback = false;
         s.export_crf = 18;
+        s.export_use_bitrate = true;
+        s.export_bitrate = 4500;
         s.export_preset = "slow".into();
         s.export_audio = false;
         s.export_encoder = utl_media::VideoEncoder::Vaapi;

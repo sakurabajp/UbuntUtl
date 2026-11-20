@@ -344,3 +344,59 @@ fn wav_and_transparent_still() {
         assert_eq!(b[((32 * 64 + 32) * 4 + 3) as usize], 255);
     }
 }
+
+/// アニメーション GIF(透過あり・なし)と、ビットレート指定
+#[test]
+fn gif_and_bitrate() {
+    let _gpu = serial();
+    let Ok((device, queue)) = headless_gpu() else { return };
+    // 0〜14 赤、15〜29 青の四角(背景なし)
+    let mut p = Project::new(ProjectSettings { width: 64, height: 48, rate: FrameRate::new(30, 1), ..Default::default() });
+    for (start, color) in [(0u64, "ff0000"), (15, "0000ff")] {
+        let mut o = TimelineObject::new(ObjectKind::Shape, 0, start, start + 14);
+        o.source_mut().unwrap().set("type", Value::Int(2));
+        o.source_mut().unwrap().set("サイズ", Value::Track(Track::fixed(24.0)));
+        o.source_mut().unwrap().set("color", Value::Color(Color::parse_hex(color).unwrap()));
+        p.add(o);
+    }
+    let backend = utl_media::default_backend();
+    for transparent in [false, true] {
+        let out = tmp(&format!("anim_{transparent}.gif"));
+        let mut opts = ExportOptions::whole(&p);
+        opts.transparent = transparent;
+        let report = export(device.clone(), queue.clone(), &p, &out, &opts, &ExportProgress::default()).unwrap();
+        assert_eq!((report.frames, report.video_encoder.as_str()), (30, "gif"));
+        let info = backend.probe(&out).unwrap();
+        assert_eq!((info.width, info.height), (64, 48));
+        assert!((info.duration_secs.unwrap_or(0.0) - 1.0).abs() < 0.1, "{:?}", info.duration_secs);
+        let mut v = backend.open_video(&out).unwrap();
+        let a = v.frame_at(0.2).unwrap();
+        let b = v.frame_at(0.8).unwrap();
+        assert!(near(center_rgb(&a), [255, 0, 0], 8), "{:?}", center_rgb(&a));
+        assert!(near(center_rgb(&b), [0, 0, 255], 8), "{:?}", center_rgb(&b));
+        let corner_alpha = a.rgba[3];
+        assert_eq!(corner_alpha == 0, transparent, "corner alpha {corner_alpha}");
+    }
+
+    // ビットレート指定(素材が単純なので目標より小さくなるが、極端に大きくはならない)
+    let clip = tmp("bitrate_src.mp4");
+    if !ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=2", "-pix_fmt", "yuv420p"], &clip) {
+        return;
+    }
+    let mut q = Project::new(ProjectSettings { width: 320, height: 240, rate: FrameRate::new(30, 1), ..Default::default() });
+    let mut v = TimelineObject::new(ObjectKind::Video, 0, 0, 59);
+    v.source_mut().unwrap().set("file", Value::Path(clip.to_string_lossy().into_owned()));
+    q.add(v);
+    for format in [utl_media::OutputFormat::Mp4, utl_media::OutputFormat::WebmVp9] {
+        let out = tmp(&format!("bitrate.{}", format.extension()));
+        let mut opts = ExportOptions::whole(&q);
+        opts.audio = false;
+        opts.format = format;
+        opts.bitrate_kbps = Some(150);
+        export(device.clone(), queue.clone(), &q, &out, &opts, &ExportProgress::default()).unwrap();
+        let bytes = std::fs::metadata(&out).unwrap().len();
+        // 2 秒 × 150kbps ≈ 37KB
+        assert!(bytes < 80_000, "{format:?}: {bytes} bytes");
+        assert!(backend.open_video(&out).unwrap().frame_at(1.0).is_ok());
+    }
+}

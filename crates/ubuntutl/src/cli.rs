@@ -1,6 +1,6 @@
 //! コマンドラインからの書き出し(画面を開かない)。
 //!
-//! `ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--transparent] [--no-audio] [--range START-END]`
+//! `ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--bitrate KBPS] [--transparent] [--no-audio] [--range START-END]`
 //!   形式は出力先の拡張子で決まる(.mp4 / .mov = ProRes / .webm = VP9 / .png = 連番 PNG)
 //! `ubuntutl --still <project.utl|objects.exo> <out.png> [--frame N] [--transparent]`(N は 1 始まり。既定 1)
 
@@ -11,7 +11,7 @@ use std::time::Duration;
 use utl_export::{ExportOptions, ExportProgress};
 use utl_format::{exo, native, ExoOptions};
 
-const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--transparent] [--no-audio] [--range 開始-終了(1 始まり)]\n  出力先の拡張子で形式を選びます: .mp4 / .mov(ProRes)/ .webm(VP9)/ .png(連番)/ .wav(音声のみ)";
+const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--bitrate kbps] [--transparent] [--no-audio] [--range 開始-終了(1 始まり)]\n  出力先の拡張子で形式を選びます: .mp4 / .mov(ProRes)/ .webm(VP9)/ .gif / .png(連番)/ .wav(音声のみ)";
 
 fn load(path: &Path) -> Result<utl_core::Project, String> {
     let is_exo = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exo"));
@@ -65,6 +65,7 @@ fn export(args: &[String]) -> Result<(), String> {
     let (mut crf, mut preset, mut audio, mut range) = (20u8, "medium".to_string(), true, None);
     let mut encoder = utl_media::VideoEncoder::X264;
     let mut transparent = false;
+    let mut bitrate = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -73,6 +74,7 @@ fn export(args: &[String]) -> Result<(), String> {
             "--encoder" => encoder = it.next().and_then(|v| utl_media::VideoEncoder::parse(v)).ok_or(USAGE)?,
             "--no-audio" => audio = false,
             "--transparent" => transparent = true,
+            "--bitrate" => bitrate = Some(it.next().and_then(|v| v.parse::<u32>().ok()).filter(|b| *b > 0).ok_or(USAGE)?),
             "--range" => {
                 let v = it.next().ok_or(USAGE)?;
                 let (s, e) = v.split_once('-').ok_or(USAGE)?;
@@ -95,10 +97,11 @@ fn export(args: &[String]) -> Result<(), String> {
     opts.audio = audio;
     opts.encoder = encoder;
     opts.transparent = transparent;
+    opts.bitrate_kbps = bitrate;
     if let Some(f) = utl_media::OutputFormat::from_path(output) {
         opts.format = f;
-    } else if !output.extension().is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("wav")) {
-        return Err(format!("対応していない拡張子です: {}(.mp4 / .mov / .webm / .png / .wav)", output.display()));
+    } else if !output.extension().is_some_and(|e| ["png", "wav", "gif"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
+        return Err(format!("対応していない拡張子です: {}(.mp4 / .mov / .webm / .gif / .png / .wav)", output.display()));
     }
 
     let (device, queue) = utl_export::headless_gpu()?;

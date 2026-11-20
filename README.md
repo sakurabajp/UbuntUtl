@@ -153,8 +153,10 @@ ubuntutl --still project.utl out.png [--frame 30]   # 1 フレームを PNG で�
 | `.mov` | ProRes 422 HQ(透過時は 4444)+ AAC | ○ |
 | `.webm` | VP9 + Opus(音声は 48kHz のみ) | ○ |
 | `.png` | 連番 PNG(`名前_00001.png` …、音声なし) | ○ |
+| `.gif` | アニメーション GIF(フレームごとに 256 色、音声なし) | ○ |
+| `.wav` | 音声のみ(16bit ステレオ) | - |
 
-透過は「背景を透過する」/ `--transparent` で有効になります。
+透過は「背景を透過する」/ `--transparent` で有効になります。画質は CRF のほか、ビットレート(`--bitrate kbps`)でも指定できます(ProRes 以外)。
 透過付きの動画を素材として使うときは、動画ファイルの「アルファチャンネルを読み込む」にチェックしてください
 (透過 WebM は libvpx で読み込みます)。
 エンコーダは既定で x264(ソフトウェア)。VA-API(Intel/AMD)・NVENC(NVIDIA)を選ぶと速くなりますが、

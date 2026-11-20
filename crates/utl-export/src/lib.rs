@@ -4,6 +4,8 @@
 //! プレビューと違い、動画素材は「正確なフレームがデコードされるまで待って」から合成する。
 //! 書き出し中のファイルは一時ファイルに書き、完了したら置き換える(中断・失敗時は削除)。
 
+mod gif;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +31,10 @@ pub struct ExportOptions {
     pub encoder: VideoEncoder,
     /// 動画の形式(出力先の拡張子が .png なら、この指定に関係なく連番 PNG)
     pub format: OutputFormat,
-    /// 背景を透過する(MOV・WebM・連番 PNG のみ)
+    /// 背景を透過する(MOV・WebM・連番 PNG・GIF のみ)
     pub transparent: bool,
+    /// 映像のビットレート(kbps)。None なら CRF
+    pub bitrate_kbps: Option<u32>,
 }
 
 impl ExportOptions {
@@ -45,6 +49,7 @@ impl ExportOptions {
             encoder: VideoEncoder::X264,
             format: OutputFormat::Mp4,
             transparent: false,
+            bitrate_kbps: None,
         }
     }
 }
@@ -195,6 +200,12 @@ fn write_png(path: &Path, (w, h): (u32, u32), rgba: &[u8]) -> Result<(), String>
 enum Sink {
     Video(Box<Mp4Writer>),
     Png { path: PathBuf, written: Vec<PathBuf> },
+    Gif(Box<gif::GifWriter<std::io::BufWriter<std::fs::File>>>),
+}
+
+/// 出力先がアニメーション GIF(拡張子 .gif)か
+fn is_gif(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
 }
 
 fn audio_paths(project: &Project) -> Vec<PathBuf> {
@@ -258,6 +269,26 @@ pub fn export(
         let (frames, _, warnings) = result?;
         return Ok(ExportReport { frames, video_encoder: "png".into(), elapsed: started.elapsed(), warnings });
     }
+    if is_gif(path) {
+        let tmp = path.with_file_name(format!(".{}.part.gif", path.file_stem().map_or("anim".into(), |s| s.to_string_lossy())));
+        let result = (|| {
+            let s = &project.settings;
+            let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            let w = gif::GifWriter::new(std::io::BufWriter::new(file), s.width, s.height, s.rate.fps(), opts.transparent)
+                .map_err(|e| e.to_string())?;
+            run(device, queue, project, &mut Sink::Gif(Box::new(w)), opts, progress)
+        })();
+        return match result {
+            Ok((frames, _, warnings)) => {
+                std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(ExportReport { frames, video_encoder: "gif".into(), elapsed: started.elapsed(), warnings })
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        };
+    }
     let tmp = temp_path(path, opts.format);
     let result = (|| {
         let s = &project.settings;
@@ -271,6 +302,7 @@ pub fn export(
             encoder: opts.encoder,
             format: opts.format,
             transparent: opts.transparent,
+            bitrate_kbps: opts.bitrate_kbps,
             ..Default::default()
         };
         let writer = Mp4Writer::create(&tmp, &settings).map_err(|e| e.to_string())?;
@@ -308,7 +340,7 @@ fn run(
     let media = FrameServer::new(backend.clone());
 
     // 音声は先に全てデコードしておく(書き出し中に無音区間ができないように)
-    let png = matches!(sink, Sink::Png { .. });
+    let png = matches!(sink, Sink::Png { .. } | Sink::Gif(_));
     let audio_rate = if opts.audio && !png { s.audio_rate } else { 0 };
     let library = Arc::new(AudioLibrary::new(backend, s.audio_rate.max(8000)));
     if audio_rate > 0 {
@@ -335,6 +367,7 @@ fn run(
             w.video_encoder_name().to_string()
         }
         Sink::Png { .. } => "png".into(),
+        Sink::Gif(_) => "gif".into(),
     };
 
     let mut comp = Compositor::new(device, queue);
@@ -381,6 +414,7 @@ fn run(
                 write_png(&file, comp.size(), &comp.read_output())?;
                 written.push(file);
             }
+            Sink::Gif(g) => g.write_frame(&comp.read_output()).map_err(|e| e.to_string())?,
         }
 
         // このフレームに対応する音声(サンプル位置は累積で丸めてずれを溜めない)
@@ -397,8 +431,12 @@ fn run(
     }
 
     progress.set_phase("仕上げ中");
-    if let Sink::Video(w) = std::mem::replace(sink, Sink::Png { path: PathBuf::new(), written: Vec::new() }) {
-        w.finish().map_err(|e| e.to_string())?;
+    match std::mem::replace(sink, Sink::Png { path: PathBuf::new(), written: Vec::new() }) {
+        Sink::Video(w) => w.finish().map_err(|e| e.to_string())?,
+        Sink::Gif(g) => {
+            g.finish().map_err(|e| e.to_string())?;
+        }
+        Sink::Png { .. } => {}
     }
     Ok((total, encoder_name, warnings))
 }

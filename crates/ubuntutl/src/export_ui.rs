@@ -18,6 +18,8 @@ pub struct ExportForm {
     start: u64,
     end: u64,
     crf: u8,
+    /// ビットレート(kbps)。None なら CRF
+    bitrate: Option<u32>,
     preset: String,
     audio: bool,
     encoder: VideoEncoder,
@@ -33,6 +35,7 @@ impl Default for ExportForm {
             start: 1,
             end: 1,
             crf: 20,
+            bitrate: None,
             preset: "medium".into(),
             audio: true,
             encoder: VideoEncoder::X264,
@@ -47,14 +50,16 @@ impl Default for ExportForm {
 pub enum ExportKind {
     Video(OutputFormat),
     Png,
+    Gif,
     Wav,
 }
 
 impl ExportKind {
-    pub const ALL: [ExportKind; 5] = [
+    pub const ALL: [ExportKind; 6] = [
         ExportKind::Video(OutputFormat::Mp4),
         ExportKind::Video(OutputFormat::MovProRes),
         ExportKind::Video(OutputFormat::WebmVp9),
+        ExportKind::Gif,
         ExportKind::Png,
         ExportKind::Wav,
     ];
@@ -63,6 +68,7 @@ impl ExportKind {
         match self {
             ExportKind::Video(f) => f.label(),
             ExportKind::Png => "連番 PNG(透過可・音声なし)",
+            ExportKind::Gif => "アニメーション GIF(透過可・音声なし)",
             ExportKind::Wav => "音声のみ(WAV)",
         }
     }
@@ -71,6 +77,7 @@ impl ExportKind {
         match self {
             ExportKind::Video(f) => f.extension(),
             ExportKind::Png => "png",
+            ExportKind::Gif => "gif",
             ExportKind::Wav => "wav",
         }
     }
@@ -86,13 +93,18 @@ impl ExportKind {
     pub fn supports_alpha(self) -> bool {
         match self {
             ExportKind::Video(f) => f.supports_alpha(),
-            ExportKind::Png => true,
+            ExportKind::Png | ExportKind::Gif => true,
             ExportKind::Wav => false,
         }
     }
 
     pub fn has_video(self) -> bool {
         self != ExportKind::Wav
+    }
+
+    /// 画質(CRF / ビットレート)の指定が効くか
+    pub fn uses_quality(self) -> bool {
+        matches!(self, ExportKind::Video(f) if f.uses_crf())
     }
 }
 
@@ -140,6 +152,7 @@ fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
     if !app.export.form_loaded {
         let f = &mut app.export.form;
         f.crf = app.settings.export_crf;
+        f.bitrate = app.settings.export_use_bitrate.then_some(app.settings.export_bitrate);
         f.preset = app.settings.export_preset.clone();
         f.audio = app.settings.export_audio;
         f.encoder = app.settings.export_encoder;
@@ -187,10 +200,32 @@ fn settings_window(app: &mut UtlApp, ctx: &egui::Context) {
                 });
                 ui.end_row();
             }
-            ui.label("画質(CRF)");
-            ui.horizontal(|ui| {
-                ui.add(egui::Slider::new(&mut form.crf, 0..=40));
-                ui.weak("小さいほど高画質・大きなファイル(18〜23 が目安)");
+            ui.label("画質");
+            ui.add_enabled_ui(form.format.uses_quality(), |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let mut by_rate = form.bitrate.is_some();
+                        ui.radio_value(&mut by_rate, false, "品質で指定(CRF)");
+                        ui.radio_value(&mut by_rate, true, "ビットレートで指定");
+                        if by_rate != form.bitrate.is_some() {
+                            form.bitrate = by_rate.then_some(app.settings.export_bitrate.max(100));
+                        }
+                    });
+                    match &mut form.bitrate {
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Slider::new(&mut form.crf, 0..=40));
+                                ui.weak("小さいほど高画質・大きなファイル(18〜23 が目安)");
+                            });
+                        }
+                        Some(b) => {
+                            ui.horizontal(|ui| {
+                                ui.add(DragValue::new(b).range(100..=200_000).suffix(" kbps"));
+                                ui.weak("目安: 1080p で 8000〜12000、720p で 4000〜6000");
+                            });
+                        }
+                    }
+                });
             });
             ui.end_row();
             ui.label("速度");
@@ -254,6 +289,11 @@ fn start_job(app: &mut UtlApp) {
         opts.end = f.end.saturating_sub(1).max(opts.start);
     }
     opts.crf = f.crf;
+    opts.bitrate_kbps = f.bitrate.filter(|_| f.format.uses_quality());
+    app.settings.export_use_bitrate = f.bitrate.is_some();
+    if let Some(b) = f.bitrate {
+        app.settings.export_bitrate = b;
+    }
     opts.preset = f.preset.clone();
     opts.audio = f.audio;
     opts.encoder = f.encoder;

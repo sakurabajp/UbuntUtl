@@ -29,6 +29,8 @@ pub struct EncodeSettings {
     pub format: OutputFormat,
     /// 透過付きで書き出す(MOV / WebM のみ。`write_video` にはストレートアルファの RGBA を渡す)
     pub transparent: bool,
+    /// 映像のビットレート(kbps)。指定すると CRF の代わりにこれを目安にする(ProRes は対象外)
+    pub bitrate_kbps: Option<u32>,
 }
 
 /// 出力形式
@@ -145,6 +147,7 @@ impl Default for EncodeSettings {
             encoder: VideoEncoder::X264,
             format: OutputFormat::Mp4,
             transparent: false,
+            bitrate_kbps: None,
         }
     }
 }
@@ -307,16 +310,26 @@ fn open_video_encoder(kind: VideoEncoder, s: &EncodeSettings, global_header: boo
         (OutputFormat::WebmVp9, _) => {
             sw_format = if alpha { ff::format::Pixel::YUVA420P } else { ff::format::Pixel::YUV420P };
             enc.set_format(sw_format);
-            // CRF の範囲は 0〜63(x264 の 0〜51 から読み替える)
-            opts.set("crf", &((u32::from(s.crf) * 63 / 51).min(63)).to_string());
-            opts.set("b", "0");
+            match s.bitrate_kbps {
+                Some(b) => enc.set_bit_rate(b as usize * 1000),
+                None => {
+                    // CRF の範囲は 0〜63(x264 の 0〜51 から読み替える)
+                    opts.set("crf", &((u32::from(s.crf) * 63 / 51).min(63)).to_string());
+                    opts.set("b", "0");
+                }
+            }
             opts.set("row-mt", "1");
             opts.set("deadline", "good");
             opts.set("cpu-used", vp9_speed(&s.preset));
         }
         (OutputFormat::Mp4, VideoEncoder::X264 | VideoEncoder::Auto) => {
             enc.set_format(sw_format);
-            if name == "libx264" {
+            if let Some(b) = s.bitrate_kbps {
+                enc.set_bit_rate(b as usize * 1000);
+                if name == "libx264" {
+                    opts.set("preset", &s.preset);
+                }
+            } else if name == "libx264" {
                 opts.set("crf", &s.crf.to_string());
                 opts.set("preset", &s.preset);
             } else {
@@ -327,9 +340,14 @@ fn open_video_encoder(kind: VideoEncoder, s: &EncodeSettings, global_header: boo
             enc.set_format(sw_format);
             opts.set("preset", nvenc_preset(&s.preset));
             opts.set("rc", "vbr");
-            // CRF に近い固定品質(cq)。0 だと自動になるので 1 以上にする
-            opts.set("cq", &s.crf.max(1).to_string());
-            opts.set("b", "0");
+            match s.bitrate_kbps {
+                Some(b) => enc.set_bit_rate(b as usize * 1000),
+                None => {
+                    // CRF に近い固定品質(cq)。0 だと自動になるので 1 以上にする
+                    opts.set("cq", &s.crf.max(1).to_string());
+                    opts.set("b", "0");
+                }
+            }
         }
         (OutputFormat::Mp4, VideoEncoder::Vaapi) => {
             let frames = vaapi_frames(s.width, s.height)?;
@@ -342,8 +360,16 @@ fn open_video_encoder(kind: VideoEncoder, s: &EncodeSettings, global_header: boo
                 (*p).hw_frames_ctx = ff::ffi::av_buffer_ref(frames.0);
                 (*p).global_quality = qp;
             }
-            opts.set("rc_mode", "CQP");
-            opts.set("qp", &qp.to_string());
+            match s.bitrate_kbps {
+                Some(b) => {
+                    enc.set_bit_rate(b as usize * 1000);
+                    opts.set("rc_mode", "VBR");
+                }
+                None => {
+                    opts.set("rc_mode", "CQP");
+                    opts.set("qp", &qp.to_string());
+                }
+            }
             sw_format = ff::format::Pixel::NV12;
             hw_frames = Some(frames);
         }
