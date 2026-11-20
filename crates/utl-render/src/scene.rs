@@ -303,6 +303,91 @@ fn fade_factor(v: &VisibleObject, fps: f64) -> f64 {
     k
 }
 
+/// 1 つの描画項目(オブジェクト、または文字毎に個別オブジェクトの 1 文字)を作って積む。
+/// スロット `slot` のテクスチャを、`world`(画像の基準点が原点の座標 → シーンの座標)で描く
+#[allow(clippy::too_many_arguments)]
+fn emit_item(
+    comp: &mut Compositor,
+    v: &VisibleObject,
+    slot: u64,
+    world: Mat4,
+    background: bool,
+    prev_fx: &std::collections::HashMap<u32, Vec<Effect>>,
+    items: &mut Vec<DrawItem>,
+    layers: &mut Vec<u32>,
+    report: &mut RenderReport,
+    (pw, ph): (f64, f64),
+    fps: f64,
+) {
+    let Some(tex) = comp.textures.get(&slot) else { return };
+
+    // フィルタ効果(背景には適用しない)
+    // 縮小されたテクスチャでは、ピクセル単位の効果の大きさも同じ比率で縮める
+    let k = tex.scale;
+    let effects: Vec<Effect> = if background {
+        Vec::new()
+    } else {
+        let mut all = effects_of(v);
+        if let Some(extra) = prev_fx.get(&v.object.layer) {
+            all.extend(extra.iter().cloned());
+        }
+        all.into_iter().map(|e| e.scaled(1.0 / k)).collect()
+    };
+    let (img_w, img_h, pivot, premul) = if effects.is_empty() {
+        (tex.width as f32 * k, tex.height as f32 * k, [tex.pivot[0] * k, tex.pivot[1] * k], false)
+    } else {
+        let key = hash_of((tex.content, format!("{effects:?}")));
+        let pivot = tex.pivot;
+        match comp.ensure_fx(slot, key, &effects) {
+            Some((w, h, (px, py), (sx, sy))) => {
+                (w as f32 * k, h as f32 * k, [(pivot[0] + px as f32 + sx) * k, (pivot[1] + py as f32 + sy) * k], true)
+            }
+            None => return,
+        }
+    };
+
+    let t = &v.transform;
+    let blend = Blend::from_exo(t.blend);
+    let mode = match blend {
+        Blend::Backdrop(m) => m as f32,
+        Blend::Fixed(_) => 0.0,
+    };
+    // クリッピング: 1 つ上のレイヤーに描いたオブジェクトをマスクにする(無ければ通常どおり描く)
+    let mask = if v.object.clipping && v.object.layer > 0 {
+        layers.iter().rposition(|&l| l == v.object.layer - 1)
+    } else {
+        None
+    };
+    let clip = if mask.is_some() { 1.0 } else { 0.0 };
+    // 画像の (u, v) ∈ [0,1]² → クリップ座標。座標はシーン(プロジェクト)の単位で計算する
+    // (クリップ座標は解像度に依らないので、プレビューの縮小率は関係ない)
+    let matrix = if background {
+        Mat4([[2.0, 0.0, 0.0, -1.0], [0.0, -2.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0]])
+    } else {
+        let local = Mat4::translate(-f64::from(pivot[0]), -f64::from(pivot[1]), 0.0) * Mat4::scale(f64::from(img_w), f64::from(img_h), 1.0);
+        v.camera.clip(pw, ph) * world * local
+    };
+    // 四隅(選択枠用、シーンの座標)。視点の後ろにかかる場合は出さない
+    let corners: Option<Vec<[f64; 2]>> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        .iter()
+        .map(|&(u, w)| clip_to_screen(matrix.apply([u, w, 0.0, 1.0]), pw, ph))
+        .collect();
+    if let Some(c) = &corners {
+        // 裏面を表示しない: 画面上で四隅の並びが反転していたら描かない
+        let area: f64 = (0..4).map(|i| c[i][0] * c[(i + 1) % 4][1] - c[(i + 1) % 4][0] * c[i][1]).sum();
+        if t.cull_back && area < 0.0 {
+            return;
+        }
+        let p = |i: usize| [c[i][0] as f32, c[i][1] as f32];
+        report.bounds.push((v.object.id, [p(0), p(1), p(2), p(3)]));
+    }
+    let opacity = t.opacity * fade_factor(v, fps);
+    let opaque = if !premul && comp.textures.get(&slot).is_some_and(|t| t.opaque) { 1.0 } else { 0.0 };
+    let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: opacity as f32, clip, mode, opaque };
+    items.push(DrawItem { slot, blend, mask, premul, uniform, canvas_effects: Vec::new(), mask_only: false });
+    layers.push(v.object.layer);
+}
+
 /// シーンの入れ子の状態
 pub(crate) struct Nest {
     /// 描画中のシーン(外側から)。循環を防ぐ
@@ -503,6 +588,46 @@ pub(crate) fn build(
         if v.object.kind() == ObjectKind::PrevObject {
             continue;
         }
+        // 文字毎に個別オブジェクト: 1 文字ずつ、文字の中心を基準に描く(回転・拡大・効果・振動が文字ごとに効く)
+        if v.object.kind() == ObjectKind::Text && flag(&v, "文字毎に個別オブジェクト") {
+            let fps = project.settings.rate.fps();
+            let style = text_style(&v, fps);
+            let key = text_key(&style);
+            let cached = comp
+                .char_cache
+                .get(&slot)
+                .filter(|(k, list)| *k == key && list.iter().all(|(s, _, _)| comp.textures.contains_key(s)))
+                .map(|(_, list)| list.clone());
+            let list = match cached {
+                Some(list) => list,
+                None => {
+                    let mut list = Vec::new();
+                    for c in comp.text.render_chars(&style) {
+                        let char_slot = hash_of((slot, "char", c.index));
+                        let img = &c.image;
+                        comp.upload_image(char_slot, hash_of((key, c.index)), img.width, img.height, &img.rgba, img.pivot);
+                        list.push((char_slot, c.offset, c.index));
+                    }
+                    comp.char_cache.insert(slot, (key, list.clone()));
+                    list
+                }
+            };
+            let base_vib = utl_core::eval::vibration_offset(v.object, v.frame);
+            for (char_slot, offset, index) in list {
+                let generation = comp.generation;
+                if let Some(t) = comp.textures.get_mut(&char_slot) {
+                    t.last_used = generation;
+                }
+                let vib = utl_core::eval::vibration_offset_salted(v.object, v.frame, index as u64 + 1);
+                let mut own = v.own;
+                own.x += f64::from(offset[0]) * own.scale + vib.0 - base_vib.0;
+                own.y += f64::from(offset[1]) * own.scale + vib.1 - base_vib.1;
+                own.z += vib.2 - base_vib.2;
+                let world = v.group * own.matrix();
+                emit_item(comp, &v, char_slot, world, false, &prev_fx, &mut items, &mut layers, &mut report, (pw, ph), fps);
+            }
+            continue;
+        }
         let mut background = false;
         let ready = match v.object.kind() {
             ObjectKind::Text => {
@@ -639,73 +764,8 @@ pub(crate) fn build(
         if !ready {
             continue;
         }
-        let Some(tex) = comp.textures.get(&slot) else { continue };
-
-        // フィルタ効果(背景には適用しない)
-        // 縮小されたテクスチャでは、ピクセル単位の効果の大きさも同じ比率で縮める
-        let k = tex.scale;
-        let effects: Vec<Effect> = if background {
-            Vec::new()
-        } else {
-            let mut all = effects_of(&v);
-            if let Some(extra) = prev_fx.get(&v.object.layer) {
-                all.extend(extra.iter().cloned());
-            }
-            all.into_iter().map(|e| e.scaled(1.0 / k)).collect()
-        };
-        let (img_w, img_h, pivot, premul) = if effects.is_empty() {
-            (tex.width as f32 * k, tex.height as f32 * k, [tex.pivot[0] * k, tex.pivot[1] * k], false)
-        } else {
-            let key = hash_of((tex.content, format!("{effects:?}")));
-            let pivot = tex.pivot;
-            match comp.ensure_fx(slot, key, &effects) {
-                Some((w, h, (px, py), (sx, sy))) => {
-                    (w as f32 * k, h as f32 * k, [(pivot[0] + px as f32 + sx) * k, (pivot[1] + py as f32 + sy) * k], true)
-                }
-                None => continue,
-            }
-        };
-
-        let t = &v.transform;
-        let blend = Blend::from_exo(t.blend);
-        let mode = match blend {
-            Blend::Backdrop(m) => m as f32,
-            Blend::Fixed(_) => 0.0,
-        };
-        // クリッピング: 1 つ上のレイヤーに描いたオブジェクトをマスクにする(無ければ通常どおり描く)
-        let mask = if v.object.clipping && v.object.layer > 0 {
-            layers.iter().rposition(|&l| l == v.object.layer - 1)
-        } else {
-            None
-        };
-        let clip = if mask.is_some() { 1.0 } else { 0.0 };
-        // 画像の (u, v) ∈ [0,1]² → クリップ座標。座標はシーン(プロジェクト)の単位で計算する
-        // (クリップ座標は解像度に依らないので、プレビューの縮小率は関係ない)
-        let matrix = if background {
-            Mat4([[2.0, 0.0, 0.0, -1.0], [0.0, -2.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0]])
-        } else {
-            let local = Mat4::translate(-f64::from(pivot[0]), -f64::from(pivot[1]), 0.0) * Mat4::scale(f64::from(img_w), f64::from(img_h), 1.0);
-            v.camera.clip(pw, ph) * v.world * local
-        };
-        // 四隅(選択枠用、シーンの座標)。視点の後ろにかかる場合は出さない
-        let corners: Option<Vec<[f64; 2]>> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-            .iter()
-            .map(|&(u, w)| clip_to_screen(matrix.apply([u, w, 0.0, 1.0]), pw, ph))
-            .collect();
-        if let Some(c) = &corners {
-            // 裏面を表示しない: 画面上で四隅の並びが反転していたら描かない
-            let area: f64 = (0..4).map(|i| c[i][0] * c[(i + 1) % 4][1] - c[(i + 1) % 4][0] * c[i][1]).sum();
-            if t.cull_back && area < 0.0 {
-                continue;
-            }
-            let p = |i: usize| [c[i][0] as f32, c[i][1] as f32];
-            report.bounds.push((v.object.id, [p(0), p(1), p(2), p(3)]));
-        }
-        let opacity = t.opacity * fade_factor(&v, project.settings.rate.fps());
-        let opaque = if !premul && comp.textures.get(&slot).is_some_and(|t| t.opaque) { 1.0 } else { 0.0 };
-        let uniform = DrawUniform { matrix: matrix.to_gpu(), opacity: opacity as f32, clip, mode, opaque };
-        items.push(DrawItem { slot, blend, mask, premul, uniform, canvas_effects: Vec::new(), mask_only: false });
-        layers.push(v.object.layer);
+        let fps = project.settings.rate.fps();
+        emit_item(comp, &v, slot, v.world, background, &prev_fx, &mut items, &mut layers, &mut report, (pw, ph), fps);
     }
     report.errors.dedup();
     (items, report)

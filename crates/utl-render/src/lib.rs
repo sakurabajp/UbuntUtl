@@ -188,12 +188,17 @@ pub struct Compositor {
     generation: u64,
     /// シーンオブジェクトの画像に振る内容 ID
     content_counter: u64,
+    /// 文字毎に個別オブジェクトのテキスト: スロット → (内容, [(文字のスロット, 中心のずれ, 何文字目)])
+    char_cache: HashMap<u64, (u64, Vec<CharSlot>)>,
     text: TextRasterizer,
     /// 再生中に先読みさせる動画フレーム数(停止中は 0 にする)
     pub prefetch_frames: usize,
     /// 出力を透過付き(ストレートアルファ)にする。false なら黒背景に重ねた不透明な画像
     pub transparent_output: bool,
 }
+
+/// 文字毎に個別オブジェクトの 1 文字: (テクスチャのスロット, テキストの基準点から文字の中心までのずれ, 何文字目)
+type CharSlot = (u64, [f32; 2], usize);
 
 /// 合成用の作業テクスチャ一式
 struct Targets {
@@ -412,6 +417,7 @@ impl Compositor {
             textures: HashMap::new(),
             generation: 0,
             content_counter: 1 << 62,
+            char_cache: HashMap::new(),
             text: TextRasterizer::new(),
             prefetch_frames: 0,
             transparent_output: false,

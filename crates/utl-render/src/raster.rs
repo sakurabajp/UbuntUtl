@@ -94,6 +94,49 @@ impl TextRasterizer {
     }
 
     pub fn render(&mut self, s: &TextStyle) -> Option<RasterImage> {
+        let (spans, pad, vertical) = self.prepare(s)?;
+        let (front, lw, lh) = self.layout(s, &spans, vertical, false)?;
+        let back = if s.decoration > 0 { Some(self.layout(s, &spans, vertical, true)?.0) } else { None };
+        // 画像の範囲: 配置の枠と、はみ出した文字(<p> や斜体)を含む
+        let (mut x0, mut y0, mut x1, mut y1) = (0i32, 0i32, lw.ceil() as i32, lh.ceil() as i32);
+        for g in front.iter().filter(|g| !g.hidden) {
+            if let Some((bx, by, bw, bh)) = self.glyph_box(g) {
+                (x0, y0, x1, y1) = (x0.min(bx), y0.min(by), x1.max(bx + bw), y1.max(by + bh));
+            }
+        }
+        let w = ((x1 - x0) + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
+        let h = ((y1 - y0) + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
+        let (ox, oy) = (pad - x0, pad - y0);
+        let mut img = self.compose_glyphs(s, &front, back.as_deref(), (w, h), (ox, oy), pad, |_| true);
+        let (fx, fy) = pivot_fraction(s);
+        img.pivot = [ox as f32 + lw * fx, oy as f32 + lh * fy];
+        Some(img)
+    }
+
+    /// 文字ごとの画像(「文字毎に個別オブジェクト」)。各画像の基準点は文字の中心で、
+    /// `offset` はテキスト全体の基準点から文字の中心までのずれ(px)
+    pub fn render_chars(&mut self, s: &TextStyle) -> Vec<CharImage> {
+        let Some((spans, pad, vertical)) = self.prepare(s) else { return Vec::new() };
+        let Some((front, lw, lh)) = self.layout(s, &spans, vertical, false) else { return Vec::new() };
+        let back = if s.decoration > 0 { self.layout(s, &spans, vertical, true).map(|l| l.0) } else { None };
+        let (fx, fy) = pivot_fraction(s);
+        let mut out = Vec::new();
+        for (i, g) in front.iter().enumerate() {
+            if g.hidden {
+                continue;
+            }
+            let Some((bx, by, bw, bh)) = self.glyph_box(g) else { continue };
+            let (w, h) = ((bw + pad * 2) as u32, (bh + pad * 2) as u32);
+            let mut img = self.compose_glyphs(s, &front, back.as_deref(), (w, h), (pad - bx, pad - by), pad, |k| k == i);
+            img.pivot = [w as f32 / 2.0, h as f32 / 2.0];
+            let center = [bx as f32 + bw as f32 / 2.0, by as f32 + bh as f32 / 2.0];
+            out.push(CharImage { index: i, image: img, offset: [center[0] - lw * fx, center[1] - lh * fy] });
+        }
+        out
+    }
+
+    /// 範囲への分割・空のテキストの判定・装飾の余白
+    fn prepare(&self, s: &TextStyle) -> Option<(Vec<Span>, i32, bool)> {
         let spans = parse_spans(s);
         if spans.iter().all(|sp| sp.hidden || sp.text.trim().is_empty()) || s.size < 1.0 {
             return None;
@@ -107,83 +150,60 @@ impl TextRasterizer {
             _ => 0.0,
         } as i32
             + 1;
-        let vertical = s.align >= 9;
-        let (front, w, h) = self.layout_rgba(s, &spans, pad, vertical, false)?;
-        // 装飾(影・縁)は、同じ配置で装飾色(color2)で描いた絵から作る
-        let back = match s.decoration {
-            1..=4 => {
-                let (src, _, _) = self.layout_rgba(s, &spans, pad, vertical, true)?;
-                Some(match s.decoration {
-                    1 | 2 => {
-                        let off = pad - 1;
-                        let mut shadow = shift_rgba(&src, w, h, off, off);
-                        if s.decoration == 2 {
-                            shadow.chunks_mut(4).for_each(|p| p[3] /= 2);
-                        }
-                        shadow
+        Some((spans, pad, s.align >= 9))
+    }
+
+    /// 文字の画素の範囲(配置の座標)。空白などで画素が無ければ None
+    fn glyph_box(&mut self, g: &Placed) -> Option<(i32, i32, i32, i32)> {
+        let img = self.cache.get_image(&mut self.fonts, g.key).as_ref()?;
+        let p = img.placement;
+        (p.width > 0 && p.height > 0).then_some((g.x + p.left, g.y - p.top, p.width as i32, p.height as i32))
+    }
+
+    /// `pick` で選んだ文字を描き、装飾(影・縁)を付けた画像にする
+    #[allow(clippy::too_many_arguments)]
+    fn compose_glyphs(
+        &mut self,
+        s: &TextStyle,
+        front: &[Placed],
+        back: Option<&[Placed]>,
+        (w, h): (u32, u32),
+        (ox, oy): (i32, i32),
+        pad: i32,
+        pick: impl Fn(usize) -> bool,
+    ) -> RasterImage {
+        let mut img = vec![0u8; (w * h * 4) as usize];
+        self.paint(front, &pick, &mut img, w, h, ox, oy);
+        let back = back.map(|b| {
+            let mut src = vec![0u8; (w * h * 4) as usize];
+            self.paint(b, &pick, &mut src, w, h, ox, oy);
+            match s.decoration {
+                1 | 2 => {
+                    let mut shadow = shift_rgba(&src, w, h, pad - 1, pad - 1);
+                    if s.decoration == 2 {
+                        shadow.chunks_mut(4).for_each(|p| p[3] /= 2);
                     }
-                    _ => dilate_rgba(&src, w, h, pad - 1),
-                })
+                    shadow
+                }
+                _ => dilate_rgba(&src, w, h, pad - 1),
             }
-            _ => None,
-        };
-        let rgba = compose(&front, back.as_deref(), s.color);
-        let mut img = RasterImage { width: w, height: h, rgba, pivot: [0.0; 2] };
-        img.pivot = if vertical {
-            // 縦書き: 9 + 横の基準(右・中・左)× 3 + 列内の揃え(上・中央・下)
-            let k = (s.align - 9).clamp(0, 8);
-            let (vj, hp) = ((k % 3) as f32, (k / 3) as f32);
-            [w as f32 * (1.0 - hp / 2.0), h as f32 * vj / 2.0]
-        } else {
-            let (ah, av) = (s.align.rem_euclid(3) as f32, (s.align.rem_euclid(9) / 3) as f32);
-            [w as f32 * ah / 2.0, h as f32 * av / 2.0]
-        };
-        Some(img)
+        });
+        RasterImage { width: w, height: h, rgba: compose(&img, back.as_deref(), s.color), pivot: [0.0; 2] }
     }
 
-    /// 範囲 `sp` の書式。`decoration_color` なら文字色の代わりに装飾色で塗る
-    fn span_attrs<'a>(&self, sp: &'a Span, metrics: Metrics, letter_spacing: f32, decoration_color: bool) -> Attrs<'a> {
-        // Windows のフォント名(MS UI Gothic 等)が無い場合はシステムの既定サンセリフ
-        let family = if self.has_family(&sp.font) { Family::Name(&sp.font) } else { Family::SansSerif };
-        let c = if decoration_color { sp.color2 } else { sp.color };
-        // まだ表示しない文字は印を付け、描くときに飛ばす(配置は変えない)
-        let mut attrs = Attrs::new()
-            .family(family)
-            .metrics(metrics)
-            .letter_spacing(letter_spacing / sp.size)
-            .color(CtColor::rgb(c.r, c.g, c.b))
-            .metadata(if sp.hidden { HIDDEN } else { 0 });
-        if sp.bold {
-            attrs = attrs.weight(Weight::BOLD);
-        }
-        if sp.italic {
-            attrs = attrs.style(Style::Italic);
-        }
-        attrs
-    }
-
-    fn layout_rgba(&mut self, s: &TextStyle, spans: &[Span], pad: i32, vertical: bool, deco: bool) -> Option<(Vec<u8>, u32, u32)> {
-        if vertical { self.vertical_rgba(s, spans, pad, deco) } else { self.horizontal_rgba(s, spans, pad, deco) }
-    }
-
-    /// バッファの文字を、RGBA(幅 w)の (ox, oy) の位置に、文字ごとの色で描く。
-    /// まだ表示しない文字(metadata = HIDDEN)は描かない(配置には残る)
-    fn draw_rgba(&mut self, buffer: &mut Buffer, img: &mut [u8], w: u32, h: u32, ox: i32, oy: i32) {
-        buffer.shape_until_scroll(&mut self.fonts, false);
-        let white = CtColor::rgb(255, 255, 255);
-        let mut glyphs = Vec::new();
-        for run in buffer.layout_runs() {
-            for g in run.glyphs.iter().filter(|g| g.metadata != HIDDEN) {
-                glyphs.push((g.physical((0.0, run.line_y), 1.0), g.color_opt.unwrap_or(white)));
+    /// 配置した文字を RGBA(幅 w)の (ox, oy) を原点として描く(まだ表示しない文字は飛ばす)
+    #[allow(clippy::too_many_arguments)]
+    fn paint(&mut self, glyphs: &[Placed], pick: &dyn Fn(usize) -> bool, img: &mut [u8], w: u32, h: u32, ox: i32, oy: i32) {
+        for (i, g) in glyphs.iter().enumerate() {
+            if g.hidden || !pick(i) {
+                continue;
             }
-        }
-        for (phys, color) in glyphs {
-            self.cache.with_pixels(&mut self.fonts, phys.cache_key, color, |x, y, c| {
+            self.cache.with_pixels(&mut self.fonts, g.key, g.color, |x, y, c| {
                 let a = c.a();
                 if a == 0 {
                     return;
                 }
-                let (px, py) = (phys.x + x + ox, phys.y + y + oy);
+                let (px, py) = (g.x + x + ox, g.y + y + oy);
                 if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
                     let i = ((py as u32 * w + px as u32) * 4) as usize;
                     if a > img[i + 3] {
@@ -194,12 +214,62 @@ impl TextRasterizer {
         }
     }
 
-    /// 横書き(余白 `pad` 付き)
-    fn horizontal_rgba(&mut self, s: &TextStyle, spans: &[Span], pad: i32, deco: bool) -> Option<(Vec<u8>, u32, u32)> {
+    /// 範囲 `sp`(`index` 番目)の書式。`decoration_color` なら文字色の代わりに装飾色で塗る
+    fn span_attrs<'a>(&self, sp: &'a Span, index: usize, metrics: Metrics, letter_spacing: f32, decoration_color: bool) -> Attrs<'a> {
+        // Windows のフォント名(MS UI Gothic 等)が無い場合はシステムの既定サンセリフ
+        let family = if self.has_family(&sp.font) { Family::Name(&sp.font) } else { Family::SansSerif };
+        let c = if decoration_color { sp.color2 } else { sp.color };
+        // どの範囲の文字か(と、まだ表示しないか)を印にして、描くときに使う
+        let mut attrs = Attrs::new()
+            .family(family)
+            .metrics(metrics)
+            .letter_spacing(letter_spacing / sp.size)
+            .color(CtColor::rgb(c.r, c.g, c.b))
+            .metadata((index << 1) | usize::from(sp.hidden));
+        if sp.bold {
+            attrs = attrs.weight(Weight::BOLD);
+        }
+        if sp.italic {
+            attrs = attrs.style(Style::Italic);
+        }
+        attrs
+    }
+
+    /// 文字を並べる(配置の座標。左上が原点)。<p> の位置指定も反映する。(文字, 配置の幅, 高さ)
+    fn layout(&mut self, s: &TextStyle, spans: &[Span], vertical: bool, deco: bool) -> Option<(Vec<Placed>, f32, f32)> {
+        let (mut glyphs, w, h) = if vertical { self.vertical_glyphs(s, spans, deco)? } else { self.horizontal_glyphs(s, spans, deco)? };
+        apply_positions(&mut glyphs, spans);
+        Some((glyphs, w, h))
+    }
+
+    fn collect(&mut self, buffer: &mut Buffer, dx: f32, dy: f32, out: &mut Vec<Placed>) {
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        let white = CtColor::rgb(255, 255, 255);
+        for run in buffer.layout_runs() {
+            for g in run.glyphs.iter() {
+                let p = g.physical((dx, dy + run.line_y), 1.0);
+                out.push(Placed {
+                    key: p.cache_key,
+                    x: p.x,
+                    y: p.y,
+                    color: g.color_opt.unwrap_or(white),
+                    span: g.metadata >> 1,
+                    hidden: g.metadata & HIDDEN != 0,
+                    line_top: dy + run.line_top,
+                });
+            }
+        }
+    }
+
+    /// 横書き
+    fn horizontal_glyphs(&mut self, s: &TextStyle, spans: &[Span], deco: bool) -> Option<(Vec<Placed>, f32, f32)> {
         let metrics = |size: f32| Metrics::new(size, (size * 1.2 + s.spacing_y).max(1.0));
-        let rich: Vec<(&str, Attrs)> =
-            spans.iter().map(|sp| (sp.text.as_str(), self.span_attrs(sp, metrics(sp.size), s.spacing_x, deco))).collect();
-        let base = self.span_attrs(&spans[0], metrics(s.size), s.spacing_x, deco);
+        let rich: Vec<(&str, Attrs)> = spans
+            .iter()
+            .enumerate()
+            .map(|(i, sp)| (sp.text.as_str(), self.span_attrs(sp, i, metrics(sp.size), s.spacing_x, deco)))
+            .collect();
+        let base = self.span_attrs(&spans[0], 0, metrics(s.size), s.spacing_x, deco);
         let align = match s.align.rem_euclid(3) {
             0 => Align::Left,
             1 => Align::Center,
@@ -216,45 +286,41 @@ impl TextRasterizer {
             return None;
         }
         buffer.set_size(Some(text_w), None);
-        buffer.shape_until_scroll(&mut self.fonts, false);
-
-        let w = (text_w as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
-        let h = (text_h as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
-        let mut img = vec![0u8; (w * h * 4) as usize];
-        self.draw_rgba(&mut buffer, &mut img, w, h, pad, pad);
-        Some((img, w, h))
+        let mut glyphs = Vec::new();
+        self.collect(&mut buffer, 0.0, 0.0, &mut glyphs);
+        Some((glyphs, text_w, text_h))
     }
 
     /// 縦書き。各行を 1 列とし、右の列から左へ並べる。字間は spacing_x、列の間は spacing_y を使う
-    fn vertical_rgba(&mut self, s: &TextStyle, spans: &[Span], pad: i32, deco: bool) -> Option<(Vec<u8>, u32, u32)> {
+    fn vertical_glyphs(&mut self, s: &TextStyle, spans: &[Span], deco: bool) -> Option<(Vec<Placed>, f32, f32)> {
         let k = (s.align - 9).clamp(0, 8);
         let vjust = (k % 3) as f32;
         let metrics = |size: f32| Metrics::new(size, (size * 1.1 + s.spacing_x).max(1.0));
-        // 行(= 列)ごとに、(文字, 範囲) の並びに分ける
-        let mut cols: Vec<Vec<(String, &Span)>> = vec![Vec::new()];
-        for sp in spans {
+        // 行(= 列)ごとに、(文字, 範囲の番号) の並びに分ける
+        let mut cols: Vec<Vec<(String, usize)>> = vec![Vec::new()];
+        for (si, sp) in spans.iter().enumerate() {
             for c in sp.text.chars() {
                 if c == '\n' {
                     cols.push(Vec::new());
                 } else if c != '\r' {
-                    cols.last_mut().unwrap().push((vertical_form(c).to_string(), sp));
+                    cols.last_mut().unwrap().push((vertical_form(c).to_string(), si));
                 }
             }
         }
         // 1 文字ずつ改行して中央揃えにすると、縦に並んだ 1 列になる
         let mut columns = Vec::new();
         for col in &cols {
-            let col_size = col.iter().map(|(_, sp)| sp.size).fold(0.0f32, f32::max);
+            let col_size = col.iter().map(|(_, si)| spans[*si].size).fold(0.0f32, f32::max);
             let col_w = ((if col_size > 0.0 { col_size } else { s.size }) * 1.2 + s.spacing_y).max(1.0).ceil();
             let mut rich: Vec<(&str, Attrs)> = Vec::new();
-            for (i, (ch, sp)) in col.iter().enumerate() {
-                let a = self.span_attrs(sp, metrics(sp.size), 0.0, deco);
+            for (i, (ch, si)) in col.iter().enumerate() {
+                let a = self.span_attrs(&spans[*si], *si, metrics(spans[*si].size), 0.0, deco);
                 if i > 0 {
                     rich.push(("\n", a.clone()));
                 }
                 rich.push((ch.as_str(), a));
             }
-            let base = self.span_attrs(&spans[0], metrics(s.size), 0.0, deco);
+            let base = self.span_attrs(&spans[0], 0, metrics(s.size), 0.0, deco);
             let mut buffer = Buffer::new(&mut self.fonts, metrics(s.size));
             buffer.set_size(Some(col_w), None);
             buffer.set_rich_text(rich.iter().map(|(t, a)| (*t, a.clone())), &base, Shaping::Advanced, Some(Align::Center));
@@ -271,18 +337,88 @@ impl TextRasterizer {
         if text_h <= 0.0 {
             return None;
         }
-        let w = (text_w as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
-        let h = (text_h as i32 + pad * 2).clamp(1, MAX_SIZE as i32) as u32;
-        let mut img = vec![0u8; (w * h * 4) as usize];
+        let mut glyphs = Vec::new();
         let mut right = text_w;
         for (buffer, col_w, col_h) in columns.iter_mut() {
             right -= *col_w;
             // 列の中の揃え(上寄・中央・下寄)
-            let y = pad + ((text_h - *col_h) * vjust / 2.0) as i32;
-            self.draw_rgba(buffer, &mut img, w, h, pad + right as i32, y);
+            let y = ((text_h - *col_h) * vjust / 2.0).floor();
+            self.collect(buffer, right, y, &mut glyphs);
         }
-        Some((img, w, h))
+        Some((glyphs, text_w, text_h))
     }
+}
+
+/// 配置した 1 文字
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    key: cosmic_text::CacheKey,
+    x: i32,
+    y: i32,
+    color: CtColor,
+    /// どの範囲の文字か
+    span: usize,
+    hidden: bool,
+    /// この文字の行の上端(<p> の絶対位置の基準)
+    line_top: f32,
+}
+
+/// 文字ごとの画像
+pub struct CharImage {
+    /// 何文字目か(配置の順)
+    pub index: usize,
+    pub image: RasterImage,
+    /// テキスト全体の基準点から、この文字の中心までのずれ(px)
+    pub offset: [f32; 2],
+}
+
+/// テキストの枠のうち、基準点の位置(幅・高さに対する割合)
+fn pivot_fraction(s: &TextStyle) -> (f32, f32) {
+    if s.align >= 9 {
+        // 縦書き: 9 + 横の基準(右・中・左)× 3 + 列内の揃え(上・中央・下)
+        let k = (s.align - 9).clamp(0, 8);
+        (1.0 - (k / 3) as f32 / 2.0, (k % 3) as f32 / 2.0)
+    } else {
+        (s.align.rem_euclid(3) as f32 / 2.0, (s.align.rem_euclid(9) / 3) as f32 / 2.0)
+    }
+}
+
+/// <p> の位置指定を文字に反映する。範囲ごとに、その範囲を始めた <p> を一度だけ当てる
+fn apply_positions(glyphs: &mut [Placed], spans: &[Span]) {
+    let (mut ox, mut oy) = (0.0f32, 0.0f32);
+    let mut current = 0;
+    for (si, sp) in spans.iter().enumerate() {
+        if sp.pos_id != current {
+            current = sp.pos_id;
+            if let Some((ax, ay)) = sp.pos {
+                // 絶対位置は、この範囲の最初の文字(行の上端)を基準にずらす
+                let first = glyphs.iter().find(|g| g.span == si).map(|g| (g.x as f32, g.line_top));
+                let (fx, fy) = first.unwrap_or((0.0, 0.0));
+                match ax {
+                    PosAxis::Rel(d) => ox += d,
+                    PosAxis::Abs(v) => ox = v - fx,
+                }
+                match ay {
+                    PosAxis::Rel(d) => oy += d,
+                    PosAxis::Abs(v) => oy = v - fy,
+                }
+            }
+        }
+        if ox != 0.0 || oy != 0.0 {
+            for g in glyphs.iter_mut().filter(|g| g.span == si) {
+                g.x += ox.round() as i32;
+                g.y += oy.round() as i32;
+                g.line_top += oy;
+            }
+        }
+    }
+}
+
+/// <p> の 1 軸: 相対(+/- 付き)か絶対か
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PosAxis {
+    Rel(f32),
+    Abs(f32),
 }
 
 /// テキスト制御文字で区切った範囲(この範囲の書式)
@@ -297,6 +433,9 @@ pub struct Span {
     pub color2: Color,
     /// まだ表示しない文字(表示速度)。配置はそのままで、描かない
     pub hidden: bool,
+    /// <p> の位置指定の通し番号(0 = 指定なし)と、その指定
+    pub pos_id: u32,
+    pub pos: Option<(PosAxis, PosAxis)>,
 }
 
 /// 消去(<c>)で区切ったページ: (表示を始める時刻, [(文字, 書式, 表示される時刻)])
@@ -312,8 +451,8 @@ enum Timing {
     WaitSecs(f32),
     /// `<c>` 消去(待ってから、それまでの文字を消して先頭から表示し直す)
     Clear { chars: f32, secs: f32 },
-    /// `<pX,Y>` 位置(未対応。取り除くだけ)
-    Position,
+    /// `<pX,Y>` 位置(+/- 付きは今の位置からの相対、付かなければテキストの左上からの絶対)
+    Position(PosAxis, PosAxis),
 }
 
 fn timing_tag(tag: &str) -> Option<Timing> {
@@ -333,7 +472,15 @@ fn timing_tag(tag: &str) -> Option<Timing> {
             Some(v) => Some(Timing::Clear { chars: 0.0, secs: num(v)? }),
             None => Some(Timing::Clear { chars: num(args)?, secs: 0.0 }),
         },
-        'p' if !args.is_empty() && args.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '+' | '-')) => Some(Timing::Position),
+        'p' => {
+            let (x, y) = args.split_once(',')?;
+            let axis = |v: &str| {
+                let v = v.trim();
+                let n = v.parse::<f32>().ok().filter(|n| n.is_finite())?;
+                Some(if v.starts_with(['+', '-']) { PosAxis::Rel(n) } else { PosAxis::Abs(n) })
+            };
+            Some(Timing::Position(axis(x)?, axis(y)?))
+        }
         _ => None,
     }
 }
@@ -343,7 +490,7 @@ fn timing_tag(tag: &str) -> Option<Timing> {
 /// - `<sN>` 大きさ、`<sN,フォント>`、`<sN,フォント,B|I|BI>`(大きさは省略可)、`<s>` 元に戻す
 /// - 表示速度(`s.speed` 文字/秒、0 なら一度に表示)と `<rN>`(速度の変更)・`<wN>` / `<w*N>`(待機)・
 ///   `<c>` / `<cN>` / `<c*N>`(待ってから消去し、先頭から表示し直す)。まだ表示しない文字は `hidden`
-/// - `<pX,Y>`(位置)は未対応で、取り除くだけ
+/// - `<pX,Y>` 位置(`<p+10,-5>` は相対、`<p100,50>` はテキストの左上からの絶対)
 /// - それ以外の `<…>` はそのまま文字として表示する
 pub fn parse_spans(s: &TextStyle) -> Vec<Span> {
     let base = Span {
@@ -355,6 +502,8 @@ pub fn parse_spans(s: &TextStyle) -> Vec<Span> {
         color: s.color,
         color2: s.color2,
         hidden: false,
+        pos_id: 0,
+        pos: None,
     };
     let base_speed = s.speed.max(0.0);
     let mut speed = base_speed;
@@ -397,7 +546,10 @@ pub fn parse_spans(s: &TextStyle) -> Vec<Span> {
                     t += secs;
                     pages.push((t, Vec::new()));
                 }
-                Timing::Position => {}
+                Timing::Position(x, y) => {
+                    cur.pos_id += 1;
+                    cur.pos = Some((x, y));
+                }
             }
         } else {
             push_text(&mut pages, &mut t, "<", &cur, speed);
@@ -459,7 +611,18 @@ pub struct TagReport {
 }
 
 pub fn tag_report(text: &str) -> TagReport {
-    let base = Span { text: String::new(), size: 34.0, font: String::new(), bold: false, italic: false, color: Color::WHITE, color2: Color::default(), hidden: false };
+    let base = Span {
+        text: String::new(),
+        size: 34.0,
+        font: String::new(),
+        bold: false,
+        italic: false,
+        color: Color::WHITE,
+        color2: Color::default(),
+        hidden: false,
+        pos_id: 0,
+        pos: None,
+    };
     let mut r = TagReport::default();
     let mut rest = text;
     while let Some(i) = rest.find('<') {
@@ -469,7 +632,7 @@ pub fn tag_report(text: &str) -> TagReport {
         match (apply_tag(tag, &base, &base), timing_tag(tag)) {
             (Some(_), _) if tag.starts_with('#') => r.colors += 1,
             (Some(_), _) => r.sizes += 1,
-            (None, Some(Timing::Position)) => r.ignored += 1,
+            (None, Some(_)) if tag.starts_with('p') => r.timing += 1,
             (None, Some(_)) => r.timing += 1,
             (None, None) if tag.starts_with('#') || tag.starts_with('s') => r.invalid.push(format!("<{tag}>")),
             (None, None) => {}
@@ -770,11 +933,13 @@ mod tests {
         let v2 = r.render(&style(9, 0, "あいうえお\nかき")).unwrap();
         assert!(v2.width as f32 > v.width as f32 * 1.8 && v2.height == v.height);
         // 基準点: 上寄[右] = 右上、中央[中] = 中央、下寄[左] = 左下
-        assert_eq!(v.pivot, [v.width as f32, 0.0]);
+        // (基準点は文字の枠の角。画像には装飾用の余白 1px があるので、その分だけ内側)
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() <= 1.5 && (a[1] - b[1]).abs() <= 1.5;
+        assert!(near(v.pivot, [v.width as f32, 0.0]), "{:?}", v.pivot);
         let c = r.render(&style(13, 0, "あい")).unwrap();
-        assert_eq!(c.pivot, [c.width as f32 / 2.0, c.height as f32 / 2.0]);
+        assert!(near(c.pivot, [c.width as f32 / 2.0, c.height as f32 / 2.0]), "{:?}", c.pivot);
         let bl = r.render(&style(17, 0, "あい")).unwrap();
-        assert_eq!(bl.pivot, [0.0, bl.height as f32]);
+        assert!(near(bl.pivot, [0.0, bl.height as f32]), "{:?}", bl.pivot);
         // 2 列目(短い列)の揃え: 上寄なら上端、下寄なら下端に文字がある
         let has_ink = |img: &RasterImage, x0: u32, x1: u32, y0: u32, y1: u32| {
             (y0..y1).any(|y| (x0..x1).any(|x| img.rgba[((y * img.width + x) * 4 + 3) as usize] > 128))
@@ -914,6 +1079,47 @@ mod tests {
         let ink = |img: &RasterImage| img.rgba.chunks(4).filter(|p| p[3] > 128).count();
         assert!(ink(&a) * 3 < ink(&b), "{} vs {}", ink(&a), ink(&b));
         assert!(ink(&a) > 0);
+    }
+
+    #[test]
+    fn position_tags_and_per_char() {
+        let mut r = TextRasterizer::new();
+        let ink_x = |img: &RasterImage| {
+            let xs: Vec<u32> = (0..img.width).filter(|&x| (0..img.height).any(|y| img.rgba[((y * img.width + x) * 4 + 3) as usize] > 128)).collect();
+            (xs[0], *xs.last().unwrap())
+        };
+        // <p+100,+0>: 続きが 100px 右へずれるので、画像が約 100px 広がる
+        let a = r.render(&plain("あい")).unwrap();
+        let b = r.render(&plain("あ<p+100,+0>い")).unwrap();
+        assert!((b.width as i32 - a.width as i32 - 100).abs() <= 6, "{} → {}", a.width, b.width);
+        // <p0,80>: 続きはテキストの左上から (0, 80) に置かれ、下へ伸びる
+        let c = r.render(&plain("あ<p0,80>い")).unwrap();
+        assert!(c.height as i32 >= a.height as i32 + 70, "{} → {}", a.height, c.height);
+        assert!((ink_x(&c).0 as i32 - ink_x(&a).0 as i32).abs() <= 2, "2 文字目も左端から");
+        // 基準点は文字の枠に対して変わらない(左上揃え)
+        assert_eq!(a.pivot, b.pivot);
+
+        // 文字ごとの画像: 見えている文字の数だけ、文字の中心が基準点
+        let chars = r.render_chars(&plain("あい う"));
+        assert_eq!(chars.len(), 3, "空白は画像にしない");
+        assert!(chars[0].offset[0] < chars[1].offset[0] && chars[1].offset[0] < chars[2].offset[0]);
+        assert!(chars.iter().all(|c| c.image.pivot == [c.image.width as f32 / 2.0, c.image.height as f32 / 2.0]));
+        // 中央揃え[中] なら、ずれは基準点のまわりに左右対称
+        let mut centered = plain("あいう");
+        centered.align = 4;
+        let cs = r.render_chars(&centered);
+        assert!((cs[0].offset[0] + cs[2].offset[0]).abs() < 3.0, "{:?} {:?}", cs[0].offset, cs[2].offset);
+        // 表示速度でまだの文字は含まない
+        let mut part = plain("あいう");
+        part.speed = 10.0;
+        part.time = 0.15;
+        assert_eq!(r.render_chars(&part).len(), 2);
+        // 装飾付きでも各文字に縁が付く
+        let mut deco = plain("あい");
+        deco.decoration = 3;
+        deco.color2 = Color { r: 255, g: 0, b: 0 };
+        let cs = r.render_chars(&deco);
+        assert!(cs.iter().all(|c| c.image.rgba.chunks(4).any(|p| p[3] > 200 && p[0] > 200 && p[1] < 60)));
     }
 
     #[test]

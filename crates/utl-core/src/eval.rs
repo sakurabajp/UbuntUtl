@@ -73,8 +73,11 @@ pub struct VisibleObject<'a> {
     /// 進行度(0.0〜1.0)
     pub progress: f64,
     pub transform: Transform,
-    /// オブジェクトの座標 → シーンの座標(グループ制御を含む)
+    /// オブジェクトの座標 → シーンの座標(グループ制御を含む)= `group` × `own.matrix()`
     pub world: Mat4,
+    /// オブジェクト自身の変換(グループ制御を掛ける前)と、グループ制御の行列(文字毎に個別オブジェクト用)
+    pub own: Transform,
+    pub group: Mat4,
     /// このオブジェクトを写すカメラ(カメラ制御の対象でなければ既定のカメラ)
     pub camera: Camera,
 }
@@ -170,6 +173,11 @@ fn hash01(a: u64, b: u64, c: u64) -> f64 {
 
 /// 「振動」フィルタによる位置のずれ(周期ごとに変わる)
 pub fn vibration_offset(obj: &TimelineObject, frame: Frame) -> (f64, f64, f64) {
+    vibration_offset_salted(obj, frame, 0)
+}
+
+/// [`vibration_offset`] の、`salt` ごとに違う揺れ方をする版(文字毎に個別オブジェクトの各文字用)
+pub fn vibration_offset_salted(obj: &TimelineObject, frame: Frame, salt: u64) -> (f64, f64, f64) {
     let mut off = (0.0, 0.0, 0.0);
     for (fi, f) in obj.filters.iter().enumerate() {
         if f.name != "振動" {
@@ -179,7 +187,7 @@ pub fn vibration_offset(obj: &TimelineObject, frame: Frame) -> (f64, f64, f64) {
         let period = n("周期", 1.0).max(1.0) as u64;
         let random_strength = !matches!(f.get("ランダムに強さを変える"), Some(crate::Value::Bool(false)));
         // オブジェクトの位置と何番目のフィルタかを種にする(ID は保存されないので使わない)
-        let seed = obj.start.wrapping_mul(131) ^ (u64::from(obj.layer) << 32) ^ fi as u64;
+        let seed = obj.start.wrapping_mul(131) ^ (u64::from(obj.layer) << 32) ^ fi as u64 ^ salt.wrapping_mul(0x2545_F491_4F6C_DD1D);
         let step = frame.saturating_sub(obj.start) / period;
         let amount = |axis: u64, amp: f64| {
             let r = hash01(seed, step, axis) * 2.0 - 1.0;
@@ -275,7 +283,8 @@ pub fn visible_objects_in<'a>(scene: &SceneView<'a>, frame: Frame) -> Vec<Visibl
             own.z += vz;
             let groups = groups_for(&controls, o);
             // 外側(上のレイヤー)のグループ制御から順に掛ける
-            let world = groups.iter().fold(Mat4::IDENTITY, |m, g| m * group_matrix(g, frame)) * own.matrix();
+            let group = groups.iter().fold(Mat4::IDENTITY, |m, g| m * group_matrix(g, frame));
+            let world = group * own.matrix();
             // 平面上の値(位置・拡大率・回転)は内側から順に適用する
             let mut transform = own;
             for g in groups.iter().rev() {
@@ -288,6 +297,8 @@ pub fn visible_objects_in<'a>(scene: &SceneView<'a>, frame: Frame) -> Vec<Visibl
                 progress: o.progress(frame),
                 transform,
                 world,
+                own,
+                group,
                 camera: Camera::default(),
             }
         })
@@ -434,6 +445,19 @@ mod tests {
         tc.source_mut().unwrap().set("位置", t(100.0));
         q.add(tc);
         assert!(visible_objects(&q, 5).is_empty());
+    }
+
+    #[test]
+    fn vibration_differs_per_salt() {
+        let mut o = TimelineObject::new(ObjectKind::Text, 0, 0, 9);
+        let mut f = crate::Filter::new("振動").unwrap();
+        f.set("Y", Value::Track(Track::fixed(30.0)));
+        o.add_effect(f);
+        let ys: Vec<f64> = (0..6).map(|salt| vibration_offset_salted(&o, 0, salt).1).collect();
+        assert_eq!(ys[0], vibration_offset(&o, 0).1);
+        assert!(ys.iter().all(|y| y.abs() <= 30.0));
+        let distinct = ys.iter().map(|y| (y * 1000.0).round() as i64).collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(distinct, 6);
     }
 
     #[test]

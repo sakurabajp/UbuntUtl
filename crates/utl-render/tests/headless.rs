@@ -767,3 +767,46 @@ fn prev_object_and_partial_filter() {
         }
     }
 }
+
+/// 文字毎に個別オブジェクト: 回転が文字ごとに効く(並びは横のまま)
+#[test]
+fn per_char_objects() {
+    let _gpu = serial();
+    let text = |per_char: bool, rot: f64, vib: bool| {
+        let mut p = Project::new(ProjectSettings { width: 320, height: 320, ..Default::default() });
+        let mut o = TimelineObject::new(ObjectKind::Text, 0, 0, 9);
+        let src = o.source_mut().unwrap();
+        src.set("text", Value::Text("あいうえ".into()));
+        src.set("サイズ", track(40.0));
+        src.set("align", Value::Int(4));
+        src.set("文字毎に個別オブジェクト", Value::Bool(per_char));
+        o.filters.last_mut().unwrap().set("回転", track(rot));
+        if vib {
+            let mut f = utl_core::Filter::new("振動").unwrap();
+            f.set("X", track(0.0));
+            f.set("Y", track(30.0));
+            o.add_effect(f);
+        }
+        p.add(o);
+        render_pixels(&p)
+    };
+    let bbox = |img: &[u8]| {
+        let ink: Vec<(u32, u32)> = (0..320u32).flat_map(|y| (0..320u32).map(move |x| (x, y))).filter(|&(x, y)| img[((y * 320 + x) * 4) as usize] > 128).collect();
+        let (x0, x1) = (ink.iter().map(|p| p.0).min().unwrap(), ink.iter().map(|p| p.0).max().unwrap());
+        let (y0, y1) = (ink.iter().map(|p| p.1).min().unwrap(), ink.iter().map(|p| p.1).max().unwrap());
+        (x1 - x0, y1 - y0)
+    };
+    let Some(whole) = text(false, 90.0, false) else { return };
+    let (ww, wh) = bbox(&whole);
+    assert!(wh > ww * 2, "全体の回転は縦長: {ww}x{wh}");
+    let per = text(true, 90.0, false).unwrap();
+    let (pw, ph) = bbox(&per);
+    assert!(pw > ph * 2, "文字ごとの回転は横に並んだまま: {pw}x{ph}");
+    // 回転なしなら、文字毎でも見た目はほぼ同じ
+    let (a, b) = (bbox(&text(false, 0.0, false).unwrap()), bbox(&text(true, 0.0, false).unwrap()));
+    assert!(a.0.abs_diff(b.0) <= 3 && a.1.abs_diff(b.1) <= 3, "{a:?} {b:?}");
+    // 振動は文字ごとに違う(全体の振動なら高さは変わらないが、文字ごとならばらつく)
+    let (_, vh_whole) = bbox(&text(false, 0.0, true).unwrap());
+    let (_, vh_per) = bbox(&text(true, 0.0, true).unwrap());
+    assert!(vh_per >= vh_whole + 3, "{vh_whole} → {vh_per}");
+}
