@@ -21,7 +21,7 @@ fn clip(name: &str, y: u32, trc: &str, primaries: &str) -> Option<PathBuf> {
     ok.then_some(path)
 }
 
-fn center(path: &PathBuf) -> [u8; 4] {
+fn center(path: &std::path::Path) -> [u8; 4] {
     let mut v = utl_media::default_backend().open_video(path).unwrap();
     let f = v.frame_at(0.1).unwrap();
     let i = ((f.width * (f.height / 2) + f.width / 2) * 4) as usize;
