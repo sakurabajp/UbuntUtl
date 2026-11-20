@@ -72,6 +72,8 @@ pub struct Settings {
     pub preview_safe: bool,
     /// タイムラインのドラッグで音を鳴らす
     pub scrub: bool,
+    /// 複数選択中のプロパティの変更を、他の選択オブジェクトにも反映する
+    pub batch_edit: bool,
     /// 最近使ったファイル(新しい順)
     pub recent: Vec<PathBuf>,
 }
@@ -97,6 +99,7 @@ impl Default for Settings {
             grid_size: 100,
             preview_safe: false,
             scrub: true,
+            batch_edit: true,
             recent: Vec::new(),
         }
     }
@@ -186,6 +189,7 @@ impl Settings {
         pv.push("grid_size", self.grid_size.to_string());
         pv.push("safe_area", if self.preview_safe { "1" } else { "0" });
         pv.push("scrub", if self.scrub { "1" } else { "0" });
+        pv.push("batch_edit", if self.batch_edit { "1" } else { "0" });
         doc.sections.push(pv);
 
         let mut rc = Section::new("recent");
@@ -227,6 +231,7 @@ impl Settings {
             s.grid_size = pv.get("grid_size").and_then(|v| v.trim().parse().ok()).unwrap_or(s.grid_size).clamp(4, 2000);
             s.preview_safe = pv.get("safe_area").is_some_and(|v| v.trim() == "1");
             s.scrub = pv.get("scrub").is_none_or(|v| v.trim() != "0");
+            s.batch_edit = pv.get("batch_edit").is_none_or(|v| v.trim() != "0");
             s.proxy_height = pv.get("proxy_height").and_then(|v| v.trim().parse().ok()).unwrap_or(s.proxy_height).clamp(144, 2160);
         }
         if let Some(rc) = doc.section("recent") {
@@ -262,6 +267,7 @@ mod tests {
         s.grid_size = 64;
         s.preview_safe = true;
         s.scrub = false;
+        s.batch_edit = false;
         s.recent = vec!["/tmp/a.utl".into(), "/tmp/b c.exo".into()];
         assert_eq!(Settings::from_ini(&s.to_ini()), s);
         // 壊れた・空の設定ファイルでも既定値で起動できる

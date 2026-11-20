@@ -81,6 +81,8 @@ pub struct UtlApp {
     pub keyboard: keyboard::KeyboardState,
     /// スクラブの音を止める時刻
     scrub_until: Option<Instant>,
+    /// フォント一覧の見本画像
+    pub font_previews: Arc<std::sync::Mutex<properties::FontPreviews>>,
     /// システムのフォント一覧(起動時に別スレッドで読み込む。読み終わるまでは空)
     pub fonts: Arc<std::sync::OnceLock<Vec<utl_render::raster::FontFamily>>>,
     /// 静止画の保存(バックグラウンド)
@@ -130,6 +132,7 @@ impl UtlApp {
             keyboard: keyboard::KeyboardState::default(),
             scrub_until: None,
             still_job: None,
+            font_previews: Default::default(),
             fonts: {
                 let fonts = Arc::new(std::sync::OnceLock::new());
                 let (slot, ctx) = (fonts.clone(), cc.egui_ctx.clone());

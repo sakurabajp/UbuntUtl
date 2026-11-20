@@ -6,9 +6,47 @@ use utl_core::registry::{self, FilterRole, ParamKind};
 use utl_core::{Filter, Motion, ObjectId, Track, Value};
 use utl_render::raster::FontFamily;
 
+/// フォント一覧に出す見本の画像(そのフォントで描いた名前)。一覧を開いたときに、見えている分だけ作る
+#[derive(Default)]
+pub struct FontPreviews {
+    raster: Option<utl_render::raster::TextRasterizer>,
+    textures: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+}
+
+impl FontPreviews {
+    fn get(&mut self, ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.textures.get(name) {
+            return t.clone();
+        }
+        let raster = self.raster.get_or_insert_with(utl_render::raster::TextRasterizer::new);
+        let style = utl_render::raster::TextStyle {
+            text: format!("{name}  あア亜 Abc"),
+            size: 17.0,
+            font: name.to_string(),
+            color: utl_core::Color::WHITE,
+            color2: utl_core::Color::default(),
+            decoration: 0,
+            bold: false,
+            italic: false,
+            align: 0,
+            spacing_x: 0.0,
+            spacing_y: 0.0,
+            speed: 0.0,
+            time: 0.0,
+        };
+        let tex = raster.render(&style).map(|img| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.rgba);
+            ctx.load_texture(format!("font:{name}"), image, egui::TextureOptions::LINEAR)
+        });
+        self.textures.insert(name.to_string(), tex.clone());
+        tex
+    }
+}
+
 pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     crate::keyboard::pane_frame(app, ui, crate::keyboard::Pane::Properties);
     let fonts = app.fonts.clone();
+    let previews = app.font_previews.clone();
     let Some(id) = app.selected else {
         ui.add_space(8.0);
         ui.weak("タイムライン上のオブジェクトを選択すると、ここで設定を編集できます。");
@@ -43,7 +81,8 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         ui.heading(obj.display_name());
         let others = app.selection.iter().filter(|s| **s != id).count();
         if others > 0 {
-            ui.weak(format!("ほか {others} 個を選択中(タイムライン・プレビューでまとめて移動できます)"));
+            ui.checkbox(&mut app.settings.batch_edit, format!("選択中のほか {others} 個にも同じ変更を反映"))
+                .on_hover_text("値を変えると、同じフィルタを持つ他の選択オブジェクトにも同じ値を設定します(位置・長さ・レイヤーは除く)");
         }
         ui.weak(obj.kind().label());
         ui.add_space(4.0);
@@ -88,7 +127,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                 .default_open(true)
                 .show(ui, |ui| {
                     let hl = kb_row.as_ref().filter(|r| r.filter == fi);
-                    filter_params(ui, id, fi, seg, f, fonts.get().map(Vec::as_slice), hl, focus_fi == Some(fi));
+                    filter_params(ui, id, fi, seg, f, fonts.get().map(Vec::as_slice), &previews, hl, focus_fi == Some(fi));
                     if role == Some(FilterRole::Effect) && ui.small_button("このフィルタを削除").clicked() {
                         remove_filter = Some(fi);
                     }
@@ -139,10 +178,71 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     }
     if obj != orig {
         app.begin_edit();
+        // 複数選択中は、変えた値を他のオブジェクトにも反映する
+        if app.settings.batch_edit && app.selection.len() > 1 {
+            let changes = changed_params(&orig, &obj);
+            let others: Vec<ObjectId> = app.selection.iter().copied().filter(|s| *s != id).collect();
+            for other in others {
+                let locked = app.project.get(other).is_some_and(|o| app.project.is_locked(o.layer));
+                if let (false, Some(o)) = (locked, app.project.get_mut(other)) {
+                    apply_changes(o, &changes);
+                }
+            }
+        }
         if let Some(o) = app.project.get_mut(id) {
             *o = obj;
         }
     }
+}
+
+/// 1 つの値の変更: (フィルタ名, 同じ名前のフィルタの何番目か, キー, 新しい値)。フラグ類はフィルタ名を空にする
+type Change = (String, usize, String, Value);
+
+/// `before` → `after` で変わったパラメータとフラグ
+pub fn changed_params(before: &utl_core::TimelineObject, after: &utl_core::TimelineObject) -> Vec<Change> {
+    let mut v = Vec::new();
+    for (fi, (fb, fa)) in before.filters.iter().zip(&after.filters).enumerate() {
+        if fb.name != fa.name {
+            continue;
+        }
+        let nth = before.filters[..fi].iter().filter(|f| f.name == fb.name).count();
+        for (key, value) in &fa.params {
+            if fb.get(key) != Some(value) {
+                v.push((fa.name.clone(), nth, key.clone(), value.clone()));
+            }
+        }
+    }
+    for (key, b, a) in [("camera", before.camera, after.camera), ("clipping", before.clipping, after.clipping)] {
+        if a != b {
+            v.push((String::new(), 0, key.into(), Value::Bool(a)));
+        }
+    }
+    v
+}
+
+/// 変更を `o` に当てる(同じ名前のフィルタの同じ順番のもの・同じキーがあるときだけ)
+pub fn apply_changes(o: &mut utl_core::TimelineObject, changes: &[Change]) {
+    for (name, nth, key, value) in changes {
+        if name.is_empty() {
+            let flag = matches!(value, Value::Bool(true));
+            match key.as_str() {
+                "camera" => o.camera = flag,
+                "clipping" => o.clipping = flag,
+                _ => {}
+            }
+            continue;
+        }
+        // テキストの本文・素材ファイルはオブジェクトごとの内容なので、まとめて変えない
+        if key == "text" || key == "file" {
+            continue;
+        }
+        if let Some(f) = o.filters.iter_mut().filter(|f| f.name == *name).nth(*nth)
+            && f.get(key).is_some()
+        {
+            f.set(key, value.clone());
+        }
+    }
+    o.normalize_tracks();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -153,6 +253,7 @@ fn filter_params(
     seg: usize,
     f: &mut Filter,
     fonts: Option<&[FontFamily]>,
+    previews: &std::sync::Mutex<FontPreviews>,
     highlight: Option<&crate::keyboard::Row>,
     focus_text: bool,
 ) {
@@ -180,7 +281,7 @@ fn filter_params(
                 && key == "font"
                 && let Value::Str(name) = value
             {
-                font_widget(ui, id, name, fonts);
+                font_widget(ui, id, name, fonts, previews);
                 ui.end_row();
                 continue;
             }
@@ -207,7 +308,7 @@ fn filter_params(
 }
 
 /// フォントの選択(検索付き)。一覧に無い名前(.exo から読んだ Windows のフォントなど)もそのまま保持する
-fn font_widget(ui: &mut egui::Ui, id: ObjectId, value: &mut String, fonts: Option<&[FontFamily]>) {
+fn font_widget(ui: &mut egui::Ui, id: ObjectId, value: &mut String, fonts: Option<&[FontFamily]>, previews: &std::sync::Mutex<FontPreviews>) {
     let Some(fonts) = fonts else {
         ui.horizontal(|ui| {
             ui.text_edit_singleline(value);
@@ -223,8 +324,31 @@ fn font_widget(ui: &mut egui::Ui, id: ObjectId, value: &mut String, fonts: Optio
         ui.add(egui::TextEdit::singleline(&mut query).hint_text("検索…").desired_width(f32::INFINITY)).request_focus();
         ui.data_mut(|d| d.insert_temp(search_id, query.clone()));
         let q = query.to_lowercase();
+        // 各行は、そのフォントで描いた見本(見えている行だけ作る)
+        let mut previews = previews.lock().unwrap_or_else(|e| e.into_inner());
         for f in fonts.iter().filter(|f| q.is_empty() || f.label.to_lowercase().contains(&q)) {
-            ui.selectable_value(value, f.name.clone(), &f.label);
+            let selected = *value == f.name;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(260.0), 26.0), egui::Sense::click());
+            if ui.is_rect_visible(rect) {
+                let visuals = ui.style().interact_selectable(&resp, selected);
+                if selected || resp.hovered() {
+                    ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
+                }
+                match previews.get(ui.ctx(), &f.name) {
+                    Some(tex) => {
+                        let size = tex.size_vec2() * (20.0 / tex.size_vec2().y.max(1.0));
+                        let r = egui::Rect::from_min_size(rect.left_center() + egui::vec2(4.0, -size.y / 2.0), size);
+                        ui.painter().with_clip_rect(rect).image(tex.id(), r, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), visuals.text_color());
+                    }
+                    None => {
+                        ui.painter().text(rect.left_center() + egui::vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, &f.label, egui::FontId::proportional(13.0), visuals.text_color());
+                    }
+                }
+            }
+            if resp.on_hover_text(&f.label).clicked() {
+                *value = f.name.clone();
+                ui.close();
+            }
         }
     });
     if installed.is_none() {
@@ -354,5 +478,54 @@ fn track_widget(ui: &mut egui::Ui, t: &mut Track, seg: usize, decimals: u8, min:
         t.accel = false;
         t.decel = false;
         t.setting = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use utl_core::{ObjectKind, TimelineObject, Track};
+
+    #[test]
+    fn font_preview_cache() {
+        let ctx = egui::Context::default();
+        let mut p = FontPreviews::default();
+        let fonts = utl_render::raster::system_font_families();
+        let Some(first) = fonts.first() else { return };
+        let a = p.get(&ctx, &first.name).expect("見本ができる");
+        assert!(a.size()[0] > a.size()[1]);
+        // 2 回目はキャッシュ(同じテクスチャ)
+        assert_eq!(p.get(&ctx, &first.name).unwrap().id(), a.id());
+        // 無いフォントは既定のフォントで描く
+        assert!(p.get(&ctx, "存在しないフォント").is_some());
+    }
+
+    #[test]
+    fn batch_changes() {
+        let mut a = TimelineObject::new(ObjectKind::Text, 0, 0, 9);
+        a.source_mut().unwrap().set("text", Value::Text("A".into()));
+        let mut edited = a.clone();
+        edited.source_mut().unwrap().set("サイズ", Value::Track(Track::fixed(80.0)));
+        edited.source_mut().unwrap().set("text", Value::Text("A2".into()));
+        edited.filters.last_mut().unwrap().set("Y", Value::Track(Track::fixed(300.0)));
+        edited.clipping = true;
+        let changes = changed_params(&a, &edited);
+        assert_eq!(changes.len(), 4);
+
+        // 中間点のある別のテキスト: 本文はそのまま、大きさ・Y・クリッピングが変わる
+        let mut b = TimelineObject::new(ObjectKind::Text, 1, 0, 29);
+        b.source_mut().unwrap().set("text", Value::Text("B".into()));
+        b.add_midpoint(10);
+        apply_changes(&mut b, &changes);
+        let src = b.source().unwrap();
+        assert_eq!(src.get("text"), Some(&Value::Text("B".into())));
+        assert!(matches!(src.get("サイズ"), Some(Value::Track(t)) if t.start == 80.0 && t.mids.len() == 1));
+        assert!(matches!(b.filters.last().unwrap().get("Y"), Some(Value::Track(t)) if t.start == 300.0));
+        assert!(b.clipping);
+        // 図形には同じフィルタ(テキスト)が無いので、標準描画の Y とクリッピングだけ
+        let mut shape = TimelineObject::new(ObjectKind::Shape, 2, 0, 9);
+        apply_changes(&mut shape, &changes);
+        assert!(matches!(shape.filters.last().unwrap().get("Y"), Some(Value::Track(t)) if t.start == 300.0));
+        assert!(shape.source().unwrap().get("サイズ").is_some_and(|v| v.as_f64() != Some(80.0)));
     }
 }
