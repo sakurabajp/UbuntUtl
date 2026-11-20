@@ -1,28 +1,41 @@
-//! プリセット: 装飾・加工を済ませたオブジェクト(複数可。字幕 + フィルタオブジェクトなど)を保存して使い回す。
+//! エイリアス: 装飾・加工を済ませたオブジェクト(複数可。字幕 + フィルタオブジェクトなど)を保存して使い回す。
 //!
 //! `~/.local/share/ubuntutl/presets/名前.utl` に、ふつうのプロジェクト形式で保存する
 //! (先頭フレーム 0・一番上のレイヤー 0 にそろえる)。使い方は 2 通り:
 //! - 追加: 位置関係を保ったまま、現在フレームの空いているレイヤーに置く
 //! - 装飾を適用: 選択中の同じ種類のオブジェクトの、内容(テキスト・ファイル)・長さ・位置は残して、
-//!   フィルタ・パラメータ(装飾や効果)を置き換える(1 つのオブジェクトのプリセットのみ)
+//!   フィルタ・パラメータ(装飾や効果)を置き換える(1 つのオブジェクトのエイリアスのみ)
 
 use std::path::{Path, PathBuf};
 use utl_core::{ObjectId, ObjectKind, Project, ProjectSettings, TimelineObject, Value};
 use utl_format::native;
 
-/// 既定の保存場所
+/// 既定の保存場所(以前の presets フォルダがあれば aliases へ移す)
 pub fn default_dir() -> PathBuf {
-    crate::settings::data_dir().join("presets")
+    let dir = crate::settings::data_dir().join("aliases");
+    let old = crate::settings::data_dir().join("presets");
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    dir
+}
+
+/// AviUtl のエイリアス(.exa)を読み込み、`dir` にエイリアスとして保存する。保存した名前と警告を返す
+pub fn import_exa(dir: &Path, path: &Path, opts: &utl_format::ExoOptions, settings: &ProjectSettings) -> Result<(String, Vec<String>), String> {
+    let (obj, warnings) = utl_format::exa::import(path, opts).map_err(|e| format!("{}: {e}", path.display()))?;
+    let name = path.file_stem().map_or_else(|| "エイリアス".into(), |s| s.to_string_lossy().into_owned());
+    save(dir, &name, &[obj], settings)?;
+    Ok((name, warnings))
 }
 
 /// 名前をファイル名に使える形にする(使えない文字は「_」に)
 fn file_name(name: &str) -> String {
     let n: String = name.trim().chars().map(|c| if matches!(c, '/' | '\\' | '\0') || c.is_control() { '_' } else { c }).collect();
     let n = n.trim_start_matches('.').to_string();
-    if n.is_empty() { "プリセット".into() } else { n }
+    if n.is_empty() { "エイリアス".into() } else { n }
 }
 
-/// 保存済みのプリセット(名前順)
+/// 保存済みのエイリアス(名前順)
 pub fn list(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -37,7 +50,7 @@ pub fn list(dir: &Path) -> Vec<(String, PathBuf)> {
     v
 }
 
-/// `objs` をプリセット `name` として保存する(同じ名前があれば上書き)
+/// `objs` をエイリアス `name` として保存する(同じ名前があれば上書き)
 pub fn save(dir: &Path, name: &str, objs: &[TimelineObject], settings: &ProjectSettings) -> Result<PathBuf, String> {
     let base_start = objs.iter().map(|o| o.start).min().ok_or("オブジェクトを選んでください")?;
     let base_layer = objs.iter().map(|o| o.layer).min().unwrap_or(0);
@@ -55,7 +68,7 @@ pub fn save(dir: &Path, name: &str, objs: &[TimelineObject], settings: &ProjectS
     Ok(path)
 }
 
-/// プリセットのオブジェクト(先頭フレーム 0・一番上のレイヤー 0)
+/// エイリアスのオブジェクト(先頭フレーム 0・一番上のレイヤー 0)
 pub fn load(path: &Path) -> Result<Vec<TimelineObject>, String> {
     let loaded = native::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let objs = loaded.project.objects().to_vec();
@@ -83,7 +96,7 @@ pub fn apply_style(target: &mut TimelineObject, preset: &TimelineObject) -> bool
             }
         }
     }
-    // プリセットの中間点の値は使えないので、各トラックは中間点なしの値として受け取る
+    // エイリアスの中間点の値は使えないので、各トラックは中間点なしの値として受け取る
     for f in &mut filters {
         for (_, v) in &mut f.params {
             if let Value::Track(t) = v {
@@ -153,6 +166,24 @@ mod tests {
         // 種類が違えば適用しない
         let mut shape = TimelineObject::new(ObjectKind::Shape, 0, 0, 9);
         assert!(!apply_style(&mut shape, preset));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exa_import_becomes_alias() {
+        let dir = std::env::temp_dir().join(format!("utl-alias-exa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = text(3, 50, 79, "AviUtl から");
+        let exa = dir.join("見出し.exa");
+        utl_format::exa::export(&o, &ProjectSettings::default(), &exa, &Default::default()).unwrap();
+        let store = dir.join("aliases");
+        let (name, warnings) = import_exa(&store, &exa, &Default::default(), &ProjectSettings::default()).unwrap();
+        assert_eq!(name, "見出し");
+        assert!(warnings.is_empty());
+        let objs = load(&list(&store)[0].1).unwrap();
+        assert_eq!((objs.len(), objs[0].start, objs[0].end), (1, 0, 29));
+        assert_eq!(objs[0].source().unwrap().get("text"), Some(&Value::Text("AviUtl から".into())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

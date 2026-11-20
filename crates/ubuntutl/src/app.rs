@@ -308,33 +308,33 @@ impl UtlApp {
         }
     }
 
-    /// 選択中のオブジェクトをプリセット `name` として保存する
+    /// 選択中のオブジェクトをエイリアス `name` として保存する
     pub fn save_preset(&mut self, name: &str) {
         let objs: Vec<TimelineObject> = self.selected_ids().iter().filter_map(|id| self.project.get(*id).cloned()).collect();
         self.status = match presets::save(&presets::default_dir(), name, &objs, &self.project.settings) {
-            Ok(p) => format!("プリセットを保存しました: {}", p.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()),
-            Err(e) => format!("プリセットを保存できませんでした: {e}"),
+            Ok(p) => format!("エイリアスを保存しました: {}", p.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()),
+            Err(e) => format!("エイリアスを保存できませんでした: {e}"),
         };
     }
 
-    /// プリセットを現在フレームに追加する
+    /// エイリアスを現在フレームに追加する
     pub fn add_preset(&mut self, path: &Path) {
         match presets::load(path) {
             Ok(objs) => {
                 if let Some(ids) = self.insert_objects(objs, self.frame) {
-                    self.status = format!("プリセットを追加しました({} 個のオブジェクト)", ids.len());
+                    self.status = format!("エイリアスを追加しました({} 個のオブジェクト)", ids.len());
                 }
             }
             Err(e) => self.status = e,
         }
     }
 
-    /// 選択中のオブジェクトに、プリセットの装飾を適用する(内容・長さ・位置はそのまま)
+    /// 選択中のオブジェクトに、エイリアスの装飾を適用する(内容・長さ・位置はそのまま)
     pub fn apply_preset_style(&mut self, path: &Path) {
         let preset = match presets::load(path) {
             Ok(objs) if objs.len() == 1 => objs.into_iter().next().unwrap(),
             Ok(_) => {
-                self.status = "複数のオブジェクトのプリセットは、装飾の適用には使えません(追加してください)".into();
+                self.status = "複数のオブジェクトのエイリアスは、装飾の適用には使えません(追加してください)".into();
                 return;
             }
             Err(e) => {
@@ -348,7 +348,7 @@ impl UtlApp {
         let ids = self.selected_ids();
         let targets: Vec<ObjectId> = ids.iter().copied().filter(|id| self.project.get(*id).is_some_and(|o| o.kind() == preset.kind())).collect();
         if targets.is_empty() {
-            self.status = format!("{}のプリセットです。同じ種類のオブジェクトを選んでください", preset.kind().label());
+            self.status = format!("{}のエイリアスです。同じ種類のオブジェクトを選んでください", preset.kind().label());
             return;
         }
         self.single_edit();
@@ -365,9 +365,60 @@ impl UtlApp {
         };
     }
 
+    /// AviUtl のエイリアス(.exa)を読み込んでエイリアスに加える
+    pub fn import_exa_files(&mut self, paths: &[PathBuf]) {
+        let opts = ExoOptions { path_map: self.settings.path_map.clone() };
+        let mut names = Vec::new();
+        let mut problems = Vec::new();
+        for p in paths {
+            match presets::import_exa(&presets::default_dir(), p, &opts, &self.project.settings) {
+                Ok((name, warnings)) => {
+                    names.push(name);
+                    problems.extend(warnings);
+                }
+                Err(e) => problems.push(e),
+            }
+        }
+        self.status = format!("{} 個のエイリアスを読み込みました: {}", names.len(), names.join("、"));
+        if !problems.is_empty() {
+            self.dialogs.show_message("エイリアスの読み込み", problems);
+        }
+    }
+
+    /// エイリアスを AviUtl 用(.exa)に書き出す(1 つのオブジェクトのもののみ)
+    fn export_exa(&mut self, name: &str, path: &Path) {
+        let objs = match presets::load(path) {
+            Ok(o) if o.len() == 1 => o,
+            Ok(_) => {
+                self.status = "複数のオブジェクトのエイリアスは .exa にできません(AviUtl のエイリアスは 1 オブジェクト)".into();
+                return;
+            }
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let Some(mut out) = rfd::FileDialog::new().add_filter("AviUtl エイリアス", &["exa"]).set_file_name(format!("{name}.exa")).save_file() else {
+            return;
+        };
+        if out.extension().is_none() {
+            out.set_extension("exa");
+        }
+        let opts = ExoOptions { path_map: self.settings.path_map.clone() };
+        match utl_format::exa::export(&objs[0], &self.project.settings, &out, &opts) {
+            Ok(warnings) => {
+                self.status = format!(".exa を書き出しました: {}", out.display());
+                if !warnings.is_empty() {
+                    self.dialogs.show_message(".exa の書き出し", warnings);
+                }
+            }
+            Err(e) => self.status = format!(".exa を書き出せませんでした: {e}"),
+        }
+    }
+
     fn preset_menu(&mut self, ui: &mut egui::Ui) {
         let has_sel = !self.selection.is_empty();
-        if ui.add_enabled(has_sel, egui::Button::new("選択中のオブジェクトを保存…")).on_hover_text("複数選ぶと、位置関係ごと 1 つのプリセットになります(字幕 + フィルタオブジェクトなど)").clicked() {
+        if ui.add_enabled(has_sel, egui::Button::new("選択中のオブジェクトを保存…")).on_hover_text("複数選ぶと、位置関係ごと 1 つのエイリアスになります(字幕 + フィルタオブジェクトなど)").clicked() {
             let name = self.selected.and_then(|id| self.project.get(id)).map(|o| o.display_name()).unwrap_or_default();
             self.dialogs.preset_name = Some(name.chars().take(30).collect());
             ui.close();
@@ -375,7 +426,7 @@ impl UtlApp {
         ui.separator();
         let list = presets::list(&presets::default_dir());
         if list.is_empty() {
-            ui.weak("保存したプリセットはありません");
+            ui.weak("保存したエイリアスはありません");
         }
         for (name, path) in list {
             ui.menu_button(&name, |ui| {
@@ -387,10 +438,14 @@ impl UtlApp {
                     self.apply_preset_style(&path);
                     ui.close();
                 }
+                if ui.button("AviUtl 用に書き出す(.exa)…").clicked() {
+                    self.export_exa(&name, &path);
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button("削除").clicked() {
                     self.status = match std::fs::remove_file(&path) {
-                        Ok(()) => format!("プリセット「{name}」を削除しました"),
+                        Ok(()) => format!("エイリアス「{name}」を削除しました"),
                         Err(e) => format!("削除できませんでした: {e}"),
                     };
                     ui.close();
@@ -398,6 +453,12 @@ impl UtlApp {
             });
         }
         ui.separator();
+        if ui.button("AviUtl のエイリアス(.exa)を読み込む…").clicked() {
+            if let Some(files) = rfd::FileDialog::new().add_filter("AviUtl エイリアス", &["exa"]).pick_files() {
+                self.import_exa_files(&files);
+            }
+            ui.close();
+        }
         if ui.button("保存先のフォルダを開く").clicked() {
             let dir = presets::default_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -407,7 +468,7 @@ impl UtlApp {
     }
 
     /// `objs` を相対位置を保ったまま、先頭が `at` になるよう空いているレイヤーに置いて選択する
-    /// (貼り付け・プリセットの追加)。置けなければ None
+    /// (貼り付け・エイリアスの追加)。置けなければ None
     pub fn insert_objects(&mut self, objs: Vec<TimelineObject>, at: Frame) -> Option<Vec<ObjectId>> {
         let base_start = objs.iter().map(|o| o.start).min()?;
         let base_layer = objs.iter().map(|o| o.layer).min()?;
@@ -522,6 +583,19 @@ impl UtlApp {
         let Some(kind) = utl_media::guess_kind(path) else {
             match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
                 Some("utl" | "exo") => self.request(Pending::Open, Some(path.to_path_buf())),
+                // AviUtl と同じく、.exa をドロップしたらそのオブジェクトを置く
+                Some("exa") => match utl_format::exa::import(path, &ExoOptions { path_map: self.settings.path_map.clone() }) {
+                    Ok((obj, _)) => {
+                        let mut obj = obj;
+                        if let Some(l) = layer {
+                            obj.layer = l;
+                        }
+                        if self.insert_objects(vec![obj], self.frame).is_some() {
+                            self.status = format!("エイリアスを置きました: {}", path.display());
+                        }
+                    }
+                    Err(e) => self.status = format!("{}: {e}", path.display()),
+                },
                 _ => self.status = format!("未対応のファイルです: {}", path.display()),
             }
             return;
@@ -1227,7 +1301,7 @@ impl UtlApp {
                     }
                 }
             });
-            ui.menu_button("プリセット", |ui| self.preset_menu(ui));
+            ui.menu_button("エイリアス", |ui| self.preset_menu(ui));
             ui.menu_button("プロキシ", |ui| self.proxy_menu(ui));
             ui.menu_button("設定", |ui| {
                 if ui.button("プロジェクト設定…").clicked() {

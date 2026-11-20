@@ -7,6 +7,7 @@
 //! | `.aup` | × | × | 未対応(バイナリ・非公開仕様)。docs/DESIGN.md 参照 |
 
 mod exedit;
+pub mod exa;
 pub mod exo;
 pub mod ini;
 pub mod native;

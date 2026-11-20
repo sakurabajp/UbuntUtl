@@ -597,14 +597,14 @@ fn context_menu(app: &mut UtlApp, ui: &mut egui::Ui) {
         ui.close();
     }
     ui.separator();
-    if ui.add_enabled(has_sel, egui::Button::new("プリセットとして保存…")).clicked() {
+    if ui.add_enabled(has_sel, egui::Button::new("エイリアスとして保存…")).clicked() {
         let name = app.selected.and_then(|id| app.project.get(id)).map(|o| o.display_name()).unwrap_or_default();
         app.dialogs.preset_name = Some(name.chars().take(30).collect());
         ui.close();
     }
     let list = crate::presets::list(&crate::presets::default_dir());
     if !list.is_empty() {
-        ui.menu_button("プリセットを追加", |ui| {
+        ui.menu_button("エイリアスを追加", |ui| {
             for (name, path) in &list {
                 if ui.button(name).clicked() {
                     if let Some((f, _)) = at {
