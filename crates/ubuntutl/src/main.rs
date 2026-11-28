@@ -28,6 +28,21 @@ fn prefer_x11() -> bool {
     !wayland_requested && std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
 }
 
+/// ウィンドウのアイコン(packaging/icons の PNG を埋め込む)
+fn window_icon() -> eframe::egui::IconData {
+    let decode = || -> Option<eframe::egui::IconData> {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&include_bytes!("../../../packaging/icons/ubuntutl-128.png")[..])).read_info().ok()?;
+        let mut buf = vec![0; reader.output_buffer_size()?];
+        let info = reader.next_frame(&mut buf).ok()?;
+        (info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight).then(|| eframe::egui::IconData {
+            rgba: buf[..info.buffer_size()].to_vec(),
+            width: info.width,
+            height: info.height,
+        })
+    };
+    decode().unwrap_or_default()
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(code) = cli::run(&args) {
@@ -40,7 +55,8 @@ fn main() -> eframe::Result {
             .with_app_id("ubuntutl")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([800.0, 500.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(window_icon()),
         event_loop_builder: Some(Box::new(|builder| {
             if prefer_x11() {
                 use winit::platform::x11::EventLoopBuilderExtX11;
@@ -54,4 +70,13 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(app::UtlApp::new(cc, initial_file)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn window_icon_decodes() {
+        let icon = super::window_icon();
+        assert_eq!((icon.width, icon.height, icon.rgba.len()), (128, 128, 128 * 128 * 4));
+    }
 }

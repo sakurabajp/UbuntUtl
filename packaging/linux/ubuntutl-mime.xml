@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- UbuntUtl が開くファイルの種類(ダブルクリックで開けるようにする) -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-ubuntutl-project">
+    <comment>UbuntUtl project</comment>
+    <comment xml:lang="ja">UbuntUtl プロジェクト</comment>
+    <sub-class-of type="text/plain"/>
+    <icon name="ubuntutl"/>
+    <glob pattern="*.utl"/>
+  </mime-type>
+  <mime-type type="application/x-aviutl-exo">
+    <comment>AviUtl ExEdit object file</comment>
+    <comment xml:lang="ja">AviUtl 拡張編集オブジェクトファイル</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.exo"/>
+  </mime-type>
+  <mime-type type="application/x-aviutl2-project">
+    <comment>AviUtl ExEdit2 project</comment>
+    <comment xml:lang="ja">AviUtl ExEdit2 プロジェクト</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.aup2"/>
+  </mime-type>
+</mime-info>

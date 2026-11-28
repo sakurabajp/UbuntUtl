@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=UbuntUtl
+GenericName=Video Editor
+GenericName[ja]=動画編集
+Comment=Layer-based video editor compatible with AviUtl projects
+Comment[ja]=AviUtl 風のレイヤー型動画編集ソフト
+Exec=ubuntutl %f
+Icon=ubuntutl
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=video;editor;aviutl;exo;subtitle;動画;編集;字幕;
+MimeType=application/x-ubuntutl-project;application/x-aviutl-exo;application/x-aviutl2-project;
+StartupWMClass=ubuntutl
+StartupNotify=true

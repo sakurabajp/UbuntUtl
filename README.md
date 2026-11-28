@@ -29,6 +29,23 @@ sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev lib
 FFmpeg が無い環境では、`crates/utl-media/Cargo.toml` の `default = ["ffmpeg"]` を `default = []` にするとビルドできます
 (その場合、動画・画像は表示されません)。
 
+## インストール(.deb パッケージ)
+
+他の PC で使うときは、`.deb` パッケージを作ってインストールします。
+
+```sh
+packaging/build-deb.sh          # → target/package/ubuntutl_<版>_amd64.deb
+sudo apt install ./target/package/ubuntutl_0.1.0_amd64.deb
+```
+
+- アプリの一覧に「UbuntUtl」が追加され、`.utl` / `.exo` / `.aup2` をダブルクリックで開けるようになります。
+  コマンド `ubuntutl`(`--export` / `--still` も)も使えます。
+- FFmpeg などの必要なライブラリは `apt` が自動で入れます。日本語フォント(fonts-noto-cjk)と GPU のドライバ(mesa-vulkan-drivers)も推奨として入ります。
+- 依存関係はビルドした Ubuntu の版のパッケージ名で決まるため、**ビルドしたのと同じ版の Ubuntu(現在は 26.04)向け**です。
+  FFmpeg 8 が入っていない古い Ubuntu(24.04 など)では、そのままでは入りません。
+- パッケージの作成者の欄は、環境変数 `DEB_MAINTAINER="名前 <メール>"`、無ければ git の user.name / user.email になります。
+- アンインストール: `sudo apt remove ubuntutl`(設定 `~/.config/ubuntutl` やキャッシュ `~/.cache/ubuntutl` は残ります)
+
 ## 操作
 
 > **Wayland について**: 使っている GUI ライブラリ(winit 0.30)は、Wayland ではファイルのドラッグ&ドロップに対応していません。

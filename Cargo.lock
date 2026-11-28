@@ -3634,6 +3634,7 @@ name = "ubuntutl"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "png 0.18.1",
  "rfd",
  "utl-audio",
  "utl-core",
