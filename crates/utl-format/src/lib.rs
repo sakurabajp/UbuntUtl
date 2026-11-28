@@ -4,8 +4,10 @@
 //! |---|---|---|---|
 //! | `.utl` | ○ | ○ | ネイティブ形式。`.exo` と同じ構造の UTF-8 テキスト |
 //! | `.exo` | ○ | ○ | AviUtl 拡張編集オブジェクトファイル |
+//! | `.aup2` | ○ | × | AviUtl ExEdit2 プロジェクト(読み込みのみ) |
 //! | `.aup` | × | × | 未対応(バイナリ・非公開仕様)。docs/DESIGN.md 参照 |
 
+pub mod aup2;
 mod exedit;
 pub mod exa;
 pub mod exo;

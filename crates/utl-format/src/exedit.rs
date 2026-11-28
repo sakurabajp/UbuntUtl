@@ -31,7 +31,7 @@ fn escape_text(s: &str) -> String {
     o
 }
 
-fn unescape_text(s: &str) -> String {
+pub(crate) fn unescape_text(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {

@@ -1,8 +1,8 @@
 //! コマンドラインからの書き出し(画面を開かない)。
 //!
-//! `ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--bitrate KBPS] [--transparent] [--no-audio] [--range START-END]`
+//! `ubuntutl --export <project.utl|objects.exo|project.aup2> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--bitrate KBPS] [--transparent] [--no-audio] [--range START-END]`
 //!   形式は出力先の拡張子で決まる(.mp4 / .mov = ProRes / .webm = VP9 / .png = 連番 PNG)
-//! `ubuntutl --still <project.utl|objects.exo> <out.png> [--frame N] [--transparent]`(N は 1 始まり。既定 1)
+//! `ubuntutl --still <project.utl|objects.exo|project.aup2> <out.png> [--frame N] [--transparent]`(N は 1 始まり。既定 1)
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -11,18 +11,23 @@ use std::time::Duration;
 use utl_export::{ExportOptions, ExportProgress};
 use utl_format::{exo, native, ExoOptions};
 
-const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--bitrate kbps] [--transparent] [--no-audio] [--range 開始-終了(1 始まり)]\n  出力先の拡張子で形式を選びます: .mp4 / .mov(ProRes)/ .webm(VP9)/ .gif / .png(連番)/ .wav(音声のみ)";
+const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo|project.aup2> <out.mp4> [--crf N] [--preset P] [--encoder x264|auto|vaapi|nvenc] [--bitrate kbps] [--transparent] [--no-audio] [--range 開始-終了(1 始まり)]\n  出力先の拡張子で形式を選びます: .mp4 / .mov(ProRes)/ .webm(VP9)/ .gif / .png(連番)/ .wav(音声のみ)";
 
 fn load(path: &Path) -> Result<utl_core::Project, String> {
-    let is_exo = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exo"));
-    let loaded = if is_exo { exo::import(path, &ExoOptions::default()) } else { native::load(path) }.map_err(|e| format!("{}: {e}", path.display()))?;
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let loaded = match ext.as_deref() {
+        Some("exo") => exo::import(path, &ExoOptions::default()),
+        Some("aup2") => utl_format::aup2::import(path, &ExoOptions::default()),
+        _ => native::load(path),
+    }
+    .map_err(|e| format!("{}: {e}", path.display()))?;
     for w in &loaded.warnings {
         eprintln!("警告: {w}");
     }
     Ok(loaded.project)
 }
 
-const STILL_USAGE: &str = "使い方: ubuntutl --still <project.utl|objects.exo> <out.png> [--frame N(1 始まり)] [--transparent]";
+const STILL_USAGE: &str = "使い方: ubuntutl --still <project.utl|objects.exo|project.aup2> <out.png> [--frame N(1 始まり)] [--transparent]";
 
 /// `--export` / `--still` で始まる引数なら書き出しを行い、終了コードを返す。それ以外は None
 pub fn run(args: &[String]) -> Option<i32> {

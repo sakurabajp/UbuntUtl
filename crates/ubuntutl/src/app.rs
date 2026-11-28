@@ -591,7 +591,7 @@ impl UtlApp {
     fn add_file(&mut self, path: &Path, layer: Option<u32>) {
         let Some(kind) = utl_media::guess_kind(path) else {
             match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-                Some("utl" | "exo") => self.request(Pending::Open, Some(path.to_path_buf())),
+                Some("utl" | "exo" | "aup2") => self.request(Pending::Open, Some(path.to_path_buf())),
                 // AviUtl と同じく、.exa をドロップしたらそのオブジェクトを置く
                 Some("exa") => match utl_format::exa::import(path, &ExoOptions { path_map: self.settings.path_map.clone() }) {
                     Ok((obj, _)) => {
@@ -952,7 +952,7 @@ impl UtlApp {
             Pending::Open => {
                 let path = open_path.or_else(|| {
                     rfd::FileDialog::new()
-                        .add_filter("プロジェクト / AviUtl オブジェクト", &[native::EXTENSION, exo::EXTENSION])
+                        .add_filter("プロジェクト / AviUtl オブジェクト・ExEdit2 プロジェクト", &[native::EXTENSION, exo::EXTENSION, utl_format::aup2::EXTENSION])
                         .pick_file()
                 });
                 if let Some(p) = path {
@@ -996,15 +996,17 @@ impl UtlApp {
     }
 
     pub fn open_path(&mut self, path: &Path) {
-        let is_exo = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(exo::EXTENSION));
-        let result = if is_exo {
-            exo::import(path, &ExoOptions { path_map: self.settings.path_map.clone() })
-        } else {
-            native::load(path)
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        let opts = ExoOptions { path_map: self.settings.path_map.clone() };
+        // .exo / .aup2 はネイティブ形式ではないので、保存時は名前を付けて保存させる
+        let is_exo = matches!(ext.as_deref(), Some("exo" | "aup2"));
+        let result = match ext.as_deref() {
+            Some("exo") => exo::import(path, &opts),
+            Some("aup2") => utl_format::aup2::import(path, &opts),
+            _ => native::load(path),
         };
         match result {
             Ok(loaded) => {
-                // .exo はネイティブ形式ではないので、保存時は名前を付けて保存させる
                 let native_path = (!is_exo).then(|| path.to_path_buf());
                 self.replace_project(loaded.project, native_path);
                 if is_exo {

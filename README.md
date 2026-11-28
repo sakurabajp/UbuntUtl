@@ -5,6 +5,7 @@ Ubuntu で動く、AviUtl 拡張編集風のレイヤー型動画編集ソフト
 - 言語: Rust / GUI: egui (eframe)
 - プロジェクト形式 `.utl` は AviUtl の `.exo` と同じ構造(UTF-8 テキスト)
 - AviUtl 向けに `.exo` をエクスポート / インポートできる
+- AviUtl ExEdit2 のプロジェクト `.aup2` を開ける(読み込みのみ。素材の場所は「素材の再リンク」か .exo のパス変換ルールで付け替える)
 
 ## ビルドと実行
 
