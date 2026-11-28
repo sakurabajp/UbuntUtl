@@ -4,6 +4,7 @@ description = "wgpu によるフレーム合成(コンポジタ)と、テキス�
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 utl-core.workspace = true

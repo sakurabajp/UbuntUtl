@@ -59,7 +59,12 @@ install -Dm644 docs/DESIGN.md "$DOC/DESIGN.md"
     echo "Upstream-Name: UbuntUtl"
     echo
     echo "Files: *"
-    echo "Copyright: $(date +%Y) ${MAINTAINER%% <*}"
+    # 著作権者は LICENSE の「Copyright (c) 年 名前」の行から(無ければ作成者の名前)
+    HOLDER=""
+    if [[ -n "$LICENSE_FILE" ]]; then
+        HOLDER="$(sed -n 's/^Copyright (c) *//p' "$LICENSE_FILE" | head -n1)"
+    fi
+    echo "Copyright: ${HOLDER:-$(date +%Y) ${MAINTAINER%% <*}}"
     echo "License: ${LICENSE_NAME:-(未定)}"
     if [[ -n "$LICENSE_FILE" ]]; then
         # 本文は 1 文字字下げし、空行は「 .」にする(Debian の copyright の書式)
@@ -71,9 +76,20 @@ install -Dm644 docs/DESIGN.md "$DOC/DESIGN.md"
 if [[ -n "$LICENSE_FILE" ]]; then
     install -Dm644 "$LICENSE_FILE" "$DOC/$(basename "$LICENSE_FILE")"
 fi
+# 本体に組み込んだライブラリの著作権表示とライセンス文(MIT などの条件で、配布物に含める必要がある)
+python3 packaging/third_party_licenses.py "$DOC/THIRD-PARTY-LICENSES.txt"
+echo
+{
+    echo
+    echo "Files: (本体に組み込まれているライブラリ)"
+    echo "Copyright: 各ライブラリの作者"
+    echo "License: 各ライブラリのライセンス"
+    echo " /usr/share/doc/ubuntutl/THIRD-PARTY-LICENSES.txt を参照してください。"
+} >> "$DOC/copyright"
 if [[ -z "$LICENSE_NAME" || -z "$LICENSE_FILE" ]]; then
     echo "注意: ライセンスが未設定です(Cargo.toml の license と LICENSE ファイル)"
 fi
+chmod 644 "$DOC"/*
 echo "作成者: $MAINTAINER"
 
 echo "== 依存パッケージの算出"

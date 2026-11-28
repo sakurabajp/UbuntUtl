@@ -48,8 +48,9 @@ sudo apt install ./target/package/ubuntutl_0.1.0_amd64.deb
   1. 環境変数: `DEB_MAINTAINER="名前 <mail@example.com>" packaging/build-deb.sh`
   2. `packaging/maintainer.txt` の 1 行目(`packaging/maintainer.txt.example` をコピーして書き換える。git には入りません)
   3. git の `user.name` / `user.email`
-- **ライセンス**: `Cargo.toml` の `[workspace.package]` に `license = "MIT"` のように書き、
-  リポジトリ直下に `LICENSE` ファイル(本文)を置きます。パッケージの `/usr/share/doc/ubuntutl/copyright` に入ります。
+- **ライセンス**: `Cargo.toml` の `[workspace.package]` の `license` と、リポジトリ直下の `LICENSE` を
+  パッケージの `/usr/share/doc/ubuntutl/copyright` に入れます。組み込んだライブラリのライセンス文は
+  `packaging/third_party_licenses.py` が集めて `/usr/share/doc/ubuntutl/THIRD-PARTY-LICENSES.txt` に入れます。
 - アンインストール: `sudo apt remove ubuntutl`(設定 `~/.config/ubuntutl` やキャッシュ `~/.cache/ubuntutl` は残ります)
 
 ## 操作
@@ -208,3 +209,10 @@ crates/
 ```
 
 設計の詳細は [docs/DESIGN.md](docs/DESIGN.md) を参照。
+
+## ライセンス
+
+MIT License(`LICENSE` を参照)。
+
+組み込んでいる Rust のライブラリはそれぞれのライセンス(MIT・Apache-2.0 など)に従います。
+FFmpeg は同梱せず、Ubuntu のパッケージ(GPL 版)を使います。

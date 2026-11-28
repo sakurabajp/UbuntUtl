@@ -4,6 +4,7 @@ description = "音声のデコード済みクリップ管理・ミキサー・cp
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 utl-core.workspace = true

@@ -4,6 +4,7 @@ description = "プロジェクトファイル(.utl)の保存/読込と AviUtl .e
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 utl-core.workspace = true

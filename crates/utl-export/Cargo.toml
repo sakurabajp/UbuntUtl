@@ -4,6 +4,7 @@ description = "プロジェクトを動画ファイル(mp4 / H.264 + AAC)に書�
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 utl-core.workspace = true
