@@ -1,2 +1,5 @@
 /target
 *.swp
+
+# パッケージの作成者(名前とメールアドレス)。個人の情報なので git には入れない
+/packaging/maintainer.txt

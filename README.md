@@ -38,12 +38,18 @@ packaging/build-deb.sh          # → target/package/ubuntutl_<版>_amd64.deb
 sudo apt install ./target/package/ubuntutl_0.1.0_amd64.deb
 ```
 
-- アプリの一覧に「UbuntUtl」が追加され、`.utl` / `.exo` / `.aup2` をダブルクリックで開けるようになります。
+- アプリの一覧に「UbuntUtl」が追加され、`.utl` をダブルクリックで開けるようになります。
+  `.exo` / `.aup2` は関連付けないので、UbuntUtl の「開く」かウィンドウへのドロップで読み込みます。
   コマンド `ubuntutl`(`--export` / `--still` も)も使えます。
 - FFmpeg などの必要なライブラリは `apt` が自動で入れます。日本語フォント(fonts-noto-cjk)と GPU のドライバ(mesa-vulkan-drivers)も推奨として入ります。
 - 依存関係はビルドした Ubuntu の版のパッケージ名で決まるため、**ビルドしたのと同じ版の Ubuntu(現在は 26.04)向け**です。
   FFmpeg 8 が入っていない古い Ubuntu(24.04 など)では、そのままでは入りません。
-- パッケージの作成者の欄は、環境変数 `DEB_MAINTAINER="名前 <メール>"`、無ければ git の user.name / user.email になります。
+- **作成者(名前・メールアドレス)**: 次のどれかで設定します(上ほど優先)。
+  1. 環境変数: `DEB_MAINTAINER="名前 <mail@example.com>" packaging/build-deb.sh`
+  2. `packaging/maintainer.txt` の 1 行目(`packaging/maintainer.txt.example` をコピーして書き換える。git には入りません)
+  3. git の `user.name` / `user.email`
+- **ライセンス**: `Cargo.toml` の `[workspace.package]` に `license = "MIT"` のように書き、
+  リポジトリ直下に `LICENSE` ファイル(本文)を置きます。パッケージの `/usr/share/doc/ubuntutl/copyright` に入ります。
 - アンインストール: `sudo apt remove ubuntutl`(設定 `~/.config/ubuntutl` やキャッシュ `~/.cache/ubuntutl` は残ります)
 
 ## 操作

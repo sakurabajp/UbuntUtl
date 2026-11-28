@@ -5,19 +5,35 @@
 #
 # 依存ライブラリ(FFmpeg など)は dpkg-shlibdeps で、ビルドした Ubuntu のパッケージ名から決める。
 # そのため、できた .deb はビルドしたのと同じ版の Ubuntu(例: 26.04)向け。
-# 作成者の欄は DEB_MAINTAINER(例: "名前 <mail@example.com>")、無ければ git の user.name / user.email を使う。
+#
+# 作成者の欄(名前とメールアドレス)は、次の順で決める:
+#   1. 環境変数 DEB_MAINTAINER(例: DEB_MAINTAINER="名前 <mail@example.com>" packaging/build-deb.sh)
+#   2. packaging/maintainer.txt の 1 行目(git には入れない。packaging/maintainer.txt.example を参照)
+#   3. git の user.name / user.email
+# ライセンスは Cargo.toml の [workspace.package] の license(例: license = "MIT")と、
+# リポジトリ直下の LICENSE(または LICENSE.md / COPYING)の本文をパッケージに入れる。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)"
+workspace_field() {
+    sed -n '/^\[workspace.package\]/,/^\[/{s/^'"$1"' *= *"\(.*\)"/\1/p}' Cargo.toml
+}
+VERSION="$(workspace_field version)"
+LICENSE_NAME="$(workspace_field license)"
 ARCH="$(dpkg --print-architecture)"
 if [[ -n "${DEB_MAINTAINER:-}" ]]; then
     MAINTAINER="$DEB_MAINTAINER"
+elif [[ -s packaging/maintainer.txt ]]; then
+    MAINTAINER="$(head -n1 packaging/maintainer.txt)"
 else
     MAINTAINER="$(git config user.name || echo UbuntUtl) <$(git config user.email || echo unknown@localhost)>"
 fi
+LICENSE_FILE=""
+for f in LICENSE LICENSE.md LICENSE.txt COPYING; do
+    if [[ -f "$f" ]]; then LICENSE_FILE="$f"; break; fi
+done
 NAME="ubuntutl_${VERSION}_${ARCH}"
 OUT="$ROOT/target/package"
 STAGE="$OUT/$NAME"
@@ -38,15 +54,27 @@ done
 DOC="$STAGE/usr/share/doc/ubuntutl"
 install -Dm644 README.md "$DOC/README.md"
 install -Dm644 docs/DESIGN.md "$DOC/DESIGN.md"
-cat > "$DOC/copyright" <<EOF
-Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: UbuntUtl
-
-Files: *
-Copyright: $(date +%Y) ${MAINTAINER%% <*}
-License: (未定)
- 配布の条件(ライセンス)はまだ決まっていません。
-EOF
+{
+    echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
+    echo "Upstream-Name: UbuntUtl"
+    echo
+    echo "Files: *"
+    echo "Copyright: $(date +%Y) ${MAINTAINER%% <*}"
+    echo "License: ${LICENSE_NAME:-(未定)}"
+    if [[ -n "$LICENSE_FILE" ]]; then
+        # 本文は 1 文字字下げし、空行は「 .」にする(Debian の copyright の書式)
+        sed -e 's/^$/./' -e 's/^/ /' "$LICENSE_FILE"
+    else
+        echo " 配布の条件(ライセンス)はまだ決まっていません。"
+    fi
+} > "$DOC/copyright"
+if [[ -n "$LICENSE_FILE" ]]; then
+    install -Dm644 "$LICENSE_FILE" "$DOC/$(basename "$LICENSE_FILE")"
+fi
+if [[ -z "$LICENSE_NAME" || -z "$LICENSE_FILE" ]]; then
+    echo "注意: ライセンスが未設定です(Cargo.toml の license と LICENSE ファイル)"
+fi
+echo "作成者: $MAINTAINER"
 
 echo "== 依存パッケージの算出"
 SHLIB_TMP="$(mktemp -d)"
