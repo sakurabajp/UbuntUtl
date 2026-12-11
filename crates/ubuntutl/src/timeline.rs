@@ -473,8 +473,11 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
         if o.audio {
             draw_waveform(app, o, &geo, &obj_painter, r.intersect(content));
         }
-        // 中間点
+        // 中間点(画面内のものだけ。走行ログ由来のオブジェクトは数千個の中間点を持つことがある)
         for &m in &o.midpoints {
+            if (m as f64) < view_f0 - 1.0 || (m as f64) > view_f1 + 1.0 {
+                continue;
+            }
             let x = geo.x_of(m as f64);
             obj_painter.vline(x, r.y_range(), Stroke::new(1.5, Color32::from_white_alpha(200)));
             let top = Pos2::new(x, r.top());

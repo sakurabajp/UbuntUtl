@@ -24,7 +24,8 @@ pub fn proxy_file_name(src: &Path) -> Option<String> {
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     // ビルドが変わっても同じ値になるよう、ハッシュは自前(FNV-1a 64bit)で計算する
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let key = format!("{}\0{}\0{}", abs.to_string_lossy(), meta.len(), mtime);
+    // v2: 回転(display matrix)を引き継ぐようにしたので、それ以前のプロキシは使わない
+    let key = format!("{}\0{}\0{}\0v2", abs.to_string_lossy(), meta.len(), mtime);
     for b in key.as_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0100_0000_01b3);
@@ -123,6 +124,11 @@ impl Writer {
             let mut ost = octx.add_stream(codec).map_err(err("ストリームの追加"))?;
             ost.set_parameters(&encoder);
             ost.set_time_base(tb);
+            // 元の回転(display matrix)を引き継ぐ。プロキシも元と同じ向きで表示されるように
+            if let Some(ist) = src.ictx.stream(src.stream_index) {
+                // SAFETY: どちらの codecpar もコンテキストの生存期間中有効。write_header の前に設定する
+                unsafe { copy_display_matrix((*ist.as_ptr()).codecpar, (*ost.as_mut_ptr()).codecpar) };
+            }
             ost.index()
         };
         octx.write_header().map_err(err("ヘッダの書き込み"))?;
@@ -187,6 +193,28 @@ impl Writer {
         self.encoder.send_eof().map_err(err("終端"))?;
         self.drain()?;
         self.octx.write_trailer().map_err(err("トレーラの書き込み"))
+    }
+}
+
+/// display matrix(回転)のサイドデータを from から to へ写す(無ければ何もしない)
+///
+/// # Safety
+/// from / to は有効な AVCodecParameters(または null)であること
+unsafe fn copy_display_matrix(from: *const ff::ffi::AVCodecParameters, to: *mut ff::ffi::AVCodecParameters) {
+    if from.is_null() || to.is_null() {
+        return;
+    }
+    let ty = ff::ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX;
+    unsafe {
+        let sd = ff::ffi::av_packet_side_data_get((*from).coded_side_data, (*from).nb_coded_side_data, ty);
+        if sd.is_null() || (*sd).size == 0 {
+            return;
+        }
+        let size = (*sd).size;
+        let dst = ff::ffi::av_packet_side_data_new(&mut (*to).coded_side_data, &mut (*to).nb_coded_side_data, ty, size, 0);
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping((*sd).data, (*dst).data, size);
+        }
     }
 }
 

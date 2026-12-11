@@ -23,6 +23,59 @@ fn open_input(path: &Path) -> Result<ff::format::context::Input, MediaError> {
     ff::format::input(path).map_err(|e| MediaError::Open(format!("{}: {e}", path.display())))
 }
 
+/// 映像ストリームの表示用の回転(時計回りの度数: 0 / 90 / 180 / 270)。
+/// スマートフォンの縦撮り・逆さ撮りは、画素はセンサーの向きのまま、回転を display matrix で持つ
+pub(crate) fn stream_rotation(stream: &ff::format::stream::Stream) -> u32 {
+    // SAFETY: stream と codecpar は ictx の生存期間中有効。サイドデータは読むだけ
+    unsafe {
+        let par = (*stream.as_ptr()).codecpar;
+        if par.is_null() {
+            return 0;
+        }
+        let sd = ff::ffi::av_packet_side_data_get(
+            (*par).coded_side_data,
+            (*par).nb_coded_side_data,
+            ff::ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+        );
+        if sd.is_null() || (*sd).size < 36 {
+            return 0;
+        }
+        rotation_cw(ff::ffi::av_display_rotation_get((*sd).data as *const i32))
+    }
+}
+
+/// av_display_rotation_get の角度(反時計回り)→ 表示のために時計回りに回す角度(90 度単位)
+pub(crate) fn rotation_cw(ccw_degrees: f64) -> u32 {
+    if !ccw_degrees.is_finite() {
+        return 0;
+    }
+    let cw = (-ccw_degrees).rem_euclid(360.0);
+    ((cw / 90.0).round() as u32 % 4) * 90
+}
+
+/// RGBA の画像を時計回りに 90 / 180 / 270 度回す。戻り値は (幅, 高さ, 画素)
+pub(crate) fn rotate_rgba(w: u32, h: u32, src: Vec<u8>, rotation: u32) -> (u32, u32, Vec<u8>) {
+    if !matches!(rotation, 90 | 180 | 270) || w == 0 || h == 0 {
+        return (w, h, src);
+    }
+    let (w, h) = (w as usize, h as usize);
+    let (nw, nh) = if rotation == 180 { (w, h) } else { (h, w) };
+    let mut dst = vec![0u8; src.len()];
+    for y in 0..h {
+        let row = &src[y * w * 4..(y + 1) * w * 4];
+        for (x, px) in row.chunks_exact(4).enumerate() {
+            let (nx, ny) = match rotation {
+                90 => (h - 1 - y, x),
+                180 => (w - 1 - x, h - 1 - y),
+                _ => (y, w - 1 - x),
+            };
+            let i = (ny * nw + nx) * 4;
+            dst[i..i + 4].copy_from_slice(px);
+        }
+    }
+    (nw as u32, nh as u32, dst)
+}
+
 fn rational_to_rate(r: ff::Rational) -> Option<FrameRate> {
     (r.numerator() > 0 && r.denominator() > 0).then(|| FrameRate::new(r.numerator() as u32, r.denominator() as u32))
 }
@@ -38,7 +91,10 @@ impl MediaBackend for FfmpegBackend {
                 let params = s.parameters();
                 // SAFETY: AVCodecParameters へのポインタは stream の生存期間中有効
                 let (w, h) = unsafe { ((*params.as_ptr()).width, (*params.as_ptr()).height) };
-                (w.max(0) as u32, h.max(0) as u32, rational_to_rate(s.avg_frame_rate()))
+                let (w, h) = (w.max(0) as u32, h.max(0) as u32);
+                // 90 / 270 度回して表示する素材は、縦横を入れ替えた大きさになる
+                let (w, h) = if stream_rotation(s) % 180 == 90 { (h, w) } else { (w, h) };
+                (w, h, rational_to_rate(s.avg_frame_rate()))
             }
             None => (0, 0, None),
         };
@@ -179,7 +235,9 @@ struct Decoded {
 
 pub struct FfmpegVideo {
     pub(crate) ictx: ff::format::context::Input,
-    stream_index: usize,
+    pub(crate) stream_index: usize,
+    /// 表示用の回転(時計回り 0 / 90 / 180 / 270)。変換したフレームに適用する
+    pub(crate) rotation: u32,
     decoder: ff::decoder::Video,
     pub(crate) time_base: f64,
     /// ストリームのタイムベース(time_base の元の分数)
@@ -234,6 +292,7 @@ impl FfmpegVideo {
             .best(ff::media::Type::Video)
             .ok_or_else(|| MediaError::Open(format!("{}: 映像ストリームがありません", path.display())))?;
         let stream_index = stream.index();
+        let rotation = stream_rotation(&stream);
         let tb = stream.time_base();
         let time_base = f64::from(tb.numerator()) / f64::from(tb.denominator().max(1));
         let frame_dur = rational_to_rate(stream.avg_frame_rate()).map_or(1.0 / 30.0, |r| 1.0 / r.fps());
@@ -280,6 +339,7 @@ impl FfmpegVideo {
         Ok(Self {
             ictx,
             stream_index,
+            rotation,
             decoder,
             time_base,
             stream_tb: tb,
@@ -388,6 +448,7 @@ impl FfmpegVideo {
                 }
             }
         }
+        let (w, h, out) = rotate_rgba(w, h, out, self.rotation);
         Ok(VideoFrame::new(w, h, pts_secs, out))
     }
 }
@@ -477,5 +538,46 @@ impl VideoSource for FfmpegVideo {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_from_display_matrix_angle() {
+        // av_display_rotation_get は反時計回り。ffprobe の rotation=90 は時計回りに 270 度回して表示する
+        assert_eq!(rotation_cw(0.0), 0);
+        assert_eq!(rotation_cw(90.0), 270);
+        assert_eq!(rotation_cw(-90.0), 90);
+        assert_eq!(rotation_cw(180.0), 180);
+        assert_eq!(rotation_cw(-180.0), 180);
+        assert_eq!(rotation_cw(-89.9), 90);
+        assert_eq!(rotation_cw(f64::NAN), 0);
+    }
+
+    #[test]
+    fn rotates_rgba() {
+        // 2x1: [A B] の各画素を R 成分で区別する
+        let px = |r: u8| [r, 0, 0, 255];
+        let src: Vec<u8> = [px(1), px(2)].concat();
+        // 時計回り 90 度: 縦 [A; B]
+        assert_eq!(rotate_rgba(2, 1, src.clone(), 90), (1, 2, [px(1), px(2)].concat()));
+        // 180 度: [B A]
+        assert_eq!(rotate_rgba(2, 1, src.clone(), 180), (2, 1, [px(2), px(1)].concat()));
+        // 270 度: 縦 [B; A]
+        assert_eq!(rotate_rgba(2, 1, src.clone(), 270), (1, 2, [px(2), px(1)].concat()));
+        assert_eq!(rotate_rgba(2, 1, src.clone(), 0), (2, 1, src.clone()));
+
+        // 3x2 を 90 度: 左下の画素が左上に来る
+        //  1 2 3      4 1
+        //  4 5 6  →   5 2
+        //             6 3
+        let src: Vec<u8> = (1..=6).flat_map(px).collect();
+        let (w, h, out) = rotate_rgba(3, 2, src, 90);
+        assert_eq!((w, h), (2, 3));
+        let r: Vec<u8> = out.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(r, vec![4, 1, 5, 2, 6, 3]);
     }
 }

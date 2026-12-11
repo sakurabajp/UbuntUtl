@@ -81,3 +81,34 @@ fn cancel_leaves_nothing() {
     assert!(r.is_err());
     assert!(!dst.exists() && !dst.with_extension("part").exists());
 }
+
+/// 回転情報(display matrix)付きの素材: 縦横を入れ替えて読み、プロキシにも回転を引き継ぐ
+#[test]
+fn rotated_source_and_proxy() {
+    let Some(plain) = make_clip("rot_plain.mp4", &[]) else { return };
+    let src = tmp("rot_src.mp4");
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-display_rotation", "90", "-i"])
+        .arg(&plain)
+        .args(["-c", "copy"])
+        .arg(&src)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("ffmpeg が -display_rotation に対応していないためスキップ");
+        return;
+    }
+    let backend = utl_media::default_backend();
+    let info = backend.probe(&src).unwrap();
+    assert_eq!((info.width, info.height), (720, 1280));
+    let f = backend.open_video(&src).unwrap().frame_at(0.5).unwrap();
+    assert_eq!((f.width, f.height), (720, 1280));
+
+    let dst = tmp("proxies").join(proxy_file_name(&src).unwrap());
+    let _ = std::fs::remove_file(&dst);
+    create_proxy(&src, &dst, 540, &mut |_| true).unwrap();
+    let info = backend.probe(&dst).unwrap();
+    assert_eq!((info.width, info.height), (540, 960), "プロキシに回転が引き継がれていない");
+    let f = backend.open_video(&dst).unwrap().frame_at(0.5).unwrap();
+    assert_eq!((f.width, f.height), (540, 960));
+}
