@@ -22,7 +22,7 @@ pub use filter::Filter;
 pub use geom::{Camera, Mat4};
 pub use history::History;
 pub use object::{ObjectId, ObjectKind, TimelineObject};
-pub use project::{LayerState, Project, ProjectSettings, SceneInfo, SceneView, MAX_LAYERS, MAX_SCENES};
+pub use project::{InsertReport, LayerState, Project, ProjectSettings, SceneInfo, SceneView, MAX_LAYERS, MAX_SCENES};
 pub use registry::{FilterDef, FilterRole, ParamDef, ParamKind};
 pub use time::{Frame, FrameRate};
 pub use value::{Color, Motion, Track, Value};

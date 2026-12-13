@@ -771,18 +771,67 @@ impl UtlApp {
         }
     }
 
+    /// 現在フレームで、選択中のオブジェクト(グループならグループ全体)をまとめて分割する。
+    /// 分割したグループは、切れ目より後ろを新しいグループにする(前後を別々に動かせるように)
     pub fn split_selected(&mut self) {
         if self.selected_locked() {
             return;
         }
-        let Some(id) = self.selected else { return };
         let frame = self.frame;
-        if self.project.get(id).is_some_and(|o| frame > o.start && frame <= o.end) {
-            self.single_edit();
-            self.project.split(id, frame);
-            self.status = "分割しました".into();
-        } else {
+        let ids = self.selected_ids();
+        if !ids.iter().any(|id| self.project.get(*id).is_some_and(|o| frame > o.start && frame <= o.end)) {
             self.status = "現在フレームが選択オブジェクトの範囲外のため分割できません".into();
+            return;
+        }
+        // 動画素材の fps(右側の再生位置を合わせるのに使う)
+        let media = self.media.clone();
+        let video_fps = move |o: &TimelineObject| -> Option<f64> {
+            if o.kind() != ObjectKind::Video {
+                return None;
+            }
+            let path = o.source()?.get("file").and_then(Value::as_str)?;
+            media.probe(Path::new(path)).ok().map(|i| i.fps()).filter(|f| *f > 0.0)
+        };
+        self.single_edit();
+        let n = self.project.split_many(&ids, frame, video_fps);
+        self.fix_selection();
+        self.status = if n == 1 { "分割しました".into() } else { format!("{n} 個をまとめて分割しました") };
+    }
+
+    /// 別のプロジェクト(.utl / .exo / .aup2)の中身を、現在フレームの空いているレイヤーに置く
+    /// (シーンも含めて。詳しくは [`Project::insert_project`])
+    pub fn insert_project_file(&mut self, path: &Path) {
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        let opts = ExoOptions { path_map: self.settings.path_map.clone() };
+        let loaded = match ext.as_deref() {
+            Some("exo") => exo::import(path, &opts),
+            Some("aup2") => utl_format::aup2::import(path, &opts),
+            _ => native::load(path),
+        };
+        let loaded = match loaded {
+            Ok(l) => l,
+            Err(e) => {
+                self.dialogs.show_message("挿入できませんでした", vec![format!("{}: {e}", path.display())]);
+                return;
+            }
+        };
+        // 失敗したら元に戻せるよう、複製に対して試す
+        let mut trial = self.project.clone();
+        match trial.insert_project(loaded.project, self.frame) {
+            Ok(report) => {
+                self.single_edit();
+                self.project = trial;
+                self.clear_selection();
+                self.add_to_selection(report.ids.iter().copied());
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                self.status = format!("{name} を挿入しました(オブジェクト {} 個・シーン {} 個)", report.ids.len(), report.scenes);
+                let warnings: Vec<String> = loaded.warnings.into_iter().chain(report.warnings).collect();
+                if !warnings.is_empty() {
+                    self.dialogs.show_message("挿入時の注意", warnings);
+                }
+                self.check_missing_media(true);
+            }
+            Err(e) => self.dialogs.show_message("挿入できませんでした", vec![format!("{}: {e}", path.display())]),
         }
     }
 
@@ -1219,6 +1268,15 @@ impl UtlApp {
                 }
                 if ui.add(egui::Button::new("開く…").shortcut_text("Ctrl+O")).clicked() {
                     self.request(Pending::Open, None);
+                    ui.close();
+                }
+                if ui.button("プロジェクトを現在位置に挿入…").on_hover_text("別の .utl などの中身(シーンを含む)を、現在フレームの空いているレイヤーに置きます").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("プロジェクト / AviUtl オブジェクト・ExEdit2 プロジェクト", &[native::EXTENSION, exo::EXTENSION, utl_format::aup2::EXTENSION])
+                        .pick_file()
+                    {
+                        self.insert_project_file(&p);
+                    }
                     ui.close();
                 }
                 let recent = self.settings.recent.clone();

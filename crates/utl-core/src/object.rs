@@ -2,7 +2,7 @@
 
 use crate::filter::Filter;
 use crate::registry::{self, FilterRole};
-use crate::time::Frame;
+use crate::time::{Frame, FrameRate};
 use crate::value::{Motion, Track, TrackPos, Value};
 
 /// プロジェクト内で一意なオブジェクト ID(保存はされない。読込時に振り直す)。
@@ -464,6 +464,95 @@ impl TimelineObject {
             };
         }
         Some((left, right))
+    }
+}
+
+impl TimelineObject {
+    /// 先頭を `dframes` だけ後ろにずらしたときに、同じ素材の位置から再生が続くよう「再生位置」を進める
+    /// (分割の右側など)。動画の再生位置は素材のフレーム単位なので、その fps を `video_fps` に渡す
+    /// (分からなければ動画は変えない)。再生位置が動く(固定でない)ものは変えない
+    pub fn advance_playback(&mut self, dframes: Frame, rate: FrameRate, video_fps: Option<f64>) {
+        let kind = self.kind();
+        let Some(src) = self.source_mut() else { return };
+        let fixed = |v: Option<&Value>| match v {
+            Some(Value::Track(t)) if t.motion == Motion::Fixed => Some(t.start),
+            Some(Value::Track(_)) => None,
+            Some(v) => v.as_f64(),
+            None => None,
+        };
+        let Some(pos) = fixed(src.get("再生位置")) else { return };
+        let speed = fixed(src.get("再生速度")).unwrap_or(100.0) / 100.0;
+        let secs = rate.frame_to_secs(dframes) * speed;
+        let new = match kind {
+            ObjectKind::Video => match video_fps {
+                Some(fps) if fps > 0.0 => (pos + secs * fps).round(),
+                _ => return,
+            },
+            ObjectKind::Scene => (pos + dframes as f64 * speed).round(),
+            ObjectKind::Audio | ObjectKind::SceneAudio => ((pos + secs) * 100.0).round() / 100.0,
+            _ => return,
+        };
+        src.set("再生位置", Value::Track(Track::fixed(new)));
+    }
+
+    /// フレームレートを変えたときに、同じ時刻になるようフレーム位置を `ratio` 倍する
+    /// (新しい fps / 元の fps)。シーンの再生位置(フレーム)と移動の「設定」(フレーム数)も合わせる。
+    /// 縮めて長さが 0 になったら false(呼び出し側で捨てる)
+    pub fn rescale(&mut self, ratio: f64) -> bool {
+        let f = |x: Frame| (x as f64 * ratio).round().max(0.0) as Frame;
+        let start = f(self.start);
+        let end_excl = f(self.end + 1);
+        if end_excl <= start {
+            return false;
+        }
+        let old = std::mem::take(&mut self.midpoints);
+        self.start = start;
+        self.end = end_excl - 1;
+        // 中間点: 範囲外・重なったものは値ごと消す(後ろから見て、残す番号を決める)
+        let mut keep = Vec::new();
+        let mut last = start;
+        for (i, m) in old.iter().enumerate() {
+            let nm = f(*m);
+            if nm > last && nm <= self.end {
+                keep.push((i, nm));
+                last = nm;
+            }
+        }
+        let n_old = old.len();
+        for t in self.tracks_mut() {
+            if t.mids.len() == n_old {
+                t.mids = keep.iter().map(|(i, _)| t.mids[*i]).collect();
+            }
+            if let Some(s) = t.setting.as_mut() {
+                *s = ((*s as f64) * ratio).round().max(1.0) as i64;
+            }
+        }
+        self.midpoints = keep.into_iter().map(|(_, m)| m).collect();
+        self.normalize_tracks();
+        if self.kind() == ObjectKind::Scene
+            && let Some(src) = self.source_mut()
+            && let Some(Value::Track(t)) = src.get("再生位置").cloned()
+            && t.motion == Motion::Fixed
+        {
+            src.set("再生位置", Value::Track(Track::fixed(((t.start - 1.0) * ratio).round() + 1.0)));
+        }
+        true
+    }
+
+    /// シーンオブジェクトが映すシーンの番号を `map`(元 → 新)で付け替える
+    pub fn remap_scene(&mut self, map: &std::collections::BTreeMap<u32, u32>) {
+        if !matches!(self.kind(), ObjectKind::Scene | ObjectKind::SceneAudio) {
+            return;
+        }
+        let Some(src) = self.source_mut() else { return };
+        let Some(old) = src.get("scene").and_then(Value::as_f64) else { return };
+        if let Some(&new) = map.get(&(old.max(0.0) as u32)) {
+            let v = match src.get("scene") {
+                Some(Value::Track(_)) => Value::Track(Track::fixed(new as f64)),
+                _ => Value::Int(new as i64),
+            };
+            src.set("scene", v);
+        }
     }
 }
 
