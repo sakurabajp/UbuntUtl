@@ -3631,7 +3631,7 @@ dependencies = [
 
 [[package]]
 name = "ubuntutl"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "png 0.18.1",
@@ -3728,7 +3728,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utl-audio"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "memmap2",
@@ -3738,11 +3738,11 @@ dependencies = [
 
 [[package]]
 name = "utl-core"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "utl-export"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "png 0.18.1",
  "pollster",
@@ -3754,7 +3754,7 @@ dependencies = [
 
 [[package]]
 name = "utl-format"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "utl-core",
@@ -3762,7 +3762,7 @@ dependencies = [
 
 [[package]]
 name = "utl-media"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ffmpeg-next",
  "utl-core",
@@ -3770,7 +3770,7 @@ dependencies = [
 
 [[package]]
 name = "utl-render"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "cosmic-text",
