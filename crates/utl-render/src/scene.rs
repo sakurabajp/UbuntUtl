@@ -272,10 +272,10 @@ fn shape_style(v: &VisibleObject) -> ShapeStyle {
 }
 
 /// 動画オブジェクトの、オブジェクト先頭から `local_frame` フレーム目に対応する素材内の時刻(秒)
-fn video_secs(v: &VisibleObject, local_frame: Frame, project: &Project, fps: f64, duration: Option<f64>) -> f64 {
-    let start_frame = num(v, "再生位置", 1.0);
+fn video_secs(v: &VisibleObject, local_frame: Frame, project: &Project, duration: Option<f64>) -> f64 {
+    let start = num(v, "再生位置", 0.0);
     let speed = num(v, "再生速度", 100.0) / 100.0;
-    let mut secs = (start_frame - 1.0) / fps + project.settings.rate.frame_to_secs(local_frame) * speed;
+    let mut secs = start + project.settings.rate.frame_to_secs(local_frame) * speed;
     if flag(v, "ループ再生")
         && let Some(d) = duration.filter(|d| *d > 0.0)
     {
@@ -663,9 +663,9 @@ pub(crate) fn build(
                         (1..=comp.prefetch_frames as Frame)
                             .map(|k| v.local_frame + k)
                             .take_while(|&lf| lf <= last_local)
-                            .map(|lf| video_secs(&v, lf, project, fps, duration)),
+                            .map(|lf| video_secs(&v, lf, project, duration)),
                     );
-                    (video_secs(&v, v.local_frame, project, fps, duration), 1.01 / fps)
+                    (video_secs(&v, v.local_frame, project, duration), 1.01 / fps)
                 } else {
                     (0.0, f64::INFINITY)
                 };

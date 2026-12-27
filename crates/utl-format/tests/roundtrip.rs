@@ -1,5 +1,5 @@
 use utl_core::{Motion, ObjectKind, Project, ProjectSettings, TimelineObject, Track, Value};
-use utl_format::{exo, native, ExoOptions};
+use utl_format::{exo, native, ExoOptions, VideoFps};
 
 fn sample_project() -> Project {
     let mut p = Project::new(ProjectSettings::default());
@@ -52,11 +52,60 @@ fn normalized(p: &Project) -> Vec<TimelineObject> {
     v
 }
 
+/// どの動画も `fps` として扱う
+fn fps_opts(fps: f64) -> ExoOptions {
+    ExoOptions { video_fps: Some(VideoFps(std::sync::Arc::new(move |_| Some(fps)))), ..Default::default() }
+}
+
+fn video_pos(p: &Project) -> f64 {
+    let v = p.objects().iter().find(|o| o.kind() == ObjectKind::Video).unwrap();
+    v.source().unwrap().get("再生位置").and_then(Value::as_f64).unwrap()
+}
+
+#[test]
+fn video_pos_is_frames_in_exo_and_secs_inside() {
+    // 秒 1.5 は 60fps の素材なら .exo では 91 フレーム目(1 始まり)、音声は秒(小数 2 桁)
+    let mut p = sample_project();
+    for o in p.objects().iter().map(|o| o.id).collect::<Vec<_>>() {
+        if let Some(src) = p.get_mut(o).unwrap().source_mut()
+            && src.get("再生位置").is_some()
+        {
+            src.set("再生位置", Value::Track(Track::fixed(1.5)));
+        }
+    }
+    let (bytes, _) = exo::to_bytes(&p, &fps_opts(60.0));
+    let text = encoding_rs::SHIFT_JIS.decode(&bytes).0;
+    assert!(text.contains("_name=動画ファイル\r\n再生位置=91\r\n"), "{text}");
+    assert!(text.contains("_name=音声ファイル\r\n再生位置=1.50\r\n"), "{text}");
+    let back = exo::from_bytes(&bytes, &fps_opts(60.0)).unwrap();
+    assert_eq!(video_pos(&back.project), 1.5);
+    // fps が分からなければプロジェクトの 30fps で換算し、警告する
+    let back = exo::from_bytes(&bytes, &ExoOptions::default()).unwrap();
+    assert_eq!(video_pos(&back.project), 3.0);
+    assert!(back.warnings.iter().any(|w| w.contains("素材.mp4")), "{:?}", back.warnings);
+}
+
+#[test]
+fn native_v1_video_pos_is_converted() {
+    // v1 の .utl は動画の再生位置がフレーム番号(1 始まり)
+    let mut p = sample_project();
+    let id = p.objects().iter().find(|o| o.kind() == ObjectKind::Video).unwrap().id;
+    p.get_mut(id).unwrap().source_mut().unwrap().set("再生位置", Value::Track(Track::fixed(1.0)));
+    let v2 = native::to_string(&p);
+    let v1 = v2.replacen("version=2", "version=1", 1).replace("再生位置=1.000", "再生位置=49");
+    let loaded = native::from_str_with(&v1, &fps_opts(24.0)).unwrap();
+    assert_eq!(video_pos(&loaded.project), 2.0);
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    // v2 はそのまま
+    let loaded = native::from_str_with(&v2, &fps_opts(24.0)).unwrap();
+    assert_eq!(video_pos(&loaded.project), 1.0);
+}
+
 #[test]
 fn native_roundtrip() {
     let p = sample_project();
     let text = native::to_string(&p);
-    assert!(text.starts_with("[utl]\nversion=1\n[exedit]\n"));
+    assert!(text.starts_with("[utl]\nversion=2\n[exedit]\n"));
     assert!(text.contains("text=こんにちは\\n世界 \\\\ test"));
     let loaded = native::from_str(&text).unwrap();
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
@@ -68,7 +117,7 @@ fn native_roundtrip() {
 #[test]
 fn exo_roundtrip() {
     let p = sample_project();
-    let opts = ExoOptions::default();
+    let opts = fps_opts(30.0);
     let (bytes, warnings) = exo::to_bytes(&p, &opts);
     // 非表示レイヤーは .exo に保存できない旨の警告だけが出る
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -143,7 +192,7 @@ fn scenes_and_3d_roundtrip() {
     p.markers.insert(299, "サビ\n前".into());
 
     let text = native::to_string(&p);
-    assert!(text.contains("[utl]\nversion=1\nscene=1\n"));
+    assert!(text.contains("[utl]\nversion=2\nscene=1\n"));
     assert!(text.contains("[scene.1]\nname=オープ\\nニング\nwidth=640\nheight=360\nalpha=1\n"), "{text}");
     assert!(text.contains("[scene.1.layer.1]\nlocked=1\n"));
     assert!(text.contains("[scene.1.0.1]\n_name=拡張描画\n"));

@@ -111,8 +111,8 @@ fn export_video_frame_accurate() {
     let mut p = Project::new(ProjectSettings { width: 64, height: 64, rate: FrameRate::new(30, 1), ..Default::default() });
     let mut o = TimelineObject::new(ObjectKind::Video, 0, 0, 59);
     o.source_mut().unwrap().set("file", Value::Path(clip.to_string_lossy().into_owned()));
-    // 再生位置 11 フレーム目から
-    o.source_mut().unwrap().set("再生位置", Value::Track(Track::fixed(11.0)));
+    // 再生位置 11 フレーム目(10 / 30 秒)から
+    o.source_mut().unwrap().set("再生位置", Value::Track(Track::fixed(10.0 / 30.0)));
     p.add(o);
 
     let out = tmp("export_video.mp4");

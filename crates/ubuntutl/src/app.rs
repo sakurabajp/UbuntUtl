@@ -328,7 +328,7 @@ impl UtlApp {
 
     /// エイリアスを現在フレームに追加する
     pub fn add_preset(&mut self, path: &Path) {
-        match presets::load(path) {
+        match presets::load(path, &self.format_opts()) {
             Ok(objs) => {
                 if let Some(ids) = self.insert_objects(objs, self.frame) {
                     self.status = format!("エイリアスを追加しました({} 個のオブジェクト)", ids.len());
@@ -340,7 +340,7 @@ impl UtlApp {
 
     /// 選択中のオブジェクトに、エイリアスの装飾を適用する(内容・長さ・位置はそのまま)
     pub fn apply_preset_style(&mut self, path: &Path) {
-        let preset = match presets::load(path) {
+        let preset = match presets::load(path, &self.format_opts()) {
             Ok(objs) if objs.len() == 1 => objs.into_iter().next().unwrap(),
             Ok(_) => {
                 self.status = "複数のオブジェクトのエイリアスは、装飾の適用には使えません(追加してください)".into();
@@ -376,7 +376,7 @@ impl UtlApp {
 
     /// AviUtl のエイリアス(.exa)を読み込んでエイリアスに加える
     pub fn import_exa_files(&mut self, paths: &[PathBuf]) {
-        let opts = ExoOptions { path_map: self.settings.path_map.clone() };
+        let opts = self.format_opts();
         let mut names = Vec::new();
         let mut problems = Vec::new();
         for p in paths {
@@ -396,7 +396,7 @@ impl UtlApp {
 
     /// エイリアスを AviUtl 用(.exa)に書き出す(1 つのオブジェクトのもののみ)
     fn export_exa(&mut self, name: &str, path: &Path) {
-        let objs = match presets::load(path) {
+        let objs = match presets::load(path, &self.format_opts()) {
             Ok(o) if o.len() == 1 => o,
             Ok(_) => {
                 self.status = "複数のオブジェクトのエイリアスは .exa にできません(AviUtl のエイリアスは 1 オブジェクト)".into();
@@ -413,7 +413,7 @@ impl UtlApp {
         if out.extension().is_none() {
             out.set_extension("exa");
         }
-        let opts = ExoOptions { path_map: self.settings.path_map.clone() };
+        let opts = self.format_opts();
         match utl_format::exa::export(&objs[0], &self.project.settings, &out, &opts) {
             Ok(warnings) => {
                 self.status = format!(".exa を書き出しました: {}", out.display());
@@ -593,7 +593,7 @@ impl UtlApp {
             match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
                 Some("utl" | "exo" | "aup2") => self.request(Pending::Open, Some(path.to_path_buf())),
                 // AviUtl と同じく、.exa をドロップしたらそのオブジェクトを置く
-                Some("exa") => match utl_format::exa::import(path, &ExoOptions { path_map: self.settings.path_map.clone() }) {
+                Some("exa") => match utl_format::exa::import(path, &self.format_opts()) {
                     Ok((obj, _)) => {
                         let mut obj = obj;
                         if let Some(l) = layer {
@@ -771,6 +771,15 @@ impl UtlApp {
         }
     }
 
+    /// ファイルの読み書きの設定(パス変換と、動画の再生位置の 秒 ⇔ フレーム番号 の換算に使う素材の fps)
+    pub fn format_opts(&self) -> ExoOptions {
+        let media = self.media.clone();
+        let video_fps = utl_format::VideoFps(Arc::new(move |path: &str| {
+            (!path.is_empty()).then(|| media.probe(Path::new(path)).ok()).flatten().map(|i| i.fps()).filter(|f| *f > 0.0)
+        }));
+        ExoOptions { path_map: self.settings.path_map.clone(), video_fps: Some(video_fps) }
+    }
+
     /// 現在フレームで、選択中のオブジェクト(グループならグループ全体)をまとめて分割する。
     /// 分割したオブジェクトを含むグループは、既定では解除する(設定で、前後を別のグループにすることもできる)
     pub fn split_selected(&mut self) {
@@ -783,17 +792,8 @@ impl UtlApp {
             self.status = "現在フレームが選択オブジェクトの範囲外のため分割できません".into();
             return;
         }
-        // 動画素材の fps(右側の再生位置を合わせるのに使う)
-        let media = self.media.clone();
-        let video_fps = move |o: &TimelineObject| -> Option<f64> {
-            if o.kind() != ObjectKind::Video {
-                return None;
-            }
-            let path = o.source()?.get("file").and_then(Value::as_str)?;
-            media.probe(Path::new(path)).ok().map(|i| i.fps()).filter(|f| *f > 0.0)
-        };
         self.single_edit();
-        let n = self.project.split_many(&ids, frame, video_fps, self.settings.keep_group_on_split);
+        let n = self.project.split_many(&ids, frame, self.settings.keep_group_on_split);
         self.fix_selection();
         self.status = if n == 1 { "分割しました".into() } else { format!("{n} 個をまとめて分割しました") };
     }
@@ -802,11 +802,11 @@ impl UtlApp {
     /// (シーンも含めて。詳しくは [`Project::insert_project`])
     pub fn insert_project_file(&mut self, path: &Path) {
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-        let opts = ExoOptions { path_map: self.settings.path_map.clone() };
+        let opts = self.format_opts();
         let loaded = match ext.as_deref() {
             Some("exo") => exo::import(path, &opts),
             Some("aup2") => utl_format::aup2::import(path, &opts),
-            _ => native::load(path),
+            _ => native::load_with(path, &opts),
         };
         let loaded = match loaded {
             Ok(l) => l,
@@ -1033,7 +1033,7 @@ impl UtlApp {
 
     /// 自動保存から復元する(元のファイルがあればそのパスで、未保存の状態として開く)
     pub fn restore(&mut self, orphan: &autosave::Orphan) {
-        match native::load(&orphan.file) {
+        match native::load_with(&orphan.file, &self.format_opts()) {
             Ok(loaded) => {
                 self.replace_project(loaded.project, orphan.original.clone());
                 self.dirty = true;
@@ -1046,13 +1046,13 @@ impl UtlApp {
 
     pub fn open_path(&mut self, path: &Path) {
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-        let opts = ExoOptions { path_map: self.settings.path_map.clone() };
+        let opts = self.format_opts();
         // .exo / .aup2 はネイティブ形式ではないので、保存時は名前を付けて保存させる
         let is_exo = matches!(ext.as_deref(), Some("exo" | "aup2"));
         let result = match ext.as_deref() {
             Some("exo") => exo::import(path, &opts),
             Some("aup2") => utl_format::aup2::import(path, &opts),
-            _ => native::load(path),
+            _ => native::load_with(path, &opts),
         };
         match result {
             Ok(loaded) => {
@@ -1125,7 +1125,7 @@ impl UtlApp {
         if p.extension().is_none() {
             p.set_extension(exo::EXTENSION);
         }
-        match exo::export(&self.project, &p, &ExoOptions { path_map: self.settings.path_map.clone() }) {
+        match exo::export(&self.project, &p, &self.format_opts()) {
             Ok(warnings) => {
                 self.status = format!(".exo をエクスポートしました: {}", p.display());
                 if !warnings.is_empty() {

@@ -89,9 +89,9 @@ pub fn adjust(obj: &mut TimelineObject, row: &Row, seg: usize, delta: f64) -> bo
     let Some(value) = f.get_mut(&row.key) else { return false };
     match value {
         Value::Track(t) => {
-            let (min, max) = match kind {
-                Some(ParamKind::Track { min, max, .. }) => (min, max),
-                _ => (-1e9, 1e9),
+            let (min, max, decimals) = match kind {
+                Some(ParamKind::Track { min, max, decimals }) => (min, max, decimals.max(2)),
+                _ => (-1e9, 1e9, 2),
             };
             let seg = seg.min(t.mids.len());
             let i = match row.part {
@@ -100,7 +100,8 @@ pub fn adjust(obj: &mut TimelineObject, row: &Row, seg: usize, delta: f64) -> bo
                 Part::End => seg + 1,
             };
             let v = (t.point(i) + delta).clamp(min, max);
-            *t.point_mut(i) = (v * 100.0).round() / 100.0;
+            let unit = 10f64.powi(i32::from(decimals));
+            *t.point_mut(i) = (v * unit).round() / unit;
             if t.motion == utl_core::Motion::Fixed {
                 // 移動しない値は全ての点を同じにしておく
                 let s = t.start;
@@ -275,6 +276,14 @@ impl UtlApp {
         }
         let Some(row) = rows(o).get(self.keyboard.row).cloned() else { return };
         let seg = self.kb_segment(o);
+        // 動画の再生位置(秒)は、1 刻みで素材の 1 フレーム動かす
+        let delta = match (o.filters.get(row.filter), o.source().and_then(|f| f.get("file")).and_then(Value::as_str)) {
+            (Some(f), Some(path)) if f.name == registry::VIDEO_FILE && row.key == "再生位置" => {
+                let fps = self.media.probe(std::path::Path::new(path)).map(|i| i.fps()).ok().filter(|f| *f > 0.0);
+                delta / fps.unwrap_or(self.project.settings.rate.fps())
+            }
+            _ => delta,
+        };
         let mut edited = o.clone();
         if !adjust(&mut edited, &row, seg, delta) {
             return;

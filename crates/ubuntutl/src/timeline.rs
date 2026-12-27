@@ -773,9 +773,7 @@ fn thumbnail(app: &mut UtlApp, ctx: &egui::Context, o: &utl_core::TimelineObject
     let src = o.source()?;
     let path = src.get("file").and_then(Value::as_str).filter(|p| !p.is_empty())?.to_string();
     let secs = if o.kind() == ObjectKind::Video {
-        let fps = app.media.probe(std::path::Path::new(&path)).map_or(30.0, |i| i.fps()).max(1.0);
-        let pos = src.get("再生位置").and_then(Value::as_f64).unwrap_or(1.0);
-        ((pos - 1.0) / fps).max(0.0)
+        src.get("再生位置").and_then(Value::as_f64).unwrap_or(0.0).max(0.0)
     } else {
         0.0
     };

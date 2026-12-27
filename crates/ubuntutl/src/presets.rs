@@ -69,8 +69,8 @@ pub fn save(dir: &Path, name: &str, objs: &[TimelineObject], settings: &ProjectS
 }
 
 /// エイリアスのオブジェクト(先頭フレーム 0・一番上のレイヤー 0)
-pub fn load(path: &Path) -> Result<Vec<TimelineObject>, String> {
-    let loaded = native::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
+pub fn load(path: &Path, opts: &utl_format::ExoOptions) -> Result<Vec<TimelineObject>, String> {
+    let loaded = native::load_with(path, opts).map_err(|e| format!("{}: {e}", path.display()))?;
     let objs = loaded.project.objects().to_vec();
     if objs.is_empty() {
         return Err(format!("{}: オブジェクトがありません", path.display()));
@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(list(&dir).len(), 1);
         assert_eq!(list(&dir)[0].0, "黄色い字幕_太縁");
 
-        let objs = load(&path).unwrap();
+        let objs = load(&path, &Default::default()).unwrap();
         assert_eq!(objs.len(), 2);
         assert_eq!(objs.iter().map(|o| (o.layer, o.start, o.end)).min(), Some((0, 0, 89)));
         assert!(objs.iter().any(|o| o.kind() == ObjectKind::FilterObject && o.layer == 1));
@@ -181,7 +181,7 @@ mod tests {
         let (name, warnings) = import_exa(&store, &exa, &Default::default(), &ProjectSettings::default()).unwrap();
         assert_eq!(name, "見出し");
         assert!(warnings.is_empty());
-        let objs = load(&list(&store)[0].1).unwrap();
+        let objs = load(&list(&store)[0].1, &Default::default()).unwrap();
         assert_eq!((objs.len(), objs[0].start, objs[0].end), (1, 0, 29));
         assert_eq!(objs[0].source().unwrap().get("text"), Some(&Value::Text("AviUtl から".into())));
         let _ = std::fs::remove_dir_all(&dir);

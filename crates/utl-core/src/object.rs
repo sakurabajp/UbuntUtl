@@ -467,11 +467,15 @@ impl TimelineObject {
     }
 }
 
+/// 秒をミリ秒単位に丸める(動画はデコーダが一番近いフレームを選ぶので、1000fps 未満ならずれない)
+fn round_ms(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
 impl TimelineObject {
     /// 先頭を `dframes` だけ後ろにずらしたときに、同じ素材の位置から再生が続くよう「再生位置」を進める
-    /// (分割の右側など)。動画の再生位置は素材のフレーム単位なので、その fps を `video_fps` に渡す
-    /// (分からなければ動画は変えない)。再生位置が動く(固定でない)ものは変えない
-    pub fn advance_playback(&mut self, dframes: Frame, rate: FrameRate, video_fps: Option<f64>) {
+    /// (分割の右側など)。動画・音声の再生位置は秒、シーンはフレーム。再生位置が動く(固定でない)ものは変えない
+    pub fn advance_playback(&mut self, dframes: Frame, rate: FrameRate) {
         let kind = self.kind();
         let Some(src) = self.source_mut() else { return };
         let fixed = |v: Option<&Value>| match v {
@@ -484,15 +488,41 @@ impl TimelineObject {
         let speed = fixed(src.get("再生速度")).unwrap_or(100.0) / 100.0;
         let secs = rate.frame_to_secs(dframes) * speed;
         let new = match kind {
-            ObjectKind::Video => match video_fps {
-                Some(fps) if fps > 0.0 => (pos + secs * fps).round(),
-                _ => return,
-            },
             ObjectKind::Scene => (pos + dframes as f64 * speed).round(),
-            ObjectKind::Audio | ObjectKind::SceneAudio => ((pos + secs) * 100.0).round() / 100.0,
+            ObjectKind::Video | ObjectKind::Audio | ObjectKind::SceneAudio => round_ms(pos + secs),
             _ => return,
         };
         src.set("再生位置", Value::Track(Track::fixed(new)));
+    }
+
+    /// 動画の「再生位置」を、素材のフレーム番号(1 始まり。AviUtl 1 の .exo や v1 の .utl)から秒に直す
+    pub fn video_pos_frames_to_secs(&mut self, fps: f64) {
+        self.map_video_pos(|v| round_ms(((v - 1.0) / fps).max(0.0)));
+    }
+
+    /// 動画の「再生位置」を、秒から素材のフレーム番号(1 始まり。AviUtl 1 の .exo 用)に直す
+    pub fn video_pos_secs_to_frames(&mut self, fps: f64) {
+        self.map_video_pos(|v| (v * fps).round() + 1.0);
+    }
+
+    fn map_video_pos(&mut self, f: impl Fn(f64) -> f64) {
+        if self.kind() != ObjectKind::Video {
+            return;
+        }
+        let Some(src) = self.source_mut() else { return };
+        match src.get_mut("再生位置") {
+            Some(Value::Track(t)) => {
+                t.start = f(t.start);
+                t.end = f(t.end);
+                t.mids.iter_mut().for_each(|m| *m = f(*m));
+            }
+            Some(v) => {
+                if let Some(x) = v.as_f64() {
+                    *v = Value::Track(Track::fixed(f(x)));
+                }
+            }
+            None => {}
+        }
     }
 
     /// フレームレートを変えたときに、同じ時刻になるようフレーム位置を `ratio` 倍する

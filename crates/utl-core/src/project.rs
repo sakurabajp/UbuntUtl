@@ -433,33 +433,54 @@ impl Project {
         n
     }
 
-    /// `at` で分割する。成功すれば右側の ID を返す。
-    /// `at` で分割し、右側の ID を返す。右側は素材の続きから再生する(動画は `video_fps` が要る)
-    pub fn split(&mut self, id: ObjectId, at: Frame, video_fps: Option<f64>) -> Option<ObjectId> {
+    /// 全シーンの動画の「再生位置」を、素材のフレーム番号(1 始まり)⇔ 秒で変換する。
+    /// `fps_of` は素材ファイルのフレームレート。分からない素材はプロジェクトのフレームレートで換算し、
+    /// そのファイル名を返す(警告用)
+    pub fn convert_video_pos(&mut self, to_secs: bool, fps_of: &dyn Fn(&str) -> Option<f64>) -> Vec<String> {
+        let fallback = self.settings.rate.fps();
+        let mut cache: std::collections::HashMap<String, Option<f64>> = std::collections::HashMap::new();
+        let mut unknown = std::collections::BTreeSet::new();
+        for o in self.all_objects_mut() {
+            if o.kind() != crate::object::ObjectKind::Video {
+                continue;
+            }
+            let path = match o.source().and_then(|f| f.get("file")) {
+                Some(crate::Value::Path(p)) => p.clone(),
+                _ => String::new(),
+            };
+            let fps = *cache.entry(path.clone()).or_insert_with(|| fps_of(&path).filter(|f| *f > 0.0));
+            let fps = fps.unwrap_or_else(|| {
+                unknown.insert(path);
+                fallback
+            });
+            if to_secs {
+                o.video_pos_frames_to_secs(fps);
+            } else {
+                o.video_pos_secs_to_frames(fps);
+            }
+        }
+        unknown.into_iter().collect()
+    }
+
+    /// `at` で分割し、右側の ID を返す。右側は素材の続きから再生する
+    pub fn split(&mut self, id: ObjectId, at: Frame) -> Option<ObjectId> {
         let o = self.get(id)?;
         let dframes = at - o.start;
         let (left, mut right) = o.split_at(at)?;
-        right.advance_playback(dframes, self.settings.rate, video_fps);
+        right.advance_playback(dframes, self.settings.rate);
         *self.get_mut(id)? = left;
         Some(self.add(right))
     }
 
-    /// `ids` のうち `at` をまたぐものをまとめて分割し、分割した数を返す。`video_fps` は動画素材の fps。
+    /// `ids` のうち `at` をまたぐものをまとめて分割し、分割した数を返す。
     /// 分割したオブジェクトを含むグループは、`keep_groups` なら切れ目より後ろを新しいグループにし
     /// (前後を別々に動かせるように)、そうでなければグループを解除する
-    pub fn split_many(
-        &mut self,
-        ids: &[ObjectId],
-        at: Frame,
-        video_fps: impl Fn(&TimelineObject) -> Option<f64>,
-        keep_groups: bool,
-    ) -> usize {
+    pub fn split_many(&mut self, ids: &[ObjectId], at: Frame, keep_groups: bool) -> usize {
         let targets: Vec<ObjectId> =
             ids.iter().copied().filter(|id| self.get(*id).is_some_and(|o| at > o.start && at <= o.end)).collect();
         let groups: std::collections::BTreeSet<u32> = targets.iter().filter_map(|id| self.get(*id)?.group).collect();
         for id in &targets {
-            let fps = self.get(*id).and_then(&video_fps);
-            self.split(*id, at, fps);
+            self.split(*id, at);
         }
         if !keep_groups {
             for o in self.objects.iter_mut().filter(|o| o.group.is_some_and(|g| groups.contains(&g))) {
@@ -660,7 +681,7 @@ mod tests {
         assert_eq!(p.find_paste_layer(&clip, 5), Some(1));
         assert_eq!(p.find_paste_layer(&clip, 50), Some(0));
 
-        let b = p.split(a, 15, None).unwrap();
+        let b = p.split(a, 15).unwrap();
         assert_eq!(p.get(a).unwrap().end, 14);
         assert_eq!(p.get(b).unwrap().start, 15);
     }
@@ -767,16 +788,37 @@ mod tests {
         let v = p.add(TimelineObject::new(ObjectKind::Video, 0, 10, 99));
         let s = p.add(TimelineObject::new(ObjectKind::Scene, 1, 10, 99));
         let a = p.add(TimelineObject::new(ObjectKind::Audio, 2, 10, 99));
-        let v2 = p.split(v, 40, Some(15.0)).unwrap();
-        let s2 = p.split(s, 40, None).unwrap();
-        let a2 = p.split(a, 40, None).unwrap();
-        assert_eq!(pos(&p, v), 1.0);
-        assert_eq!(pos(&p, v2), 16.0); // 30 フレーム = 1 秒 = 素材の 15 フレーム先
-        assert_eq!(pos(&p, s2), 31.0);
-        assert_eq!(pos(&p, a2), 1.0); // 音声は秒
-        // 素材の fps が分からなければ動画はそのまま
-        let v3 = p.split(v2, 70, None).unwrap();
-        assert_eq!(pos(&p, v3), 16.0);
+        let v2 = p.split(v, 40).unwrap();
+        let s2 = p.split(s, 40).unwrap();
+        let a2 = p.split(a, 40).unwrap();
+        assert_eq!(pos(&p, v), 0.0);
+        assert_eq!(pos(&p, v2), 1.0); // 動画・音声は秒(30 フレーム = 1 秒)
+        assert_eq!(pos(&p, s2), 31.0); // シーンはフレーム
+        assert_eq!(pos(&p, a2), 1.0);
+        // 再生速度 200% なら 2 倍進む
+        p.get_mut(v2).unwrap().source_mut().unwrap().set("再生速度", crate::Value::Track(crate::Track::fixed(200.0)));
+        let v3 = p.split(v2, 55).unwrap();
+        assert_eq!(pos(&p, v3), 2.0);
+    }
+
+    #[test]
+    fn convert_video_pos_between_frames_and_secs() {
+        let mut p = Project::new(ProjectSettings::default());
+        let mut mk = |file: &str, pos: f64| {
+            let mut o = TimelineObject::new(ObjectKind::Video, 0, 0, 9);
+            o.source_mut().unwrap().set("file", crate::Value::Path(file.into()));
+            o.source_mut().unwrap().set("再生位置", crate::Value::Track(crate::Track::fixed(pos)));
+            let id = p.add(o);
+            p.get_mut(id).unwrap().layer = id.0 as u32;
+            id
+        };
+        let a = mk("/a.mp4", 61.0); // 60fps の素材の 61 フレーム目 = 1 秒
+        let b = mk("/b.mp4", 31.0); // fps が分からない → プロジェクトの 30fps で 1 秒
+        let fps = |f: &str| (f == "/a.mp4").then_some(60.0);
+        assert_eq!(p.convert_video_pos(true, &fps), vec!["/b.mp4".to_string()]);
+        assert_eq!((pos(&p, a), pos(&p, b)), (1.0, 1.0));
+        p.convert_video_pos(false, &fps);
+        assert_eq!((pos(&p, a), pos(&p, b)), (61.0, 31.0));
     }
 
     #[test]
@@ -838,7 +880,7 @@ mod tests {
         let v2 = mk(&mut p, ObjectKind::Video, 0, 60, 119);
         let sc = mk(&mut p, ObjectKind::Scene, 2, 0, 119);
         let ids = [v1, v2, sc];
-        assert_eq!(p.split_many(&ids, 90, |_| Some(30.0), true), 2);
+        assert_eq!(p.split_many(&ids, 90, true), 2);
         let objs: Vec<_> = p.objects().iter().map(|o| (o.layer, o.start, o.end, o.group)).collect();
         // 前: v1, v2 の左, シーンの左 = グループ 1。後ろ: v2 の右, シーンの右 = 新しいグループ 2
         assert!(objs.contains(&(0, 0, 59, Some(1))));
@@ -847,12 +889,12 @@ mod tests {
         assert!(objs.contains(&(0, 90, 119, Some(2))));
         assert!(objs.contains(&(2, 90, 119, Some(2))));
         let right_v = p.objects().iter().find(|o| o.layer == 0 && o.start == 90).unwrap().id;
-        assert_eq!(pos(&p, right_v), 31.0);
+        assert_eq!(pos(&p, right_v), 1.0);
         // 境界ちょうど(v2 の先頭)で分けると、分割は無くグループだけ分かれる
         let mut q = Project::new(ProjectSettings::default());
         let a = mk(&mut q, ObjectKind::Video, 0, 0, 59);
         let b = mk(&mut q, ObjectKind::Video, 0, 60, 119);
-        assert_eq!(q.split_many(&[a, b], 60, |_| None, true), 0);
+        assert_eq!(q.split_many(&[a, b], 60, true), 0);
         assert_eq!(q.get(a).unwrap().group, Some(1));
     }
 
@@ -872,13 +914,13 @@ mod tests {
             o.group = Some(5);
             o
         });
-        assert_eq!(p.split_many(&[v, a], 25, |_| Some(30.0), false), 2);
+        assert_eq!(p.split_many(&[v, a], 25, false), 2);
         assert!(p.objects().iter().filter(|o| o.id != other).all(|o| o.group.is_none()));
         assert_eq!(p.get(other).unwrap().group, Some(5));
         let rv = p.objects().iter().find(|o| o.layer == 0 && o.start == 25).unwrap().id;
         let ra = p.objects().iter().find(|o| o.layer == 1 && o.start == 25).unwrap().id;
-        assert_eq!(pos(&p, rv), 26.0); // 30fps の素材の 25 フレーム先(1 始まり)
-        assert!((pos(&p, ra) - 25.0 / 30.0).abs() < 0.01); // 音声は秒
+        assert_eq!(pos(&p, rv), 0.833); // 25 フレーム = 0.833 秒先
+        assert_eq!(pos(&p, ra), 0.833);
     }
 
     #[test]

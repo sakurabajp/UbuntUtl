@@ -15,10 +15,16 @@ const USAGE: &str = "使い方: ubuntutl --export <project.utl|objects.exo|proje
 
 fn load(path: &Path) -> Result<utl_core::Project, String> {
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    // 動画の再生位置(.exo・古い .utl はフレーム番号)を秒に直すのに、素材の fps を調べる
+    let backend = utl_media::default_backend();
+    let video_fps = utl_format::VideoFps(Arc::new(move |p: &str| {
+        (!p.is_empty()).then(|| backend.probe(Path::new(p)).ok()).flatten().map(|i| i.fps()).filter(|f| *f > 0.0)
+    }));
+    let opts = ExoOptions { video_fps: Some(video_fps), ..Default::default() };
     let loaded = match ext.as_deref() {
-        Some("exo") => exo::import(path, &ExoOptions::default()),
-        Some("aup2") => utl_format::aup2::import(path, &ExoOptions::default()),
-        _ => native::load(path),
+        Some("exo") => exo::import(path, &opts),
+        Some("aup2") => utl_format::aup2::import(path, &opts),
+        _ => native::load_with(path, &opts),
     }
     .map_err(|e| format!("{}: {e}", path.display()))?;
     for w in &loaded.warnings {

@@ -72,6 +72,14 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
     let seg = if obj.contains(app.frame) { obj.segment_at(app.frame as f64).0 } else { 0 };
     let seg_count = obj.midpoints.len() + 1;
 
+    // 動画素材のフレームレート(再生位置を素材の 1 フレームずつ動かし、フレーム番号を併記するのに使う)
+    let video_fps = (orig.kind() == utl_core::ObjectKind::Video)
+        .then(|| orig.source()?.get("file").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string))
+        .flatten()
+        .and_then(|p| app.media.probe(std::path::Path::new(&p)).ok())
+        .map(|i| i.fps())
+        .filter(|f| *f > 0.0);
+
     let locked = app.project.is_locked(orig.layer);
     if locked {
         ui.colored_label(egui::Color32::from_rgb(255, 180, 60), "ロックされたレイヤーです(編集するにはロックを解除)");
@@ -127,7 +135,7 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                 .default_open(true)
                 .show(ui, |ui| {
                     let hl = kb_row.as_ref().filter(|r| r.filter == fi);
-                    filter_params(ui, id, fi, seg, f, fonts.get().map(Vec::as_slice), &previews, hl, focus_fi == Some(fi));
+                    filter_params(ui, id, fi, seg, f, fonts.get().map(Vec::as_slice), &previews, hl, focus_fi == Some(fi), video_fps);
                     if role == Some(FilterRole::Effect) && ui.small_button("このフィルタを削除").clicked() {
                         remove_filter = Some(fi);
                     }
@@ -256,6 +264,7 @@ fn filter_params(
     previews: &std::sync::Mutex<FontPreviews>,
     highlight: Option<&crate::keyboard::Row>,
     focus_text: bool,
+    video_fps: Option<f64>,
 ) {
     let def = f.def();
     egui::Grid::new(("params", id.0, fi)).num_columns(2).striped(true).show(ui, |ui| {
@@ -275,6 +284,26 @@ fn filter_params(
                 None => {
                     ui.label(key.as_str());
                 }
+            }
+            // 再生位置(秒)。動画は素材の 1 フレームずつ動かし、素材のフレーム番号を併記する
+            if key == "再生位置"
+                && matches!(f.name.as_str(), registry::VIDEO_FILE | registry::AUDIO_FILE | registry::SCENE_AUDIO)
+                && let Value::Track(t) = value
+            {
+                let fps = video_fps.filter(|_| f.name == registry::VIDEO_FILE);
+                ui.push_id(("param", id.0, fi, pi), |ui| {
+                    ui.vertical(|ui| {
+                        track_widget_with_speed(ui, t, seg, 3, 0.0, 9_999_999.0, fps.map_or(0.01, |f| 1.0 / f));
+                        let shown = if t.motion == Motion::Fixed { t.start } else { t.point(seg.min(t.mids.len())) };
+                        match fps {
+                            Some(fps) => ui.weak(format!("秒(素材の {} フレーム目 / {fps:.3} fps)", (shown * fps).round() as i64 + 1)),
+                            None if f.name == registry::VIDEO_FILE => ui.weak("秒(素材のフレームレートが分かりません)"),
+                            None => ui.weak("秒"),
+                        };
+                    });
+                });
+                ui.end_row();
+                continue;
             }
             // テキストのフォントはシステムのフォント一覧から選ぶ
             if f.name == registry::TEXT
@@ -421,7 +450,11 @@ fn param_widget(ui: &mut egui::Ui, kind: Option<ParamKind>, seg: usize, value: &
 
 /// トラックバー。区間 `seg` の開始値・終了値と移動方法を編集する
 fn track_widget(ui: &mut egui::Ui, t: &mut Track, seg: usize, decimals: u8, min: f64, max: f64) {
-    let speed = ((max - min) / 2000.0).clamp(0.01, 10.0);
+    track_widget_with_speed(ui, t, seg, decimals, min, max, ((max - min) / 2000.0).clamp(0.01, 10.0));
+}
+
+/// [`track_widget`] の、ドラッグ 1 ピクセルあたりの変化量 `speed` を指定する版
+fn track_widget_with_speed(ui: &mut egui::Ui, t: &mut Track, seg: usize, decimals: u8, min: f64, max: f64, speed: f64) {
     let seg = seg.min(t.mids.len());
     ui.horizontal(|ui| {
         let was_fixed = t.motion == Motion::Fixed;

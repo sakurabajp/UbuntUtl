@@ -15,7 +15,7 @@ pub mod ini;
 pub mod native;
 pub mod path_map;
 
-pub use exo::ExoOptions;
+pub use exo::{ExoOptions, VideoFps};
 pub use path_map::{PathMap, PathRule};
 
 use utl_core::Project;

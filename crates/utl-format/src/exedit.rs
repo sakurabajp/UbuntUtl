@@ -219,6 +219,10 @@ fn write_scene(doc: &mut Document, scene: &SceneView, prefix: &str, flavor: &Fla
                         (Value::Path(p), Flavor::Exo(map)) => map.to_windows(p),
                         (Value::Track(t), _) => {
                             let decimals = match kind {
+                                // AviUtl 1 の再生位置: 動画は素材のフレーム番号(整数)、音声は秒(小数 2 桁)
+                                Some(ParamKind::Track { .. }) if key == "再生位置" && matches!(flavor, Flavor::Exo(_)) => {
+                                    if f.name == utl_core::registry::VIDEO_FILE { 0 } else { 2 }
+                                }
                                 Some(ParamKind::Track { decimals, .. }) => decimals,
                                 _ => 1,
                             };

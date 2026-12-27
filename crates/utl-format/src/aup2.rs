@@ -36,7 +36,6 @@ pub fn import(path: &Path, opts: &ExoOptions) -> Result<Loaded, FormatError> {
 /// 読み込み中の状態(警告の集計など)
 struct Ctx<'a> {
     opts: &'a ExoOptions,
-    fps: f64,
     warnings: Vec<String>,
     /// 読み込めなかったフィルタ → 個数
     unsupported: BTreeMap<String, usize>,
@@ -69,7 +68,7 @@ pub fn from_text(text: &str, opts: &ExoOptions) -> Result<Loaded, FormatError> {
     };
     let fps = settings.rate.rate as f64 / settings.rate.scale as f64;
     let mut project = Project::new(settings);
-    let mut ctx = Ctx { opts, fps, warnings: Vec::new(), unsupported: BTreeMap::new(), unknown_keys: BTreeMap::new(), disabled: 0 };
+    let mut ctx = Ctx { opts, warnings: Vec::new(), unsupported: BTreeMap::new(), unknown_keys: BTreeMap::new(), disabled: 0 };
 
     // セクションを順に読み、オブジェクトを直前のシーンに振り分ける
     let mut scene: Option<u32> = None;
@@ -306,9 +305,9 @@ fn convert_filter(ours: &str, aup_name: &str, sec: &Section, ctx: &mut Ctx) -> F
         };
         let value = match p.kind {
             ParamKind::Track { .. } if k == "再生位置" => {
-                // 秒。動画は素材のフレーム番号(1 始まり、プロジェクトのフレームレート)に直す
+                // 動画・音声とも秒(UbuntUtl と同じ)
                 let secs = raw.split(',').next().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0).max(0.0);
-                Value::Track(if ours == registry::VIDEO_FILE { Track::fixed((secs * ctx.fps).round() + 1.0) } else { Track::fixed(secs) })
+                Value::Track(Track::fixed(secs))
             }
             ParamKind::Track { .. } => match parse_track(raw) {
                 Some((t, unknown)) => {
@@ -428,15 +427,15 @@ mod tests {
         // パスの変換規則が無ければ Windows のパスのまま(素材の再リンクで付け替える)。規則があれば変換する
         assert_eq!(a.filters[0].get("file"), Some(&Value::Path("D:\\BGM\\曲.mp3".into())));
         let map = crate::PathMap { rules: vec![crate::PathRule { windows: "D:\\".into(), linux: "/media/d".into() }], wine_fallback: true };
-        let mapped = from_text(SAMPLE, &ExoOptions { path_map: map }).unwrap();
+        let mapped = from_text(SAMPLE, &ExoOptions { path_map: map, ..Default::default() }).unwrap();
         assert_eq!(src(&mapped.project, 0).filters[0].get("file"), Some(&Value::Path("/media/d/BGM/曲.mp3".into())));
         assert_eq!(a.filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["音声ファイル", "音量フェード", "標準再生"]);
         assert_eq!(num(a.filters.last().unwrap(), "音量"), 26.5);
 
-        // 動画: 再生位置 2 秒 → 60fps の 121 フレーム目、Z軸回転だけなので標準描画、合成モードは番号に
+        // 動画: 再生位置は秒のまま、Z軸回転だけなので標準描画、合成モードは番号に
         let v = src(p, 1);
         assert_eq!(v.kind(), ObjectKind::Video);
-        assert_eq!(num(&v.filters[0], "再生位置"), 121.0);
+        assert_eq!(num(&v.filters[0], "再生位置"), 2.0);
         let draw = v.filters.last().unwrap();
         assert_eq!(draw.name, "標準描画");
         assert_eq!((num(draw, "X"), num(draw, "回転"), num(draw, "拡大率")), (-62.02, 180.0, 152.0));
