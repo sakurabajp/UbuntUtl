@@ -74,6 +74,9 @@ pub struct Settings {
     pub scrub: bool,
     /// 複数選択中のプロパティの変更を、他の選択オブジェクトにも反映する
     pub batch_edit: bool,
+    /// 分割したあともグループを保つ(切れ目の前後で別のグループにする)。
+    /// オフ(既定)なら、分割したオブジェクトを含むグループは解除する
+    pub keep_group_on_split: bool,
     /// 最近使ったファイル(新しい順)
     pub recent: Vec<PathBuf>,
 }
@@ -100,6 +103,7 @@ impl Default for Settings {
             preview_safe: false,
             scrub: true,
             batch_edit: true,
+            keep_group_on_split: false,
             recent: Vec::new(),
         }
     }
@@ -190,6 +194,7 @@ impl Settings {
         pv.push("safe_area", if self.preview_safe { "1" } else { "0" });
         pv.push("scrub", if self.scrub { "1" } else { "0" });
         pv.push("batch_edit", if self.batch_edit { "1" } else { "0" });
+        pv.push("keep_group_on_split", if self.keep_group_on_split { "1" } else { "0" });
         doc.sections.push(pv);
 
         let mut rc = Section::new("recent");
@@ -232,6 +237,7 @@ impl Settings {
             s.preview_safe = pv.get("safe_area").is_some_and(|v| v.trim() == "1");
             s.scrub = pv.get("scrub").is_none_or(|v| v.trim() != "0");
             s.batch_edit = pv.get("batch_edit").is_none_or(|v| v.trim() != "0");
+            s.keep_group_on_split = pv.get("keep_group_on_split").is_some_and(|v| v.trim() == "1");
             s.proxy_height = pv.get("proxy_height").and_then(|v| v.trim().parse().ok()).unwrap_or(s.proxy_height).clamp(144, 2160);
         }
         if let Some(rc) = doc.section("recent") {

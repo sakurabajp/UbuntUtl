@@ -445,14 +445,27 @@ impl Project {
     }
 
     /// `ids` のうち `at` をまたぐものをまとめて分割し、分割した数を返す。`video_fps` は動画素材の fps。
-    /// 分割したグループは、切れ目より後ろを新しいグループにする(前後を別々に動かせるように)
-    pub fn split_many(&mut self, ids: &[ObjectId], at: Frame, video_fps: impl Fn(&TimelineObject) -> Option<f64>) -> usize {
+    /// 分割したオブジェクトを含むグループは、`keep_groups` なら切れ目より後ろを新しいグループにし
+    /// (前後を別々に動かせるように)、そうでなければグループを解除する
+    pub fn split_many(
+        &mut self,
+        ids: &[ObjectId],
+        at: Frame,
+        video_fps: impl Fn(&TimelineObject) -> Option<f64>,
+        keep_groups: bool,
+    ) -> usize {
         let targets: Vec<ObjectId> =
             ids.iter().copied().filter(|id| self.get(*id).is_some_and(|o| at > o.start && at <= o.end)).collect();
         let groups: std::collections::BTreeSet<u32> = targets.iter().filter_map(|id| self.get(*id)?.group).collect();
         for id in &targets {
             let fps = self.get(*id).and_then(&video_fps);
             self.split(*id, at, fps);
+        }
+        if !keep_groups {
+            for o in self.objects.iter_mut().filter(|o| o.group.is_some_and(|g| groups.contains(&g))) {
+                o.group = None;
+            }
+            return targets.len();
         }
         for g in groups {
             let members = |after: bool| -> Vec<ObjectId> {
@@ -825,7 +838,7 @@ mod tests {
         let v2 = mk(&mut p, ObjectKind::Video, 0, 60, 119);
         let sc = mk(&mut p, ObjectKind::Scene, 2, 0, 119);
         let ids = [v1, v2, sc];
-        assert_eq!(p.split_many(&ids, 90, |_| Some(30.0)), 2);
+        assert_eq!(p.split_many(&ids, 90, |_| Some(30.0), true), 2);
         let objs: Vec<_> = p.objects().iter().map(|o| (o.layer, o.start, o.end, o.group)).collect();
         // 前: v1, v2 の左, シーンの左 = グループ 1。後ろ: v2 の右, シーンの右 = 新しいグループ 2
         assert!(objs.contains(&(0, 0, 59, Some(1))));
@@ -839,8 +852,33 @@ mod tests {
         let mut q = Project::new(ProjectSettings::default());
         let a = mk(&mut q, ObjectKind::Video, 0, 0, 59);
         let b = mk(&mut q, ObjectKind::Video, 0, 60, 119);
-        assert_eq!(q.split_many(&[a, b], 60, |_| None), 0);
+        assert_eq!(q.split_many(&[a, b], 60, |_| None, true), 0);
         assert_eq!(q.get(a).unwrap().group, Some(1));
+    }
+
+    #[test]
+    fn split_many_ungroups_by_default() {
+        // 動画と音声のグループを分割すると、既定ではグループが解除され、後ろ側は続きから再生する
+        let mut p = Project::new(ProjectSettings::default());
+        let mut mk = |kind, layer| {
+            let mut o = TimelineObject::new(kind, layer, 0, 119);
+            o.group = Some(1);
+            p.add(o)
+        };
+        let v = mk(ObjectKind::Video, 0);
+        let a = mk(ObjectKind::Audio, 1);
+        let other = p.add({
+            let mut o = TimelineObject::new(ObjectKind::Text, 2, 0, 9);
+            o.group = Some(5);
+            o
+        });
+        assert_eq!(p.split_many(&[v, a], 25, |_| Some(30.0), false), 2);
+        assert!(p.objects().iter().filter(|o| o.id != other).all(|o| o.group.is_none()));
+        assert_eq!(p.get(other).unwrap().group, Some(5));
+        let rv = p.objects().iter().find(|o| o.layer == 0 && o.start == 25).unwrap().id;
+        let ra = p.objects().iter().find(|o| o.layer == 1 && o.start == 25).unwrap().id;
+        assert_eq!(pos(&p, rv), 26.0); // 30fps の素材の 25 フレーム先(1 始まり)
+        assert!((pos(&p, ra) - 25.0 / 30.0).abs() < 0.01); // 音声は秒
     }
 
     #[test]

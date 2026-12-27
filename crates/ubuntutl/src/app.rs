@@ -772,7 +772,7 @@ impl UtlApp {
     }
 
     /// 現在フレームで、選択中のオブジェクト(グループならグループ全体)をまとめて分割する。
-    /// 分割したグループは、切れ目より後ろを新しいグループにする(前後を別々に動かせるように)
+    /// 分割したオブジェクトを含むグループは、既定では解除する(設定で、前後を別のグループにすることもできる)
     pub fn split_selected(&mut self) {
         if self.selected_locked() {
             return;
@@ -793,7 +793,7 @@ impl UtlApp {
             media.probe(Path::new(path)).ok().map(|i| i.fps()).filter(|f| *f > 0.0)
         };
         self.single_edit();
-        let n = self.project.split_many(&ids, frame, video_fps);
+        let n = self.project.split_many(&ids, frame, video_fps, self.settings.keep_group_on_split);
         self.fix_selection();
         self.status = if n == 1 { "分割しました".into() } else { format!("{n} 個をまとめて分割しました") };
     }
@@ -1442,6 +1442,9 @@ impl UtlApp {
                     ui.close();
                 }
                 ui.separator();
+                ui.checkbox(&mut self.settings.keep_group_on_split, "分割後もグループを保つ").on_hover_text(
+                    "オン: 分割したグループは、切れ目の前と後ろを別々のグループにします\nオフ: 分割したオブジェクトを含むグループは解除します",
+                );
                 ui.checkbox(&mut self.settings.scrub, "スクラブ再生").on_hover_text("タイムラインの位置をドラッグしたとき、その位置の音を短く鳴らします");
                 ui.checkbox(&mut self.settings.keyboard_mode, "キーボード操作モード (F2)")
                     .on_hover_text("マウスをほとんど使わずに編集するモード。Tab でタイムライン ⇔ プロパティ、F1 で操作の一覧");
