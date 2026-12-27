@@ -36,7 +36,7 @@ FFmpeg が無い環境では、`crates/utl-media/Cargo.toml` の `default = ["ff
 
 ```sh
 packaging/build-deb.sh          # → target/package/ubuntutl_<版>_amd64.deb
-sudo apt install ./target/package/ubuntutl_0.1.0_amd64.deb
+sudo apt install ./target/package/ubuntutl_0.1.1_amd64.deb
 ```
 
 - アプリの一覧に「UbuntUtl」が追加され、`.utl` をダブルクリックで開けるようになります。
