@@ -469,9 +469,10 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
             Stroke::new(1.0, Color32::from_black_alpha(120))
         };
         obj_painter.rect_stroke(r, 3.0, stroke, StrokeKind::Inside);
-        // 音声の波形
+        // 音声の波形。選択中は名前を出さずに、波形を濃く大きく描いて見やすくする
+        let focus_wave = o.audio && selected;
         if o.audio {
-            draw_waveform(app, o, &geo, &obj_painter, r.intersect(content));
+            draw_waveform(app, o, &geo, &obj_painter, r.intersect(content), focus_wave);
         }
         // 中間点(画面内のものだけ。走行ログ由来のオブジェクトは数千個の中間点を持つことがある)
         for &m in &o.midpoints {
@@ -497,6 +498,9 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
                 obj_painter.with_clip_rect(r.intersect(content)).image(tex.id(), tr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 label_x = label_x.max(tr.right() + 4.0);
             }
+        }
+        if focus_wave {
+            continue;
         }
         let label_painter = obj_painter.with_clip_rect(r.intersect(content).shrink(2.0));
         let label = match o.group {
@@ -763,7 +767,6 @@ impl Snap {
     }
 }
 
-/// 音声オブジェクトに波形を描く(1 ピクセル列ごとに、その範囲のピークの最大を縦線で)
 /// オブジェクト先頭のサムネイル。まだ無ければデコードを頼み、届いたら小さなテクスチャにする
 fn thumbnail(app: &mut UtlApp, ctx: &egui::Context, o: &utl_core::TimelineObject) -> Option<egui::TextureHandle> {
     use utl_core::Value;
@@ -808,7 +811,9 @@ fn thumbnail(app: &mut UtlApp, ctx: &egui::Context, o: &utl_core::TimelineObject
     Some(tex)
 }
 
-fn draw_waveform(app: &UtlApp, o: &utl_core::TimelineObject, geo: &Geo, painter: &egui::Painter, visible: Rect) {
+/// 音声オブジェクトに波形を描く(1 ピクセル列ごとに、その範囲のピークの最大を縦線で)。
+/// `focus` なら(選択中)、背景を暗くし、見えている範囲の最大が高さいっぱいになるよう拡大して濃く描く
+fn draw_waveform(app: &UtlApp, o: &utl_core::TimelineObject, geo: &Geo, painter: &egui::Painter, visible: Rect, focus: bool) {
     use utl_core::Value;
     let Some(src) = o.source() else { return };
     let Some(path) = src.get("file").and_then(Value::as_str).filter(|p| !p.is_empty()) else { return };
@@ -843,18 +848,35 @@ fn draw_waveform(app: &UtlApp, o: &utl_core::TimelineObject, geo: &Geo, painter:
         }
         (t >= 0.0).then_some(t / block_secs)
     };
-    let (cy, half) = (visible.center().y, visible.height() / 2.0 - 2.0);
-    let color = Color32::from_white_alpha(110);
+    let (cy, half) = (visible.center().y, visible.height() / 2.0 - if focus { 3.0 } else { 2.0 });
+    let color = if focus {
+        // 枠線の内側を暗くして、波形を目立たせる
+        painter.rect_filled(visible.shrink(2.5), 2.0, Color32::from_black_alpha(110));
+        Color32::from_rgb(170, 255, 200)
+    } else {
+        Color32::from_white_alpha(110)
+    };
+    // 1 ピクセル列ごとのピーク
+    let mut cols = Vec::new();
     let mut x = visible.left().floor();
     while x < visible.right() {
         if let (Some(a), Some(b)) = (index_at(x), index_at(x + 1.0)) {
             let (i0, i1) = (a.min(b) as usize, (a.max(b).ceil() as usize).max(a.min(b) as usize + 1));
             let peak = peaks.get(i0..i1.min(peaks.len())).map_or(0.0, |s| s.iter().fold(0.0f32, |m, v| m.max(*v)));
             if peak > 0.0 {
-                let h = (peak.min(1.0) * half).max(0.5);
-                painter.vline(x + 0.5, (cy - h)..=(cy + h), Stroke::new(1.0, color));
+                cols.push((x, peak.min(1.0)));
             }
         }
         x += 1.0;
+    }
+    let gain = if focus {
+        let max = cols.iter().fold(0.0f32, |m, (_, p)| m.max(*p));
+        if max > 0.0 { (1.0 / max).min(8.0) } else { 1.0 }
+    } else {
+        1.0
+    };
+    for (x, peak) in cols {
+        let h = ((peak * gain).min(1.0) * half).max(0.5);
+        painter.vline(x + 0.5, (cy - h)..=(cy + h), Stroke::new(1.0, color));
     }
 }
