@@ -20,8 +20,13 @@ cargo test                                # テスト
 
 必要なもの:
 - Rust 1.91 以上
-- FFmpeg の開発パッケージと日本語フォント
+- FFmpeg 6.1 以上の開発パッケージと日本語フォント(FFmpeg の版は `pkg-config --modversion libavcodec` で確認でき、60.31 以上なら 6.1 以上)
 - Vulkan(または OpenGL)が使える GPU
+
+動作確認は Ubuntu 26.04 でのみ行っています。Ubuntu 24.04 / Debian 13 / Fedora 44 など、FFmpeg 6.1 以上が入る Linux でも、
+ソースからビルドすれば動く見込みです(未確認)。Ubuntu 22.04 や Debian 12 は、標準の FFmpeg が古いためビルドできない見込みです。
+
+Ubuntu / Debian では、次のコマンドで必要なパッケージが入ります(Rust は別途、`rustup` などで入れてください)。
 
 ```sh
 sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libasound2-dev pkg-config clang fonts-noto-cjk
