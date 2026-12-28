@@ -15,6 +15,8 @@ utl-audio.workspace = true
 utl-export.workspace = true
 eframe.workspace = true
 rfd.workspace = true
+# バックアップの日時(現地時間)
+libc = "0.2"
 # Wayland ではファイルのドラッグ&ドロップが届かないため、X11(XWayland)で起動するのに使う
 # ウィンドウのアイコン(PNG)の読み込み
 png = "0.18"

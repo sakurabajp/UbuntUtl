@@ -1,7 +1,7 @@
 //! アプリケーション状態・メニュー・ショートカット・ファイル操作。
 
 use crate::settings::Settings;
-use crate::{autosave, dialogs, export_ui, fonts, keyboard, media_files, presets, preview, properties, proxy_ui, timeline};
+use crate::{autosave, backup, dialogs, export_ui, fonts, keyboard, media_files, presets, preview, properties, proxy_ui, timeline};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, Vec2};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,8 @@ const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 pub enum Pending {
     New,
     Open,
+    /// 世代バックアップを開く
+    Backup,
     Quit,
 }
 
@@ -73,6 +75,7 @@ pub struct UtlApp {
     /// 最後にファイルへ書いた設定(変更検知用)
     settings_saved: Settings,
     autosave: autosave::Autosave,
+    backup: backup::Backup,
     pub dialogs: dialogs::DialogState,
     pub export: export_ui::ExportState,
     /// プロキシの作成と適用
@@ -126,6 +129,7 @@ impl UtlApp {
             settings: settings.clone(),
             settings_saved: settings,
             autosave: autosave::Autosave::default(),
+            backup: backup::Backup::default(),
             dialogs: dialogs::DialogState::default(),
             export: export_ui::ExportState::default(),
             proxies: proxy_ui::ProxyManager::default(),
@@ -1008,6 +1012,11 @@ impl UtlApp {
                     self.open_path(&p);
                 }
             }
+            Pending::Backup => {
+                if let Some(p) = open_path {
+                    self.open_backup(&p);
+                }
+            }
             Pending::Quit => self.allow_close = true,
         }
     }
@@ -1016,6 +1025,7 @@ impl UtlApp {
         self.project = project;
         self.path = path;
         self.dirty = false;
+        self.backup.reset();
         self.history.clear();
         self.in_edit = false;
         self.clear_selection();
@@ -1041,6 +1051,22 @@ impl UtlApp {
                 self.status = "自動保存から復元しました(保存すると元のファイルに上書きします)".into();
             }
             Err(e) => self.dialogs.show_message("復元できませんでした", vec![e.to_string()]),
+        }
+    }
+
+    /// バックアップを開く(元のファイルのパスで、未保存の状態として開く)
+    fn open_backup(&mut self, file: &Path) {
+        match native::load_with(file, &self.format_opts()) {
+            Ok(loaded) => {
+                self.replace_project(loaded.project, backup::origin_of_file(file));
+                self.dirty = true;
+                self.status = "バックアップを開きました(上書き保存すると、元のファイルがこの内容になります)".into();
+                if !loaded.warnings.is_empty() {
+                    self.dialogs.show_message("読み込み時の警告", loaded.warnings);
+                }
+                self.check_missing_media(true);
+            }
+            Err(e) => self.dialogs.show_message("バックアップを開けませんでした", vec![format!("{}: {e}", file.display())]),
         }
     }
 
@@ -1094,11 +1120,17 @@ impl UtlApp {
     }
 
     fn save_to(&mut self, path: &Path) -> bool {
+        // バックアップに失敗しても、保存そのものは続ける
+        let backup_error = self.backup.before_save(path, &self.settings.backup).err();
         match native::save(&self.project, path) {
             Ok(()) => {
+                self.backup.saved(path);
                 self.path = Some(path.to_path_buf());
                 self.dirty = false;
-                self.status = format!("保存しました: {}", path.display());
+                self.status = match backup_error {
+                    None => format!("保存しました: {}", path.display()),
+                    Some(e) => format!("保存しました(前の版のバックアップは残せませんでした: {e}): {}", path.display()),
+                };
                 self.settings.push_recent(path);
                 true
             }
@@ -1301,6 +1333,10 @@ impl UtlApp {
                         }
                     });
                 });
+                if ui.button("バックアップから開く…").on_hover_text("編集中や上書き保存の前に自動で残した、以前の版を開きます").clicked() {
+                    self.dialogs.open_backups(self.path.as_deref());
+                    ui.close();
+                }
                 ui.separator();
                 if ui.add(egui::Button::new("上書き保存").shortcut_text("Ctrl+S")).clicked() {
                     self.save();
@@ -1439,6 +1475,10 @@ impl UtlApp {
                 }
                 if ui.button(".exo パス変換設定…").clicked() {
                     self.dialogs.exo_export = true;
+                    ui.close();
+                }
+                if ui.button("バックアップ設定…").clicked() {
+                    self.dialogs.backup_settings = Some(self.settings.backup);
                     ui.close();
                 }
                 ui.separator();
@@ -1770,6 +1810,16 @@ impl eframe::App for UtlApp {
                 Err(e) => self.status = format!("自動保存できませんでした: {e}"),
             }
             ctx.request_repaint_after(autosave::INTERVAL);
+            // 世代バックアップ
+            let s = self.settings.backup;
+            if s.enabled {
+                match self.backup.tick(&self.project, self.path.as_deref(), &s) {
+                    Ok(true) => self.status = "バックアップを残しました".into(),
+                    Ok(false) => {}
+                    Err(e) => self.status = format!("バックアップを残せませんでした: {e}"),
+                }
+                ctx.request_repaint_after(s.interval());
+            }
         } else {
             self.autosave.clear();
         }

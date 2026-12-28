@@ -6,6 +6,7 @@
 
 mod app;
 mod autosave;
+mod backup;
 mod cli;
 mod dialogs;
 mod export_ui;

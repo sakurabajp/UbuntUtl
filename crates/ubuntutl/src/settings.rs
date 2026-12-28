@@ -77,6 +77,8 @@ pub struct Settings {
     /// 分割したあともグループを保つ(切れ目の前後で別のグループにする)。
     /// オフ(既定)なら、分割したオブジェクトを含むグループは解除する
     pub keep_group_on_split: bool,
+    /// 世代バックアップ
+    pub backup: crate::backup::BackupSettings,
     /// 最近使ったファイル(新しい順)
     pub recent: Vec<PathBuf>,
 }
@@ -104,6 +106,7 @@ impl Default for Settings {
             scrub: true,
             batch_edit: true,
             keep_group_on_split: false,
+            backup: Default::default(),
             recent: Vec::new(),
         }
     }
@@ -197,6 +200,12 @@ impl Settings {
         pv.push("keep_group_on_split", if self.keep_group_on_split { "1" } else { "0" });
         doc.sections.push(pv);
 
+        let mut bk = Section::new("backup");
+        bk.push("enabled", if self.backup.enabled { "1" } else { "0" });
+        bk.push("generations", self.backup.generations.to_string());
+        bk.push("interval_secs", self.backup.interval_secs.to_string());
+        doc.sections.push(bk);
+
         let mut rc = Section::new("recent");
         for (i, p) in self.recent.iter().enumerate() {
             rc.push(i.to_string(), p.to_string_lossy().into_owned());
@@ -240,6 +249,14 @@ impl Settings {
             s.keep_group_on_split = pv.get("keep_group_on_split").is_some_and(|v| v.trim() == "1");
             s.proxy_height = pv.get("proxy_height").and_then(|v| v.trim().parse().ok()).unwrap_or(s.proxy_height).clamp(144, 2160);
         }
+        if let Some(bk) = doc.section("backup") {
+            use crate::backup::BackupSettings as B;
+            s.backup.enabled = bk.get("enabled").is_none_or(|v| v.trim() != "0");
+            s.backup.generations =
+                bk.get("generations").and_then(|v| v.trim().parse().ok()).unwrap_or(s.backup.generations).clamp(*B::GENERATIONS.start(), *B::GENERATIONS.end());
+            s.backup.interval_secs =
+                bk.get("interval_secs").and_then(|v| v.trim().parse().ok()).unwrap_or(s.backup.interval_secs).clamp(*B::INTERVAL_SECS.start(), *B::INTERVAL_SECS.end());
+        }
         if let Some(rc) = doc.section("recent") {
             s.recent = rc.entries.iter().map(|(_, v)| PathBuf::from(v)).take(MAX_RECENT).collect();
         }
@@ -274,6 +291,7 @@ mod tests {
         s.preview_safe = true;
         s.scrub = false;
         s.batch_edit = false;
+        s.backup = crate::backup::BackupSettings { enabled: false, generations: 50, interval_secs: 90 };
         s.recent = vec!["/tmp/a.utl".into(), "/tmp/b c.exo".into()];
         assert_eq!(Settings::from_ini(&s.to_ini()), s);
         // 壊れた・空の設定ファイルでも既定値で起動できる

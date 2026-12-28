@@ -1,8 +1,9 @@
 //! ダイアログ類(未保存確認・メッセージ・プロジェクト設定・.exo エクスポート)。
 
 use crate::app::{Pending, UtlApp};
+use crate::backup::{self, BackupSettings, ProjectBackups};
 use eframe::egui::{self, DragValue};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use utl_core::{FrameRate, ProjectSettings, Value};
 use utl_format::PathRule;
 
@@ -24,6 +25,10 @@ pub struct DialogState {
     pub exo_export: bool,
     /// 復元候補(異常終了時の自動保存)
     pub recovery: Vec<crate::autosave::Orphan>,
+    /// 世代バックアップの設定(編集中の値)
+    pub backup_settings: Option<BackupSettings>,
+    /// バックアップから開く画面(一覧, 選んでいるプロジェクト)
+    backups: Option<(Vec<ProjectBackups>, usize)>,
 }
 
 impl DialogState {
@@ -33,6 +38,13 @@ impl DialogState {
 
     pub fn open_settings(&mut self, current: &ProjectSettings) {
         self.settings = Some(current.clone());
+    }
+
+    /// バックアップの一覧を開く。最初は、編集中のプロジェクトのものを表示する
+    pub fn open_backups(&mut self, current: Option<&Path>) {
+        let list = backup::list(&backup::root_dir());
+        let index = list.iter().position(|p| backup::is_same_project(p, current)).unwrap_or(0);
+        self.backups = Some((list, index));
     }
 
     pub fn open_scene(&mut self, index: u32, project: &utl_core::Project) {
@@ -53,6 +65,89 @@ pub fn show(app: &mut UtlApp, ctx: &egui::Context) {
     preset_name_dialog(app, ctx);
     marker_name_dialog(app, ctx);
     exo_dialog(app, ctx);
+    backup_settings_dialog(app, ctx);
+    backups_dialog(app, ctx);
+}
+
+fn backup_settings_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some(mut s) = app.dialogs.backup_settings.take() else { return };
+    let mut open = true;
+    let mut apply = false;
+    egui::Window::new("バックアップ設定").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        ui.checkbox(&mut s.enabled, "編集中のプロジェクトのバックアップを残す");
+        ui.add_enabled_ui(s.enabled, |ui| {
+            egui::Grid::new("backup_settings").num_columns(2).show(ui, |ui| {
+                ui.label("残す世代数");
+                ui.add(DragValue::new(&mut s.generations).range(BackupSettings::GENERATIONS).suffix(" 世代"));
+                ui.end_row();
+                ui.label("残す間隔");
+                ui.add(DragValue::new(&mut s.interval_secs).range(BackupSettings::INTERVAL_SECS).suffix(" 秒ごと"));
+                ui.end_row();
+            });
+        });
+        ui.add_space(6.0);
+        ui.weak("変更があったときだけ残します。上書き保存の前の版も残します。");
+        ui.weak("世代数はプロジェクトごとです。超えた分は、次に残すときに古いものから消します。");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("適用").clicked() {
+                apply = true;
+            }
+            let d = BackupSettings::default();
+            if ui
+                .add_enabled(s != d, egui::Button::new("デフォルトに戻す"))
+                .on_hover_text(format!("{} 世代・{} 秒ごとに戻します(「適用」で反映)", d.generations, d.interval_secs))
+                .clicked()
+            {
+                s = d;
+            }
+        });
+    });
+    if apply {
+        app.settings.backup = s;
+        app.status = "バックアップの設定を変更しました".into();
+    } else if open {
+        app.dialogs.backup_settings = Some(s);
+    }
+}
+
+fn backups_dialog(app: &mut UtlApp, ctx: &egui::Context) {
+    let Some((list, mut index)) = app.dialogs.backups.take() else { return };
+    let mut open = true;
+    let mut pick: Option<PathBuf> = None;
+    let name = |p: &ProjectBackups| p.origin.as_ref().map_or_else(|| "無題のプロジェクト".to_string(), |o| o.display().to_string());
+    egui::Window::new("バックアップから開く").open(&mut open).collapsible(false).default_width(520.0).show(ctx, |ui| {
+        let Some(current) = list.get(index) else {
+            ui.label("バックアップはまだありません。");
+            return;
+        };
+        egui::ComboBox::from_id_salt("backup_project").width(ui.available_width()).selected_text(name(current)).show_ui(ui, |ui| {
+            for (i, p) in list.iter().enumerate() {
+                ui.selectable_value(&mut index, i, name(p));
+            }
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+            for e in &current.entries {
+                ui.horizontal(|ui| {
+                    if ui.button("開く").clicked() {
+                        pick = Some(e.file.clone());
+                    }
+                    ui.label(&e.when);
+                    if e.before_save {
+                        ui.weak("上書き保存の前の版");
+                    }
+                });
+            }
+        });
+        ui.add_space(4.0);
+        ui.weak("開いただけでは元のファイルは変わりません。上書き保存すると、開いた版の内容になります。");
+    });
+    if let Some(file) = pick {
+        app.request(Pending::Backup, Some(file));
+    } else if open {
+        app.dialogs.backups = Some((list, index));
+    }
 }
 
 fn missing_dialog(app: &mut UtlApp, ctx: &egui::Context) {
