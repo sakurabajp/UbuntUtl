@@ -14,6 +14,8 @@ wgpu = "27"
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.19"
 tiny-skia = "0.11"
+# fontdb(cosmic-text)と同じ版。太さ込みのフォント名を読む
+ttf-parser = "0.25"
 
 [dev-dependencies]
 utl-format.workspace = true

@@ -3,7 +3,9 @@
 //! 出力はストレートアルファの RGBA8(sRGB)。透明部分の RGB もオブジェクトの色で埋めて、
 //! GPU 側でバイリニア補間したときに縁が黒ずまないようにしている。
 
-use cosmic_text::{Align, Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight};
+use cosmic_text::{Align, Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, Stretch, Style, SwashCache, Weight, fontdb};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use utl_core::Color;
 
 /// まだ表示しない文字に付ける印(cosmic-text の glyph metadata)
@@ -75,6 +77,8 @@ pub struct TextStyle {
 pub struct TextRasterizer {
     fonts: FontSystem,
     cache: SwashCache,
+    /// 太さ込みのフォント名 → 書体。ファミリー名に無い名前が初めて使われたときに作る
+    styled: OnceLock<HashMap<String, StyledFont>>,
 }
 
 impl Default for TextRasterizer {
@@ -86,11 +90,24 @@ impl Default for TextRasterizer {
 impl TextRasterizer {
     /// システムフォントを読み込む(数百 ms かかることがある)
     pub fn new() -> Self {
-        Self { fonts: FontSystem::new(), cache: SwashCache::new() }
+        Self { fonts: FontSystem::new(), cache: SwashCache::new(), styled: OnceLock::new() }
     }
 
     fn has_family(&self, name: &str) -> bool {
         self.fonts.db().faces().any(|f| f.families.iter().any(|(n, _)| n == name))
+    }
+
+    /// 「Noto Sans CJK JP Black」のような太さ込みの名前を、ファミリー名と太さに直す
+    fn resolve_font(&self, sp: &mut Span) {
+        if self.has_family(&sp.font) {
+            return;
+        }
+        if let Some(f) = self.styled.get_or_init(|| styled_fonts(self.fonts.db())).get(&sp.font) {
+            sp.font = f.family.clone();
+            sp.weight = f.weight;
+            sp.stretch = f.stretch;
+            sp.italic |= f.style != Style::Normal;
+        }
     }
 
     pub fn render(&mut self, s: &TextStyle) -> Option<RasterImage> {
@@ -137,10 +154,11 @@ impl TextRasterizer {
 
     /// 範囲への分割・空のテキストの判定・装飾の余白
     fn prepare(&self, s: &TextStyle) -> Option<(Vec<Span>, i32, bool)> {
-        let spans = parse_spans(s);
+        let mut spans = parse_spans(s);
         if spans.iter().all(|sp| sp.hidden || sp.text.trim().is_empty()) || s.size < 1.0 {
             return None;
         }
+        spans.iter_mut().for_each(|sp| self.resolve_font(sp));
         // 装飾の幅は、いちばん大きい文字に合わせる
         let size = spans.iter().map(|sp| sp.size).fold(s.size, f32::max).min(1000.0);
         let pad = match s.decoration {
@@ -226,9 +244,9 @@ impl TextRasterizer {
             .letter_spacing(letter_spacing / sp.size)
             .color(CtColor::rgb(c.r, c.g, c.b))
             .metadata((index << 1) | usize::from(sp.hidden));
-        if sp.bold {
-            attrs = attrs.weight(Weight::BOLD);
-        }
+        // 太字は、もともと太い書体(Black など)を細くしない
+        let weight = if sp.bold { sp.weight.max(Weight::BOLD) } else { sp.weight };
+        attrs = attrs.weight(weight).stretch(sp.stretch);
         if sp.italic {
             attrs = attrs.style(Style::Italic);
         }
@@ -427,6 +445,9 @@ pub struct Span {
     pub text: String,
     pub size: f32,
     pub font: String,
+    /// フォント名が表す太さと幅(太さ込みの名前でなければ標準)
+    pub weight: Weight,
+    pub stretch: Stretch,
     pub bold: bool,
     pub italic: bool,
     pub color: Color,
@@ -497,6 +518,8 @@ pub fn parse_spans(s: &TextStyle) -> Vec<Span> {
         text: String::new(),
         size: s.size,
         font: s.font.clone(),
+        weight: Weight::NORMAL,
+        stretch: Stretch::Normal,
         bold: s.bold,
         italic: s.italic,
         color: s.color,
@@ -615,6 +638,8 @@ pub fn tag_report(text: &str) -> TagReport {
         text: String::new(),
         size: 34.0,
         font: String::new(),
+        weight: Weight::NORMAL,
+        stretch: Stretch::Normal,
         bold: false,
         italic: false,
         color: Color::WHITE,
@@ -874,6 +899,51 @@ pub fn render_shape(s: &ShapeStyle) -> Option<RasterImage> {
     Some(RasterImage::from_masks(w, h, &mask, s.color, None))
 }
 
+/// 太さ込みの名前(「Noto Sans CJK JP Black」など)が指す書体
+#[derive(Clone, Debug)]
+struct StyledFont {
+    family: String,
+    weight: Weight,
+    stretch: Stretch,
+    style: Style,
+}
+
+/// 太さ込みのフォント名の一覧。
+///
+/// Windows(と AviUtl)では、標準・太字以外の太さは name テーブルの ID 1 の名前で独立したフォントに見える。
+/// fontdb は ID 16(太さを含まない名前)があるとそちらしか持たないので、ここで補う。
+fn styled_fonts(db: &fontdb::Database) -> HashMap<String, StyledFont> {
+    let mut map: HashMap<String, StyledFont> = HashMap::new();
+    for face in db.faces() {
+        let Some((family, _)) = face.families.first() else { continue };
+        let names = db.with_face_data(face.id, |data, index| legacy_family_names(data, index)).unwrap_or_default();
+        for name in names {
+            if face.families.iter().any(|(n, _)| *n == name) {
+                continue;
+            }
+            // 同じ名前に標準・太字・斜体があれば、標準を選ぶ(太字・斜体は B・I で指定する)
+            let rank = |style: Style, weight: Weight| (style != Style::Normal, weight);
+            if map.get(&name).is_none_or(|f| rank(face.style, face.weight) < rank(f.style, f.weight)) {
+                map.insert(name, StyledFont { family: family.clone(), weight: face.weight, stretch: face.stretch, style: face.style });
+            }
+        }
+    }
+    map
+}
+
+/// name テーブルの ID 1(Family)の名前
+fn legacy_family_names(data: &[u8], index: u32) -> Vec<String> {
+    let Ok(raw) = ttf_parser::RawFace::parse(data, index) else { return Vec::new() };
+    let Some(table) = raw.table(ttf_parser::Tag::from_bytes(b"name")).and_then(ttf_parser::name::Table::parse) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> =
+        table.names.into_iter().filter(|n| n.name_id == ttf_parser::name_id::FAMILY).filter_map(|n| n.to_string()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// システムにあるフォントファミリー
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontFamily {
@@ -896,6 +966,10 @@ pub fn system_font_families() -> Vec<FontFamily> {
             None => name.clone(),
         };
         map.entry(name.clone()).or_insert(label);
+    }
+    // 太さ込みの名前(Black・Medium など)も、AviUtl と同じように独立したフォントとして並べる
+    for name in styled_fonts(fonts.db()).into_keys() {
+        map.entry(name.clone()).or_insert(name);
     }
     let mut v: Vec<FontFamily> = map.into_iter().map(|(name, label)| FontFamily { name, label }).collect();
     v.sort_by_key(|f| f.label.to_lowercase());
@@ -1139,9 +1213,32 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), v.len());
         let r = TextRasterizer::new();
-        if let Some(f) = v.first() {
-            assert!(r.has_family(&f.name));
+        let styled = styled_fonts(r.fonts.db());
+        assert!(v.iter().all(|f| r.has_family(&f.name) || styled.contains_key(&f.name)));
+    }
+
+    /// 太さ込みの名前(Windows でのフォント名)で、その太さの書体が使われる
+    #[test]
+    fn weight_in_font_name() {
+        let mut r = TextRasterizer::new();
+        let styled = styled_fonts(r.fonts.db());
+        if !r.has_family("Noto Sans CJK JP") || !styled.contains_key("Noto Sans CJK JP Black") {
+            eprintln!("Noto Sans CJK JP Black が無いのでスキップ");
+            return;
         }
+        // 塗られた量(= 文字の太さ)
+        let mut ink = |font: &str, bold: bool| -> u64 {
+            let st = TextStyle { font: font.into(), bold, size: 100.0, ..plain("国内シェア52%") };
+            r.render(&st).unwrap().rgba.chunks_exact(4).map(|p| u64::from(p[3])).sum()
+        };
+        let (regular, bold, black) = (ink("Noto Sans CJK JP", false), ink("Noto Sans CJK JP", true), ink("Noto Sans CJK JP Black", false));
+        assert!(regular < bold && bold < black, "{regular} {bold} {black}");
+        // B を付けても細くならない
+        assert_eq!(ink("Noto Sans CJK JP Black", true), black);
+        // 制御文字でのフォント指定でも使える
+        let tag = TextStyle { size: 100.0, font: "Noto Sans CJK JP".into(), ..plain("<s,Noto Sans CJK JP Black>国内シェア52%") };
+        let tagged: u64 = r.render(&tag).unwrap().rgba.chunks_exact(4).map(|p| u64::from(p[3])).sum();
+        assert_eq!(tagged, black);
     }
 
     #[test]

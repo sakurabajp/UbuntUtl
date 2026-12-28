@@ -3776,6 +3776,7 @@ dependencies = [
  "cosmic-text",
  "pollster",
  "tiny-skia",
+ "ttf-parser",
  "utl-core",
  "utl-format",
  "utl-media",
