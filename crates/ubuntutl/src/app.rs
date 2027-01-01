@@ -1772,7 +1772,7 @@ impl eframe::App for UtlApp {
                         if self.settings.keyboard_mode {
                             ui.label(egui::RichText::new(keyboard::hint(self)).color(egui::Color32::from_rgb(120, 190, 255)));
                         } else {
-                            ui.weak("ドラッグ&ドロップで素材追加 / Ctrl+ホイール: 拡大縮小 / S: 分割 / P: 中間点 / Alt+ドラッグ: スナップ無効 / F2: キーボード操作モード");
+                            ui.weak("ドラッグ&ドロップで素材追加 / ホイール: 時間方向・Shift+ホイール: レイヤー方向・Ctrl+ホイール: 拡大縮小 / S: 分割 / P: 中間点 / Alt+ドラッグ: スナップ無効 / F2: キーボード操作モード");
                         }
                     }
                 });

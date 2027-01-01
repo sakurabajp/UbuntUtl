@@ -122,6 +122,32 @@ fn kind_color(kind: ObjectKind) -> Color32 {
     }
 }
 
+/// ホイール操作を、タイムラインのスクロール量(x: 時間方向、y: レイヤー方向。ピクセル)にする。
+/// - マウスホイール: 時間方向。レイヤー名の列の上(`on_header`)か Shift を押しながらならレイヤー方向
+/// - タッチパッド(細かい量で届くもの): 縦横そのまま。Shift を押していれば縦横を入れ替える
+/// - Ctrl(拡大縮小に使う)を押しているものは除く
+fn wheel_scroll(events: &[(egui::MouseWheelUnit, Vec2, egui::Modifiers)], on_header: bool, line: f32, page: f32) -> Vec2 {
+    let mut total = Vec2::ZERO;
+    for &(unit, delta, mods) in events {
+        if mods.command || mods.ctrl {
+            continue;
+        }
+        let (d, touchpad) = match unit {
+            egui::MouseWheelUnit::Point => (delta, delta.length() < 8.0),
+            egui::MouseWheelUnit::Line => (delta * line, false),
+            egui::MouseWheelUnit::Page => (delta * page, false),
+        };
+        total += if touchpad {
+            if mods.shift { Vec2::new(d.y, d.x) } else { d }
+        } else {
+            // ホイールの回転(と横回転)をまとめて 1 方向にする
+            let amount = d.x + d.y;
+            if on_header || mods.shift { Vec2::new(0.0, amount) } else { Vec2::new(amount, 0.0) }
+        };
+    }
+    total
+}
+
 /// 目盛り間隔(フレーム数)を、ラベル同士が詰まりすぎないように選ぶ
 fn tick_step(ppf: f32, fps: f64) -> u64 {
     let fps = fps.round().max(1.0) as u64;
@@ -136,7 +162,19 @@ pub fn show(app: &mut UtlApp, ui: &mut egui::Ui) {
 
     // ---- スクロール / ズーム ----
     if resp.hovered() {
-        let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
+        let zoom = ui.input(|i| i.zoom_delta());
+        let on_header = pointer.is_some_and(|p| p.x < rect.left() + HEADER_W);
+        let (line, page) = (ui.ctx().options(|o| o.input_options.line_scroll_speed), rect.height());
+        let wheels: Vec<(egui::MouseWheelUnit, Vec2, egui::Modifiers)> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MouseWheel { unit, delta, modifiers } => Some((*unit, *delta, *modifiers)),
+                    _ => None,
+                })
+                .collect()
+        });
+        let scroll = wheel_scroll(&wheels, on_header, line, page);
         let ts = &mut app.timeline;
         if zoom != 1.0 {
             // ポインタ位置のフレームを固定したまま拡大縮小
@@ -876,5 +914,27 @@ fn draw_waveform(app: &UtlApp, o: &utl_core::TimelineObject, geo: &Geo, painter:
     for (x, peak) in cols {
         let h = ((peak * gain).min(1.0) * half).max(0.5);
         painter.vline(x + 0.5, (cy - h)..=(cy + h), Stroke::new(1.0, color));
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+    use egui::{Modifiers, MouseWheelUnit};
+
+    #[test]
+    fn wheel_scrolls_time_and_layers() {
+        let line = 40.0;
+        let down = |m| [(MouseWheelUnit::Line, Vec2::new(0.0, -1.0), m)];
+        // タイムライン上のホイール → 時間方向(下に回すと右へ進む)
+        assert_eq!(wheel_scroll(&down(Modifiers::NONE), false, line, 300.0), Vec2::new(-40.0, 0.0));
+        // Shift またはレイヤー名の列の上 → レイヤー方向
+        assert_eq!(wheel_scroll(&down(Modifiers::SHIFT), false, line, 300.0), Vec2::new(0.0, -40.0));
+        assert_eq!(wheel_scroll(&down(Modifiers::NONE), true, line, 300.0), Vec2::new(0.0, -40.0));
+        // Ctrl は拡大縮小なので動かさない
+        assert_eq!(wheel_scroll(&down(Modifiers::CTRL), false, line, 300.0), Vec2::ZERO);
+        // タッチパッドは縦横そのまま
+        let pad = [(MouseWheelUnit::Point, Vec2::new(2.0, -3.0), Modifiers::NONE)];
+        assert_eq!(wheel_scroll(&pad, false, line, 300.0), Vec2::new(2.0, -3.0));
     }
 }
